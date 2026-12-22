@@ -6,6 +6,7 @@
   makeWrapper,
   passt,
   postgresql_18,
+  util-linux,
 }:
 rustPlatform.buildRustPackage {
   pname = "zosima";
@@ -28,6 +29,7 @@ rustPlatform.buildRustPackage {
     bash
     bubblewrap
     postgresql_18
+    util-linux
   ];
   # The tools need these, also when the service has a short PATH.
   postInstall = ''

@@ -8,6 +8,7 @@ use rustix::process::{
 };
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,6 +20,10 @@ use tokio::process::Command;
 const MAX_OUTPUT: usize = 30_000;
 const MAX_IMAGE: u64 = 10_000_000;
 const DEFAULT_TIMEOUT: u64 = 120;
+/// Counts the commands of this process, for their names.
+static COMMANDS: AtomicU32 = AtomicU32::new(0);
+/// The most memory that one command may use.
+const MEMORY: &str = "MemoryMax=50%";
 
 /// Where this program is in the sandbox.
 const SANDBOX_PROGRAM: &str = "/run/zosima";
@@ -47,12 +52,13 @@ const SANDBOX_READS: [&str; 15] = [
 pub struct Tools {
     folder: PathBuf,
     logs: PathBuf,
-    count: AtomicU32,
     /// This program, if the tools may see only the folder.
     sandbox: Option<PathBuf>,
     /// Added to the environment of commands.
     env: Vec<(&'static str, String)>,
     grace: Duration,
+    /// The start of the names of systemd units and output files.
+    name: String,
 }
 
 pub struct Output {
@@ -185,10 +191,10 @@ impl Tools {
         Self {
             folder,
             logs,
-            count: AtomicU32::new(0),
             sandbox: None,
             env: Vec::new(),
             grace: Duration::from_secs(5),
+            name: names(),
         }
     }
 
@@ -202,6 +208,12 @@ impl Tools {
     /// Adds a variable to the environment of commands.
     pub fn with_env(mut self, name: &'static str, value: String) -> Self {
         self.env.push((name, value));
+        self
+    }
+
+    /// Commands and their output files get names that start with this task.
+    pub fn for_task(mut self, id: i64) -> Self {
+        self.name = format!("{}-{id}", names());
         self
     }
 
@@ -235,15 +247,15 @@ impl Tools {
         // running then cannot keep us waiting, and can still write.
         std::fs::create_dir_all(&self.logs)
             .with_context(|| format!("cannot create {}", self.logs.display()))?;
-        let number = self.count.fetch_add(1, Ordering::Relaxed);
-        let path = self
-            .logs
-            .join(format!("{}-{number}.log", std::process::id()));
+        let number = COMMANDS.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}-{}-{number}", self.name, std::process::id());
+        let path = self.logs.join(format!("{name}.log"));
         let log = std::fs::File::create(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
 
+        let unit = has_units().then_some(name);
         let mut child = self
-            .command("bash", true)
+            .command("bash", true, unit.as_deref())
             .arg("-c")
             .arg(command)
             .stdin(Stdio::null())
@@ -262,13 +274,17 @@ impl Tools {
         let pid = child.id().and_then(|id| Pid::from_raw(id as i32));
         let pid = pid.context("bash has no process number")?;
 
-        let mut group = Group(Some(pid), self.grace);
+        let mut group = Group(Some(pid), self.grace, unit.clone());
         let status = tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await;
         let (ok, mut head) = match status {
             Ok(status) => {
                 let status = status?;
                 group.0 = None; // Finished: leave what it started on purpose.
-                (status.success(), format!("[{status}]"))
+                let mut head = format!("[{status}]");
+                if unit.is_some() && matches!(status.signal(), Some(9 | 15)) {
+                    head += "\n[something stopped it; maybe it needed more memory than its limit]";
+                }
+                (status.success(), head)
             }
             Err(_) => {
                 drop(group);
@@ -277,10 +293,13 @@ impl Tools {
         };
         let (output, shortened) = shorten(&path)?;
         if ok && test_kill_process_group(pid).is_ok() {
+            let stop = match &unit {
+                Some(unit) => format!("systemctl --user stop {unit}.scope"),
+                None => format!("kill -- -{}", pid.as_raw_nonzero()),
+            };
             head += &format!(
-                "\n[still running in the background; output: {}; stop it with: kill -- -{}]",
-                path.display(),
-                pid.as_raw_nonzero()
+                "\n[still running in the background; output: {}; stop it with: {stop}]",
+                path.display()
             );
         } else if !shortened {
             let _ = std::fs::remove_file(&path);
@@ -292,9 +311,24 @@ impl Tools {
     }
 
     /// A command that starts in the folder, and in the sandbox if there is one.
-    fn command(&self, program: &str, internet: bool) -> Command {
+    /// With `unit`, it runs in its own systemd unit with a memory limit.
+    fn command(&self, program: &str, internet: bool, unit: Option<&str>) -> Command {
+        let start = |program: &str| {
+            let Some(unit) = unit else {
+                return Command::new(program);
+            };
+            let mut command = Command::new("systemd-run");
+            command.args(["--user", "--scope", "--quiet", "--collect"]);
+            // Otherwise it changes `$$` and `${NAME}` before bash sees them.
+            command.arg("--expand-environment=no");
+            command.args(["--slice=zosima", &format!("--unit={unit}")]);
+            command.args(["-p", MEMORY, "-p", "MemorySwapMax=0"]);
+            command.args(["-p", &format!("TimeoutStopSec={}", self.grace.as_secs())]);
+            command.args(["--", program]);
+            command
+        };
         let Some(this_program) = &self.sandbox else {
-            let mut command = Command::new(program);
+            let mut command = start(program);
             command
                 .current_dir(&self.folder)
                 .envs(self.env.iter().cloned());
@@ -302,7 +336,7 @@ impl Tools {
         };
         // Everything is separate from the machine. pasta adds the internet, but not
         // the services that listen only on this machine.
-        let mut command = Command::new(if internet { "pasta" } else { "bwrap" });
+        let mut command = start(if internet { "pasta" } else { "bwrap" });
         if internet {
             let _ = std::fs::write(
                 self.logs.join("resolv.conf"),
@@ -375,7 +409,7 @@ impl Tools {
     /// enough: a program in the sandbox can replace a file with a link.
     async fn inside(&self, name: &str, arguments: &str) -> Result<Output> {
         let mut child = self
-            .command(SANDBOX_PROGRAM, false)
+            .command(SANDBOX_PROGRAM, false, None)
             .args(["tool", name])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -489,11 +523,15 @@ impl Tools {
 
 /// Stops the process group when dropped, also when the work is cancelled. First
 /// it asks, so that a helper can stop its own commands too.
-struct Group(Option<Pid>, Duration);
+struct Group(Option<Pid>, Duration, Option<String>);
 
 impl Drop for Group {
     fn drop(&mut self) {
         let Some(pid) = self.0 else { return };
+        if let Some(unit) = &self.2 {
+            // Also stops processes that left the group.
+            stop_units(&format!("{unit}.scope"));
+        }
         let _ = kill_process_group(pid, Signal::TERM);
         let start = Instant::now();
         while start.elapsed() < self.1 {
@@ -579,4 +617,32 @@ fn shorten(path: &Path) -> Result<(String, bool)> {
         ),
         true,
     ))
+}
+
+/// The start of all names. The tests use another one, to leave real tasks alone.
+fn names() -> String {
+    std::env::var("ZOSIMA_UNITS").unwrap_or_else(|_| "zosima".into())
+}
+
+/// Stops everything that commands of a task left running.
+pub fn stop_all(task: i64) {
+    if has_units() {
+        stop_units(&format!("{}-{task}-*", names()));
+    }
+}
+
+/// Whether the user's systemd is there. It is not while Nix builds this program.
+fn has_units() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|folder| Path::new(&folder).join("systemd/private").exists())
+}
+
+/// Returns when all processes in the units have ended.
+fn stop_units(pattern: &str) {
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "--quiet", "stop", pattern])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }

@@ -1,5 +1,8 @@
 //! The command line of Zosima.
 
+mod serve;
+mod telegram;
+
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::io::IsTerminal;
@@ -9,8 +12,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use zosima::Event;
 use zosima::agent::Agent;
 use zosima::gateway::{Gateway, read_key};
-use zosima::history::{History, Task};
-use zosima::tools::Tools;
+use zosima::history::{History, Report, Task};
+use zosima::tools::{self, Tools};
 
 /// The variable that tells a run which task started it as a helper.
 const PARENT: &str = "ZOSIMA_PARENT";
@@ -21,6 +24,8 @@ const HELP: &str = "\
 Usage:
   zosima run [--model NAME] [--sandbox] TASK   Do a task and print the answer
   zosima run --continue ID [MESSAGE]           Continue a task
+  zosima send [--file PATH] [TEXT]             Send the user a message on Telegram
+  zosima serve                                 The service: Telegram and its tasks
 
 With --sandbox, the task sees only the current folder and the internet.
 
@@ -30,13 +35,16 @@ Settings, as environment variables:
   ZOSIMA_GATEWAY    Default: http://127.0.0.1:8317/v1
   ZOSIMA_DATABASE   Default: host=/run/postgresql user=zosima dbname=zosima
 
-The key for the gateway is in ~/.config/zosima/gateway-key.";
+In ~/.config/zosima/ are the files gateway-key, telegram-token (from @BotFather)
+and telegram-user (the number of the only account that may use the bot).";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("serve") => serve::serve(Setup::read()?).await,
         Some("run") => run(args).await,
+        Some("send") => send(args).await,
         Some("tool") => tool(args).await,
         Some("help" | "--help" | "-h") => {
             println!("{HELP}");
@@ -48,7 +56,8 @@ async fn main() -> Result<()> {
 
 async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut args = args.peekable();
-    let mut model = setting("ZOSIMA_MODEL", "deepseek-v4-pro");
+    let setup = Setup::read()?;
+    let mut model = setup.model.clone();
     let mut old_task = None;
     let mut sandbox = false;
     while let Some(option) = args.next_if(|arg| arg.starts_with("--")) {
@@ -81,19 +90,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         ),
     };
 
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-    let gateway = Gateway::new(
-        &setting("ZOSIMA_GATEWAY", "http://127.0.0.1:8317/v1"),
-        &read_key(&home.join(".config/zosima/gateway-key"))?,
-    )?;
-    let max_context = setting("ZOSIMA_CONTEXT", "1000000")
-        .parse()
-        .context("ZOSIMA_CONTEXT is not a number")?;
-    let database = setting(
-        "ZOSIMA_DATABASE",
-        "host=/run/postgresql user=zosima dbname=zosima",
-    );
-    let history = History::open(&database, &setting("USER", "")).await?;
+    let history = setup.history().await?;
     if let Some(parent) = parent {
         history.take_helper_place(parent).await?;
     }
@@ -102,7 +99,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         (None, Some(text)) => {
             let title: String = text.chars().take(100).collect();
             let folder = std::env::current_dir()?;
-            if sandbox && home.starts_with(&folder) {
+            if sandbox && setup.home.starts_with(&folder) {
                 bail!("the sandbox can write in this folder; start it in a folder below your home");
             }
             let folder = folder.display().to_string();
@@ -113,14 +110,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         (None, None) => bail!("what is the task?\n\n{HELP}"),
     };
 
-    let instructions = instructions(&task, &gateway, parent.is_some()).await;
-    let mut agent = Agent {
-        gateway,
-        history,
-        tools: tools(&task, &home, parent.is_some())?,
-        instructions,
-        max_context,
-    };
+    let mut agent = setup.agent(history, &task, parent.is_some(), None).await?;
     // Progress is for people. Another program only gets the answer.
     let watched = std::io::stderr().is_terminal();
     let show = move |event: Event<'_>| {
@@ -129,7 +119,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         }
     };
     // The agent uses its own connection all the time.
-    let watcher = History::open(&database, "").await?;
+    let watcher = setup.history().await?;
     let mut terminate = signal(SignalKind::terminate())?;
     let result = tokio::select! {
         result = agent.run(&task, message, &show) => result,
@@ -141,7 +131,8 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         Ok(answer) => println!("{answer}"),
         Err(_) => {
             agent.history.set_state(&task, "waiting").await?;
-            agent.history.stop_helpers(&task).await?;
+            agent.history.stop_helpers(task.id).await?;
+            tools::stop_all(task.id);
         }
     }
     if watched {
@@ -157,21 +148,115 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         .with_context(|| format!("task {}", task.id))
 }
 
-fn tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
+/// The settings, and what a task needs to run.
+struct Setup {
+    home: PathBuf,
+    model: String,
+    gateway: String,
+    database: String,
+    max_context: i64,
+}
+
+impl Setup {
+    fn read() -> Result<Self> {
+        Ok(Self {
+            home: PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?),
+            model: setting("ZOSIMA_MODEL", "deepseek-v4-pro"),
+            gateway: setting("ZOSIMA_GATEWAY", "http://127.0.0.1:8317/v1"),
+            database: setting(
+                "ZOSIMA_DATABASE",
+                "host=/run/postgresql user=zosima dbname=zosima",
+            ),
+            max_context: setting("ZOSIMA_CONTEXT", "1000000")
+                .parse()
+                .context("ZOSIMA_CONTEXT is not a number")?,
+        })
+    }
+
+    async fn history(&self) -> Result<History> {
+        History::open(&self.database, &setting("USER", "")).await
+    }
+
+    /// With `report`, the user gets the answer on Telegram.
+    async fn agent(
+        &self,
+        history: History,
+        task: &Task,
+        is_helper: bool,
+        report: Option<Report>,
+    ) -> Result<Agent> {
+        let key = read_key(&self.home.join(".config/zosima/gateway-key"))?;
+        let gateway = Gateway::new(&self.gateway, &key)?;
+        let mut instructions = instructions(task, &gateway, is_helper).await;
+        if report.is_some() {
+            instructions += include_str!("telegram.md");
+        }
+        Ok(Agent {
+            gateway,
+            history,
+            tools: make_tools(task, &self.home, is_helper)?,
+            instructions,
+            max_context: self.max_context,
+            report,
+        })
+    }
+}
+
+/// Leaves a message for the user. The service sends it.
+async fn send(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut args = args.peekable();
+    let mut file = None;
+    if args.next_if(|arg| arg == "--file").is_some() {
+        let path = args.next().context("--file needs a path")?;
+        let path = std::fs::canonicalize(&path).with_context(|| format!("cannot read {path}"))?;
+        if !path.is_file() {
+            bail!("{} is not a file", path.display());
+        }
+        file = Some(path.display().to_string());
+    }
+    let text = args.collect::<Vec<_>>().join(" ");
+    if text.trim().is_empty() && file.is_none() {
+        bail!("what is the message?\n\n{HELP}");
+    }
+    let task = match std::env::var(PARENT) {
+        Err(_) => None,
+        Ok(value) if value == NO_HELPERS => {
+            bail!("only the main agent writes to the user; put it in your answer")
+        }
+        Ok(value) => Some(value.parse().with_context(|| format!("wrong {PARENT}"))?),
+    };
+    let history = Setup::read()?.history().await?;
+    let id = history.send(task, &text, file.as_deref()).await?;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if history.was_sent(id).await? {
+            println!("sent");
+            return Ok(());
+        }
+    }
+    println!("not sent yet; the service sends it as soon as it can");
+    Ok(())
+}
+
+fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
     let program = std::env::current_exe()?;
     let mut logs = home.join(".local/state/zosima");
     if task.sandbox {
         // It may read its own logs, but no others.
         logs.push(format!("sandbox-{}", task.id));
         std::fs::create_dir_all(&logs)?;
-        return Ok(Tools::new(task.folder.clone().into(), logs).in_sandbox(program));
+        return Ok(Tools::new(task.folder.clone().into(), logs)
+            .for_task(task.id)
+            .in_sandbox(program));
     }
     let value = if is_helper {
         NO_HELPERS.to_string()
     } else {
         task.id.to_string()
     };
-    let mut tools = Tools::new(task.folder.clone().into(), logs).with_env(PARENT, value);
+    let mut tools = Tools::new(task.folder.clone().into(), logs)
+        .for_task(task.id)
+        .with_env(PARENT, value);
     if is_helper {
         // Shorter than the time its own parent gives it.
         tools = tools.with_grace(Duration::from_secs(2));

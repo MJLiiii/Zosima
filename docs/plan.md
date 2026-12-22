@@ -43,17 +43,24 @@ sandbox.
 
 ## Step 3: service and Telegram
 
-Add the systemd service, Telegram, `zosima send`, several tasks at once and the commands.
+Add the systemd service, Telegram, `zosima send`, several tasks at once and the commands
+`/new`, `/tasks` and `/stop`.
 
-Done when:
-- A task continues after the service is restarted.
+**Built on 2026-12-22, and tested with a fake Telegram.** Still to do: create the bot and switch
+`ms02`.
+
+- A task continues after the service is restarted. Its running command goes on during the restart.
 - `/stop` ends a running command, its child processes and its helpers.
-- A message from another account is ignored.
+- A message from another account, or from a group, is ignored.
 - When PostgreSQL stops, tasks pause and you are told. They continue when it is back.
+- With `deepseek-v4-pro`: it answered a question about a file, made a chart and sent it, and a
+  message sent during the work was included in the answer.
+
+`/rollback` moves to step 4, where a virtual machine can test it.
 
 ## Step 4: system changes
 
-Build `zosima switch`.
+Build `zosima switch` and the command `/rollback`.
 
 Done when, **in a virtual machine**:
 - A good change is kept, committed and pushed.

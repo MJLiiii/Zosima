@@ -56,10 +56,10 @@ Everything else comes through `shell`:
 - A project with its own tools: `nix develop`.
 - Web pages: `curl` or a browser from nixpkgs.
 
-From step 3, each command runs in its own systemd unit with a memory limit. (Until then it is a
-process group, which can be stopped as a whole but has no memory limit.) Then a heavy command
-cannot take Zosima down with it, `/stop` ends all of its child processes, and a long
-job survives a Zosima restart.
+Each command runs in its own systemd unit, a scope of your user. So a heavy command cannot take
+Zosima down with it, `/stop` ends all of its child processes, and a long job survives a restart of
+Zosima. One command may use half of the memory, and all commands together 70%. Builds by Nix are not
+included, because the Nix daemon runs them.
 
 ## Skills and memory
 
@@ -74,8 +74,9 @@ instructions. Notes and skills are in a private Git repository.
 
 - Only your numeric account ID in a private chat is accepted. Everything else is ignored.
 - One message per task shows progress and is updated in place. You are not flooded.
-- When a task ends you get the result, the time used and how much of the plan's limit is used, if
-  the provider reports it.
+- When a task ends you get the result, the time and the tokens used.
+- You can send files up to 20 MB, and Zosima can send files up to 50 MB. These are Telegram's limits.
+- Answers are plain text. Long ones are cut into several messages.
 
 These commands are handled by code, not by the model, so they work even when the model
 or its provider is broken:
@@ -85,7 +86,7 @@ or its provider is broken:
 | `/new` | Start a new task |
 | `/tasks` | List tasks, also those Zosima started itself, and today's token use |
 | `/stop` | Stop a task and its commands |
-| `/rollback` | Return to the previous system generation |
+| `/rollback` | Return to the previous system generation (step 4) |
 
 ## When Zosima should ask
 

@@ -49,8 +49,10 @@ For everything else, Zosima gives the model information and advice, not fixed ru
 
 - A message sent while Zosima is working joins the current task. The running command is not
   interrupted. The model sees your message at its next step and can change direction.
-- `/stop` is for stopping at once.
-- Several tasks can run at the same time, at most three. System changes run one at a time.
+- `/stop` is for stopping at once. It also ends programs that the task left running in the
+  background. With several tasks, use `/stop 12` or reply to a message of the task; otherwise it
+  stops the newest running one.
+- Several tasks can run at the same time, at most three. A fourth one waits, and you are told. System changes run one at a time.
 - `/new` starts another task and leaves the old one running. A plain message goes to the newest
   task. To reach another one, reply to one of its messages.
 - A message also continues a task that is already finished, until you send `/new`. After a long
@@ -65,6 +67,18 @@ For everything else, Zosima gives the model information and advice, not fixed ru
   in use, the new task works in its own Git worktree and merges at the end. Outside Git, it waits
   for the other task. This is a rule for the model, not a lock.
 - Commands work with both `/` and the full-width `／`.
+
+### How messages are kept
+
+One table in PostgreSQL, `messages`, holds the whole chat:
+
+- A message from you waits there until the model gets it, between two of its steps.
+- An answer waits there until Telegram has it. It is saved together with the end of the task, so it
+  is not lost when Telegram or the service is down.
+- `zosima send` only adds a row. The service sends it.
+- It knows which task each message belongs to, so that you can reply to it.
+
+While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `/tasks` work.
 
 ## 2. The loop
 

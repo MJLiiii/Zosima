@@ -1,7 +1,7 @@
 //! The loop: ask the model, run its tools, repeat until it answers.
 
 use crate::gateway::{self, Gateway, Request, item_text};
-use crate::history::{History, Task};
+use crate::history::{History, Report, Task};
 use crate::tools::{self, Output, Tools};
 use crate::{Event, OnEvent};
 use anyhow::{Context, Result, bail};
@@ -17,6 +17,8 @@ pub struct Agent {
     pub instructions: String,
     /// The longest conversation that the model can read, in tokens.
     pub max_context: i64,
+    /// Set when the user gets the answer on Telegram.
+    pub report: Option<Report>,
 }
 
 impl Agent {
@@ -30,10 +32,24 @@ impl Agent {
     ) -> Result<String> {
         let mut items = self.history.items(task).await?;
         let interrupted = interrupted_calls(&items);
-        if interrupted.is_empty()
-            && message.is_none()
-            && items.last().is_none_or(|last| last["role"] == "assistant")
-        {
+        // Results come directly after their calls, so messages wait for them.
+        let new = if interrupted.is_empty() {
+            self.history.take_messages(task).await?
+        } else {
+            Vec::new()
+        };
+        let last = items.last().filter(|last| last["role"] != "assistant");
+        if interrupted.is_empty() && message.is_none() && new.is_empty() && last.is_none() {
+            // It stopped between the answer and the end of the task.
+            if let Some(answer) = items.last()
+                && self.history.is_running(task).await?
+            {
+                let answer = item_text(answer);
+                self.history
+                    .finish(task, &answer, self.report.as_ref())
+                    .await?;
+                return Ok(answer);
+            }
             bail!(
                 "task {} is finished; give it a message to continue",
                 task.id
@@ -52,11 +68,13 @@ impl Agent {
             let item = |step| gateway::message(text, step);
             items.push(self.history.add_numbered(task, "message", item).await?);
         }
+        items.extend(new);
 
         let tools = tools::definitions();
         let conversation = format!("zosima-{}", task.id);
         let mut last_failure = (String::new(), 0);
         loop {
+            items.extend(self.history.take_messages(task).await?);
             let request = Request {
                 model: &task.model,
                 instructions: &self.instructions,
@@ -80,8 +98,14 @@ impl Agent {
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if of_type("function_call").next().is_none() {
-                self.history.set_state(task, "finished").await?;
-                return Ok(text);
+                if self
+                    .history
+                    .finish(task, &text, self.report.as_ref())
+                    .await?
+                {
+                    return Ok(text);
+                }
+                continue; // The user has sent another message.
             }
             if !text.is_empty() {
                 on(Event::Note(&text));

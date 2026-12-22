@@ -1,9 +1,9 @@
 //! The history in PostgreSQL: the only place where Zosima keeps its state.
 
-use crate::gateway::{Usage, item_text};
+use crate::gateway::{self, Usage, item_text};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_postgres::{Client, NoTls};
 
 /// How many helpers of one task may run at once.
@@ -19,6 +19,50 @@ pub struct Task {
     pub model: String,
     /// Its tools see only its folder.
     pub sandbox: bool,
+}
+
+/// How the user gets the answer of a task on Telegram.
+pub struct Report {
+    /// Comes before the answer. Can be empty.
+    pub start: String,
+    pub started: Instant,
+}
+
+/// A message from the user on Telegram.
+#[derive(Clone)]
+pub struct Received {
+    pub telegram_id: i64,
+    pub reply_to: Option<i64>,
+    /// Starts a new task.
+    pub new: bool,
+    pub text: String,
+}
+
+/// A task that the service must start.
+pub struct Ready {
+    pub id: i64,
+    pub title: String,
+    /// Nothing happened in it for a long time.
+    pub old: bool,
+}
+
+/// A message that waits to be sent to the user.
+pub struct Unsent {
+    pub id: i64,
+    pub task: Option<i64>,
+    pub text: String,
+    pub file: Option<String>,
+}
+
+/// True when the work failed only because PostgreSQL is not there.
+pub fn is_database_down(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+        .any(|e| {
+            e.code()
+                .is_none_or(|code| code.code().starts_with("57P") || code.code().starts_with("08"))
+        })
 }
 
 impl History {
@@ -37,7 +81,7 @@ impl History {
         db.batch_execute(include_str!("schema.sql")).await?;
         let grant = db
             .query_opt(
-                "select format('grant select on tasks, steps, usage to %I', rolname)
+                "select format('grant select on tasks, steps, usage, messages to %I', rolname)
                  from pg_roles where rolname = $1 and rolname <> current_user",
                 &[&reader],
             )
@@ -95,6 +139,17 @@ impl History {
         })
     }
 
+    pub async fn is_running(&self, task: &Task) -> Result<bool> {
+        let row = self
+            .db
+            .query_one(
+                "select state = 'running' from tasks where id = $1",
+                &[&task.id],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     pub async fn set_state(&self, task: &Task, state: &str) -> Result<()> {
         self.db
             .execute(
@@ -103,6 +158,369 @@ impl History {
             )
             .await?;
         Ok(())
+    }
+
+    /// The task is finished with this answer. Returns false when the user has
+    /// sent another message, so that the work goes on.
+    pub async fn finish(
+        &mut self,
+        task: &Task,
+        answer: &str,
+        report: Option<&Report>,
+    ) -> Result<bool> {
+        let usage = self.usage(task).await?;
+        let change = self.db.transaction().await?;
+        let finished = change
+            .execute(
+                "update tasks set state = 'finished', updated_at = now()
+                 where id = $1 and not exists (
+                     select 1 from messages where task_id = $1 and from_user and not done)",
+                &[&task.id],
+            )
+            .await?
+            == 1;
+        if let Some(report) = report {
+            let text = format!(
+                "{}{answer}\n\n[task {} · {} · {}k tokens in total]",
+                report.start,
+                task.id,
+                duration(report.started.elapsed()),
+                (usage.input + usage.output + 500) / 1000
+            );
+            change
+                .execute(
+                    "insert into messages (task_id, from_user, text) values ($1, false, $2)",
+                    &[&task.id, &clean(&text)],
+                )
+                .await?;
+        }
+        change.commit().await?;
+        Ok(finished)
+    }
+
+    /// Moves the new messages of the user into the conversation.
+    pub async fn take_messages(&mut self, task: &Task) -> Result<Vec<Value>> {
+        let change = self.db.transaction().await?;
+        let new = change
+            .query(
+                "select id, text from messages where task_id = $1 and from_user and not done
+                 order by id for update",
+                &[&task.id],
+            )
+            .await?;
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+        let others = change
+            .query(
+                "select id, title, folder from tasks
+                 where state = 'running' and parent is null and id <> $1 order by id",
+                &[&task.id],
+            )
+            .await?;
+        let others: Vec<String> = others
+            .iter()
+            .map(|row| {
+                let (id, title, folder): (i64, &str, &str) = (row.get(0), row.get(1), row.get(2));
+                format!("{id} in {folder}: {title}")
+            })
+            .collect();
+        let mut items = Vec::new();
+        for (n, row) in new.iter().enumerate() {
+            let mut text: String = row.get(1);
+            if n + 1 == new.len() && !others.is_empty() {
+                text += &format!("\n\n[Other running tasks: {}]", others.join("; "));
+            }
+            let next = "select nextval(pg_get_serial_sequence('steps', 'id'))";
+            let step: i64 = change.query_one(next, &[]).await?.get(0);
+            let item = gateway::message(&text, step);
+            change
+                .execute(
+                    "insert into steps (id, task_id, kind, text, item) overriding system value
+                     values ($1, $2, 'message', $3, $4)",
+                    &[&step, &task.id, &item_text(&item), &item],
+                )
+                .await?;
+            change
+                .execute(
+                    "update messages set done = true where id = $1",
+                    &[&row.get::<_, i64>(0)],
+                )
+                .await?;
+            items.push(item);
+        }
+        change.commit().await?;
+        Ok(items)
+    }
+
+    /// Saves a message of the user, and creates a task when it starts one.
+    /// Returns the task, or nothing when there is none or the message is known.
+    pub async fn receive(
+        &mut self,
+        message: &Received,
+        folder: &str,
+        model: &str,
+    ) -> Result<Option<i64>> {
+        let text = clean(message.text.trim());
+        let only_new = message.new && text.is_empty();
+        let change = self.db.transaction().await?;
+        // Telegram sends a message again when we stopped before we confirmed it.
+        // The number alone is not enough: another bot starts again at 1.
+        let known = change
+            .query_opt(
+                "select 1 from messages where telegram_id = $1 and text = $2 and from_user
+                     and created_at > now() - interval '2 days' limit 1",
+                &[
+                    &message.telegram_id,
+                    &if only_new { "/new" } else { text.as_str() },
+                ],
+            )
+            .await?;
+        if known.is_some() {
+            return Ok(None);
+        }
+        if only_new {
+            change
+                .execute(
+                    "insert into messages (from_user, text, telegram_id, done)
+                     values (true, '/new', $1, true)",
+                    &[&message.telegram_id],
+                )
+                .await?;
+            change.commit().await?;
+            return Ok(None);
+        }
+        let mut task: Option<i64> = None;
+        if !message.new {
+            if let Some(id) = message.reply_to {
+                task = change
+                    .query_opt(TASK_OF_MESSAGE, &[&id])
+                    .await?
+                    .map(|row| row.get(0));
+            }
+            if task.is_none() {
+                task = change
+                    .query_one(
+                        "select max(t.id) from tasks t
+                         where exists (select 1 from messages m where m.task_id = t.id and m.from_user)
+                             and t.created_at > coalesce((
+                                 select max(created_at) from messages
+                                 where from_user and task_id is null), '-infinity')",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+            }
+        }
+        let task: i64 = match task {
+            Some(id) => id,
+            None => {
+                let title: String = text.chars().take(100).collect();
+                change
+                    .query_one(
+                        "insert into tasks (title, folder, model) values ($1, $2, $3) returning id",
+                        &[&title, &folder, &model],
+                    )
+                    .await?
+                    .get(0)
+            }
+        };
+        change
+            .execute(
+                "insert into messages (task_id, from_user, text, telegram_id)
+                 values ($1, true, $2, $3)",
+                &[&task, &text, &message.telegram_id],
+            )
+            .await?;
+        change.commit().await?;
+        Ok(Some(task))
+    }
+
+    /// The task that a message on Telegram belongs to.
+    pub async fn task_of_message(&self, telegram_id: i64) -> Result<Option<i64>> {
+        let row = self.db.query_opt(TASK_OF_MESSAGE, &[&telegram_id]).await?;
+        Ok(row.map(|row| row.get(0)))
+    }
+
+    /// Tasks from Telegram with work to do, that no program is working on: they
+    /// were interrupted, or have a new message. A message from before a task
+    /// was stopped does not start it again.
+    pub async fn ready_tasks(&self) -> Result<Vec<Ready>> {
+        let rows = self
+            .db
+            .query(
+                "select t.id, t.title, t.updated_at < now() - interval '6 hours' from tasks t
+                 where t.parent is null
+                     and exists (select 1 from messages m where m.task_id = t.id and m.from_user)
+                     and (t.state = 'running' or exists (
+                         select 1 from messages m
+                         where m.task_id = t.id and m.from_user and not m.done
+                             and (t.state = 'finished' or m.created_at > t.updated_at)))
+                     and not exists (
+                         select 1 from pg_locks l
+                         where l.locktype = 'advisory' and l.objsubid = 1 and l.granted
+                             and (l.classid::bigint << 32) | l.objid::bigint = t.id
+                             and l.database = (select oid from pg_database
+                                 where datname = current_database()))
+                 order by t.id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| Ready {
+                id: row.get(0),
+                title: row.get(1),
+                old: row.get(2),
+            })
+            .collect())
+    }
+
+    /// Which of these tasks another program changed to waiting, to stop them.
+    pub async fn waiting(&self, tasks: &[i64]) -> Result<Vec<i64>> {
+        let rows = self
+            .db
+            .query(
+                "select id from tasks where id = any($1) and state = 'waiting'",
+                &[&tasks],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// Changes the state of a task that this program may not have open. It
+    /// happened `ago`: messages that came later start a stopped task again.
+    pub async fn mark(&self, id: i64, state: &str, ago: Duration) -> Result<()> {
+        self.db
+            .execute(
+                "update tasks set state = $2, updated_at = now() - make_interval(secs => $3)
+                 where id = $1",
+                &[&id, &state, &ago.as_secs_f64()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Leaves a message or file for the user. The service sends it.
+    pub async fn send(&self, task: Option<i64>, text: &str, file: Option<&str>) -> Result<i64> {
+        let row = self
+            .db
+            .query_one(
+                "insert into messages (task_id, from_user, text, file)
+                 values ($1, false, $2, $3) returning id",
+                &[&task, &clean(text), &file],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// Whether a message was sent. Fails when it cannot be sent.
+    pub async fn was_sent(&self, id: i64) -> Result<bool> {
+        let row = self
+            .db
+            .query_one("select done, error from messages where id = $1", &[&id])
+            .await?;
+        if let Some(error) = row.get::<_, Option<&str>>(1) {
+            bail!("not sent: {error}");
+        }
+        Ok(row.get(0))
+    }
+
+    pub async fn unsent(&self) -> Result<Vec<Unsent>> {
+        let rows = self
+            .db
+            .query(
+                "select id, task_id, text, file from messages
+                 where not from_user and not done order by id limit 20",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| Unsent {
+                id: row.get(0),
+                task: row.get(1),
+                text: row.get(2),
+                file: row.get(3),
+            })
+            .collect())
+    }
+
+    pub async fn sent(&self, id: i64, result: Result<i64, String>) -> Result<()> {
+        let (telegram_id, error) = match result {
+            Ok(telegram_id) => (Some(telegram_id), None),
+            Err(error) => (None, Some(error)),
+        };
+        self.db
+            .execute(
+                "update messages set done = true, telegram_id = $2, error = $3 where id = $1",
+                &[&id, &telegram_id, &error],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Remembers a message that was sent directly, so that the user can reply to it.
+    pub async fn add_sent(&self, task: i64, telegram_id: i64) -> Result<()> {
+        self.db
+            .execute(
+                "insert into messages (task_id, from_user, text, telegram_id, done)
+                 values ($1, false, '', $2, true)",
+                &[&task, &telegram_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The overview for the user: running tasks, and the last ones that are not.
+    pub async fn overview(&self) -> Result<String> {
+        let rows = self
+            .db
+            .query(
+                "select t.id, t.state, t.title, (
+                     select count(*) from tasks h where h.parent = t.id and h.state = 'running'),
+                     extract(epoch from now() - t.updated_at)::bigint
+                 from tasks t where t.parent is null and (t.state = 'running' or t.id in (
+                     select id from tasks where parent is null and state <> 'running'
+                     order by updated_at desc limit 8))
+                 order by t.state = 'running' desc, t.updated_at desc",
+                &[],
+            )
+            .await?;
+        let mut text = String::new();
+        for row in &rows {
+            let (id, state, title): (i64, &str, &str) = (row.get(0), row.get(1), row.get(2));
+            let title: String = title.chars().take(60).collect();
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let more = match row.get::<_, i64>(3) {
+                _ if state != "running" => {
+                    let ago = Duration::from_secs(row.get::<_, i64>(4).max(0) as u64);
+                    format!(", {} ago", duration(ago))
+                }
+                0 => String::new(),
+                helpers => format!(", helpers: {helpers}"),
+            };
+            text += &format!("{id} ({state}{more}): {title}\n");
+        }
+        if rows.is_empty() {
+            text += "There are no tasks.\n";
+        }
+        let today = self
+            .db
+            .query_one(
+                "select coalesce(sum(input_tokens), 0)::bigint, coalesce(sum(cached_tokens), 0)::bigint,
+                 coalesce(sum(output_tokens), 0)::bigint from usage where created_at >= current_date",
+                &[],
+            )
+            .await?;
+        let thousands = |n: usize| (today.get::<_, i64>(n) + 500) / 1000;
+        Ok(text
+            + &format!(
+                "\nTokens today: {}k in ({}k of them cached), {}k out",
+                thousands(0),
+                thousands(1),
+                thousands(2)
+            ))
     }
 
     /// Fails when the task already has the most helpers it may have. The place is
@@ -124,12 +542,12 @@ impl History {
     }
 
     /// Asks the running helpers of a task to stop. See `stop_requested`.
-    pub async fn stop_helpers(&self, task: &Task) -> Result<()> {
+    pub async fn stop_helpers(&self, task: i64) -> Result<()> {
         self.db
             .execute(
                 "update tasks set state = 'waiting', updated_at = now()
                  where parent = $1 and state = 'running'",
-                &[&task.id],
+                &[&task],
             )
             .await?;
         Ok(())
@@ -304,6 +722,18 @@ impl History {
             cached: row.get(1),
             output: row.get(2),
         })
+    }
+}
+
+const TASK_OF_MESSAGE: &str = "select task_id from messages
+    where telegram_id = $1 and task_id is not null order by id desc limit 1";
+
+pub fn duration(time: Duration) -> String {
+    match time.as_secs() {
+        seconds @ 0..100 => format!("{seconds} s"),
+        seconds @ 100..6000 => format!("{} min", (seconds + 30) / 60),
+        seconds @ 6000..172_800 => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+        seconds => format!("{} days", seconds / 86400),
     }
 }
 

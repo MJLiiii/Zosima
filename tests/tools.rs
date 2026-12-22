@@ -35,6 +35,48 @@ async fn shell_reports_output_and_status() {
 }
 
 #[tokio::test]
+async fn shell_gets_the_command_unchanged() {
+    let folder = tempfile::tempdir().unwrap();
+    let command = r#"HOME=changed; X=5; echo "$$|${X}|${HOME}|$X|%h|%%|\\|$(echo in)|a  b""#;
+    let direct = std::process::Command::new("bash")
+        .args(["-c", &command.replace("$$", "PID")])
+        .output()
+        .unwrap();
+    let direct = String::from_utf8(direct.stdout).unwrap();
+    let text = shell(folder.path(), command).await.text;
+    let line = text.lines().nth(1).unwrap();
+    let (pid, rest) = line.split_once('|').unwrap();
+    assert!(pid.parse::<u32>().is_ok(), "{text}");
+    assert_eq!(format!("PID|{rest}\n"), direct);
+}
+
+/// The Nix build has no systemd, and there a command has no limit.
+#[tokio::test]
+async fn a_command_with_too_much_memory_ends_alone() {
+    let units = std::env::var("XDG_RUNTIME_DIR")
+        .is_ok_and(|f| Path::new(&f).join("systemd/private").exists());
+    if !units {
+        return println!("SKIPPED: the user's systemd is not here");
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let command = "f=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); cat $f/memory.max; \
+        echo 100M > $f/memory.max; head -c 400M /dev/zero | tail | wc -c";
+    let output = shell(folder.path(), command).await;
+    let limit: Vec<&str> = output.text.lines().collect();
+    assert!(
+        limit.iter().any(|l| l.parse::<u64>().is_ok()),
+        "{}",
+        output.text
+    );
+    assert!(!output.ok);
+    assert!(
+        output.text.contains("more memory than its limit"),
+        "{}",
+        output.text
+    );
+}
+
+#[tokio::test]
 async fn shell_time_limit_stops_child_processes() {
     let folder = tempfile::tempdir().unwrap();
     let start = Instant::now();

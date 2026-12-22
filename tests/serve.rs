@@ -1,0 +1,524 @@
+//! The service, with a real PostgreSQL, a fake Telegram and a fake model.
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use std::process::Child;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+
+const USER: i64 = 4242;
+
+#[derive(Default)]
+struct Chat {
+    updates: Vec<Value>,
+    /// The number, the newest text and the file of each message from Zosima.
+    sent: Vec<(i64, String, String)>,
+    confirmed: i64,
+    broken: bool,
+    last: i64,
+}
+
+struct Telegram {
+    url: String,
+    chat: Arc<Mutex<Chat>>,
+}
+
+impl Telegram {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let chat = Arc::new(Mutex::new(Chat::default()));
+        let shared = chat.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let chat = shared.clone();
+                tokio::spawn(async move {
+                    let (head, body) = receive(&mut socket).await;
+                    let path = head.split(' ').nth(1).unwrap().to_string();
+                    let answer = if path == "/file/botTEST:TOKEN/docs/notes.txt" {
+                        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nNOTES"
+                            .into()
+                    } else {
+                        let method = path.strip_prefix("/botTEST:TOKEN/").unwrap();
+                        let (status, json) = respond(&chat, method, &body).await;
+                        error(status, "", json)
+                    };
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Self { url, chat }
+    }
+
+    /// The user (or somebody else) sends a message. Returns its number.
+    fn write(&self, from: i64, text: &str, more: Value) -> i64 {
+        let mut chat = self.chat.lock().unwrap();
+        chat.last += 1;
+        let id = chat.last;
+        let mut message = json!({
+            "message_id": id, "from": {"id": from}, "chat": {"id": from}, "text": text
+        });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            message[key] = value.clone();
+        }
+        chat.updates
+            .push(json!({"update_id": 1000 + id, "message": message}));
+        id
+    }
+
+    fn user(&self, text: &str) -> i64 {
+        self.write(USER, text, Value::Null)
+    }
+
+    fn texts(&self) -> Vec<String> {
+        let chat = self.chat.lock().unwrap();
+        chat.sent.iter().map(|(_, text, _)| text.clone()).collect()
+    }
+
+    /// Waits for a message that contains this. Returns its number and text.
+    async fn gets(&self, part: &str) -> (i64, String) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(25) {
+            let chat = self.chat.lock().unwrap().sent.clone();
+            if let Some((id, text, _)) = chat.into_iter().find(|(_, text, _)| text.contains(part)) {
+                return (id, text);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no message with {part:?} in {:#?}", self.texts());
+    }
+}
+
+async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str, Value) {
+    if chat.lock().unwrap().broken {
+        return (
+            "502 Bad Gateway",
+            json!({"ok": false, "description": "broken"}),
+        );
+    }
+    let ok = |result: Value| ("200 OK", json!({"ok": true, "result": result}));
+    let json: Value = serde_json::from_str(body).unwrap_or_default();
+    match method {
+        "getUpdates" => {
+            let first = json["offset"].as_i64().unwrap();
+            let start = Instant::now();
+            loop {
+                let new: Vec<Value> = {
+                    let mut chat = chat.lock().unwrap();
+                    chat.confirmed = chat.confirmed.max(first);
+                    let confirmed = chat.confirmed;
+                    let updates = chat.updates.iter();
+                    let new = updates.filter(|u| u["update_id"].as_i64().unwrap() >= confirmed);
+                    new.cloned().collect()
+                };
+                if !new.is_empty() || json["timeout"] == 0 || start.elapsed().as_secs() >= 2 {
+                    return ok(new.into());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        "sendMessage" => {
+            assert_eq!(json["chat_id"], USER);
+            let text = json["text"].as_str().unwrap();
+            assert!(text.encode_utf16().count() <= 4096);
+            if text.contains("REFUSE") {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "description": "Bad Request: no"}),
+                );
+            }
+            let mut chat = chat.lock().unwrap();
+            chat.last += 1;
+            let id = chat.last;
+            chat.sent.push((id, text.into(), String::new()));
+            ok(json!({"message_id": id}))
+        }
+        "editMessageText" => {
+            let mut chat = chat.lock().unwrap();
+            let id = json["message_id"].as_i64().unwrap();
+            let message = chat.sent.iter_mut().find(|m| m.0 == id).unwrap();
+            message.1 = json["text"].as_str().unwrap().into();
+            ok(json!({"message_id": id}))
+        }
+        "sendDocument" => {
+            let mut chat = chat.lock().unwrap();
+            chat.last += 1;
+            let id = chat.last;
+            chat.sent.push((id, "(file)".into(), body.into()));
+            ok(json!({"message_id": id}))
+        }
+        "getFile" => ok(json!({"file_path": "docs/notes.txt"})),
+        "sendChatAction" | "setMyCommands" => ok(true.into()),
+        other => panic!("unknown method {other}"),
+    }
+}
+
+/// Runs `run: COMMAND` and reports its output. Answers other messages at once.
+fn model(request: &Value) -> String {
+    let items = request["input"].as_array().unwrap();
+    let text = |item: &Value| {
+        item["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    let last = items.last().unwrap();
+    if last["type"] == "function_call_output" {
+        return answer(&format!("RESULT {}", last["output"].as_str().unwrap()));
+    }
+    let said: Vec<String> = items
+        .iter()
+        .filter(|i| i["role"] == "user")
+        .map(text)
+        .collect();
+    match said.last().unwrap().strip_prefix("run: ") {
+        Some(command) => {
+            let command = command.split("\n\n[Other").next().unwrap();
+            shell(&format!("call-{}", items.len()), command)
+        }
+        None => answer(&format!("HEARD {}", said.join(" | "))),
+    }
+}
+
+struct World {
+    place: Place,
+    telegram: Telegram,
+    model: Fake,
+    service: Option<Child>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(mut service) = self.service.take() {
+            let _ = service.kill();
+            let _ = service.wait();
+        }
+        let _ = std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "--quiet",
+                "stop",
+                &format!("{}-*", self.place.units()),
+            ])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+impl World {
+    async fn new() -> Self {
+        let mut world = Self {
+            place: Place::new().await,
+            telegram: Telegram::new().await,
+            model: think(model).await,
+            service: None,
+        };
+        world.start();
+        world
+    }
+
+    fn start(&mut self) {
+        let mut command = self.command(&["serve"]);
+        let log = self.path("service.log");
+        let log = std::fs::File::options().create(true).append(true).open(log);
+        self.service = Some(command.stderr(log.unwrap()).spawn().unwrap());
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut command = self.place.program(&self.model, args);
+        let settings = self.path(".config/zosima");
+        std::fs::write(settings.join("telegram-token"), "TEST:TOKEN\n").unwrap();
+        std::fs::write(settings.join("telegram-user"), format!("{USER}\n")).unwrap();
+        command.env("ZOSIMA_TELEGRAM", &self.telegram.url);
+        command
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.place.folder.path().join(name)
+    }
+
+    /// Like systemd does it.
+    fn stop_service(&mut self) {
+        let mut service = self.service.take().unwrap();
+        let pid = service.id().to_string();
+        std::process::Command::new("kill")
+            .arg(&pid)
+            .status()
+            .unwrap();
+        let start = Instant::now();
+        assert!(service.wait().unwrap().success());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    async fn state(&self, task: i64) -> String {
+        let sql = format!("select state from tasks where id = {task}");
+        self.place.sql("zosima", &sql).await.unwrap().remove(0)
+    }
+
+    async fn is_state(&self, task: i64, state: &str) {
+        for _ in 0..200 {
+            if self.state(task).await == state {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("task {task} is {} and not {state}", self.state(task).await);
+    }
+}
+
+fn has_units() -> bool {
+    let has = std::env::var("XDG_RUNTIME_DIR")
+        .is_ok_and(|f| std::path::Path::new(&f).join("systemd/private").exists());
+    if !has {
+        println!("SKIPPED a part: the user's systemd is not here");
+    }
+    has
+}
+
+fn is_alive(pid_file: &std::path::Path) -> bool {
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    std::path::Path::new("/proc").join(pid.trim()).exists()
+}
+
+#[tokio::test]
+async fn messages_reach_the_right_task() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.write(666, "run: touch stolen", Value::Null);
+    // The right person, but in a group.
+    t.write(USER, "run: touch stolen", json!({"chat": {"id": -5}}));
+    let one = t.user("one");
+    let (first, text) = t.gets("HEARD one").await;
+    assert!(text.contains("[task 1 · "), "{text}");
+    t.user("two");
+    t.gets("HEARD one | two").await;
+    t.user("／new");
+    t.gets("What is the new task?").await;
+    t.user("three");
+    t.gets("HEARD three").await;
+    t.user("/new@my_bot four");
+    t.gets("HEARD four").await;
+    // A reply reaches an older task, and does not change where others go.
+    t.write(
+        USER,
+        "five",
+        json!({"reply_to_message": {"message_id": first}}),
+    );
+    t.gets("HEARD one | two | five").await;
+    t.user("six");
+    t.gets("HEARD four | six").await;
+    // Telegram may deliver a message twice. A new bot counts from 1 again.
+    t.write(USER, "one", json!({"message_id": one}));
+    t.write(USER, "seven", json!({"message_id": one}));
+    t.gets("HEARD four | six | seven").await;
+    t.user("/tasks");
+    let (_, list) = t.gets("Tokens today").await;
+    assert!(
+        list.contains("1 (finished, 0 s ago)") || list.contains(" s ago): one"),
+        "{list}"
+    );
+    assert!(list.contains("3 (finished"), "{list}");
+    assert!(!world.path("stolen").exists());
+    let log = std::fs::read_to_string(world.path("service.log")).unwrap();
+    assert!(log.contains("ignored a message from the Telegram account 666"));
+    assert!(!log.contains("TOKEN"));
+}
+
+#[tokio::test]
+async fn a_message_joins_the_running_task() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("run: touch started; sleep 5; echo slept");
+    wait_for(|| world.path("started").exists()).await;
+    t.gets("Task 1, step 1").await;
+    t.user("and also this");
+    let (_, text) = t.gets("HEARD").await;
+    assert!(text.contains("| and also this"), "{text}");
+    // One request with the result and the message.
+    assert_eq!(world.model.count(), 2);
+    assert!(outputs(&world.model.body(1))[0].contains("slept"));
+    t.gets("Done. Task 1: 1 steps").await;
+}
+
+#[tokio::test]
+async fn a_task_continues_after_a_restart() {
+    let mut world = World::new().await;
+    world
+        .telegram
+        .user("run: touch started; sleep 3; touch survived");
+    wait_for(|| world.path("started").exists()).await;
+    world.stop_service();
+    assert_eq!(world.state(1).await, "running");
+    // Nothing is lost while the service is not there.
+    world.telegram.user("hello again");
+    world.start();
+    let (_, text) = world.telegram.gets("HEARD").await;
+    assert!(text.contains("| hello again"), "{text}");
+    let last = world.model.count() - 1;
+    assert!(outputs(&world.model.body(last))[0].contains("Interrupted"));
+    if has_units() {
+        wait_for(|| world.path("survived").exists()).await;
+    }
+}
+
+#[tokio::test]
+async fn stop_ends_everything_a_task_started() {
+    let mut world = World::new().await;
+    // A child that leaves the group and ignores a polite end, and a helper.
+    let child = "setsid bash -c 'trap \"\" TERM; echo $$ > child; sleep 60; sleep 60' &";
+    let helper = "zosima run 'run: echo $$ > helper; sleep 60' &";
+    let command = format!("run: {child} {helper} echo $$ > main; sleep 60");
+    world.telegram.user(&command);
+    let files = ["child", "helper", "main"].map(|name| world.path(name));
+    let files = if has_units() { &files[..] } else { &files[1..] };
+    wait_for(|| files.iter().all(|file| file.exists())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for file in files {
+        assert!(is_alive(file), "{}", file.display());
+    }
+    world.telegram.user("/stop");
+    world.telegram.gets("Task 1 is stopped").await;
+    world.is_state(1, "waiting").await;
+    assert!(!files.iter().any(|file| is_alive(file)));
+    world.is_state(2, "waiting").await;
+
+    // It stays stopped, also after a restart, until the user writes.
+    world.stop_service();
+    world.start();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.state(1).await, "waiting");
+    world.telegram.user("go on");
+    let (_, text) = world.telegram.gets("HEARD").await;
+    assert!(text.contains("| go on"), "{text}");
+    world.telegram.user("/stop");
+    world.telegram.gets("No task is running").await;
+}
+
+#[tokio::test]
+async fn three_tasks_run_at_once() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    for n in 1..=4 {
+        t.user(&format!(
+            "/new run: touch s{n}; while [ ! -e go{n} ]; do sleep 0.1; done"
+        ));
+    }
+    t.gets("Task 4 waits").await;
+    wait_for(|| (1..=3).all(|n| world.path(&format!("s{n}")).exists())).await;
+    // Each task knows about the others.
+    let bodies: Vec<String> = (0..3).map(|n| world.model.body(n).to_string()).collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("[Other running tasks: "))
+    );
+    t.user("/new later");
+    t.gets("Task 5 waits").await;
+    t.user("/stop 5");
+    t.gets("Task 5 is stopped. It had not started yet.").await;
+    assert!(!world.path("s4").exists());
+    t.user("/stop 2");
+    t.gets("Stopping task 2").await;
+    wait_for(|| world.path("s4").exists()).await;
+    assert_eq!(world.state(1).await, "running");
+    assert_eq!(world.state(5).await, "waiting");
+    std::fs::write(world.path("go1"), "").unwrap();
+    world.is_state(1, "finished").await;
+}
+
+#[tokio::test]
+async fn tasks_pause_without_postgresql() {
+    let mut world = World::new().await;
+    world
+        .telegram
+        .user("/new run: touch s1; while [ ! -e go ]; do sleep 0.1; done");
+    world.telegram.user("/new run: touch s2; sleep 60");
+    wait_for(|| world.path("s1").exists() && world.path("s2").exists()).await;
+    world.place.stop_postgres();
+    world
+        .telegram
+        .gets("PostgreSQL does not work, so all tasks pause")
+        .await;
+    world.telegram.user("/stop 2");
+    world.telegram.gets("Task 2 is stopped").await;
+    world.telegram.user("/tasks");
+    world
+        .telegram
+        .gets("PostgreSQL does not answer. Running")
+        .await;
+    world.telegram.user("/new written without a database");
+    std::fs::write(world.path("go"), "").unwrap();
+    world.telegram.gets("Paused. Task 1").await;
+
+    world.place.start_postgres();
+    world.telegram.gets("PostgreSQL is back").await;
+    world
+        .telegram
+        .gets("HEARD written without a database")
+        .await;
+    // Task 1 goes on, and task 2 stays stopped.
+    world.telegram.gets("RESULT Interrupted").await;
+    world.is_state(1, "finished").await;
+    world.is_state(2, "waiting").await;
+}
+
+#[tokio::test]
+async fn sends_files_and_long_answers() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    let file =
+        json!({"document": {"file_id": "F1", "file_name": "../my notes.txt"}, "caption": "look"});
+    t.write(USER, "", file);
+    let (_, text) = t.gets("HEARD").await;
+    let path = text.split("[The user sent this file: ").nth(1).unwrap();
+    let path = path.split(']').next().unwrap();
+    assert!(path.starts_with(world.path(".local/state/zosima/received").to_str().unwrap()));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "NOTES");
+
+    t.user("/new run: echo CONTENT > out.txt; zosima send --file out.txt here it is; zosima send REFUSE");
+    let (_, text) = t.gets("RESULT").await;
+    assert!(text.contains("sent"), "{text}");
+    assert!(
+        text.contains("not sent: Telegram refused it: Bad Request: no"),
+        "{text}"
+    );
+    let chat = t.chat.lock().unwrap().sent.clone();
+    let (_, _, file) = chat.iter().find(|m| m.1 == "(file)").unwrap();
+    assert!(
+        file.contains("CONTENT") && file.contains("here it is"),
+        "{file}"
+    );
+    assert!(file.contains("filename=\"out.txt\""), "{file}");
+
+    t.user("/new run: for i in $(seq 1200); do echo line $i; done");
+    t.gets("line 1200").await;
+    let parts = t.texts();
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.contains("line 1\n") && !p.contains("line 1200"))
+    );
+}
+
+#[tokio::test]
+async fn an_answer_is_not_lost_when_telegram_is_down() {
+    let mut world = World::new().await;
+    world
+        .telegram
+        .user("run: touch started; sleep 2; echo the end");
+    wait_for(|| world.path("started").exists()).await;
+    world.telegram.chat.lock().unwrap().broken = true;
+    world.is_state(1, "finished").await;
+    world.stop_service();
+    world.telegram.chat.lock().unwrap().broken = false;
+    world.start();
+    world.telegram.gets("the end").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let answers = world.telegram.texts();
+    assert_eq!(answers.iter().filter(|t| t.contains("RESULT")).count(), 1);
+}

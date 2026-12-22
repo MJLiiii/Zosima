@@ -2,8 +2,8 @@
 
 A general agent for NixOS, written in Rust. The design is in [docs/](docs/README.md).
 
-It is not finished. For now it works in a terminal, **with your full access, and no check in code
-stops it**.
+It is not finished. It works in a terminal and on Telegram, **with your full access, and no check in
+code stops it**.
 
 ## Use
 
@@ -25,15 +25,36 @@ Ctrl-C stops it, and its helpers. Continue a task with its number:
 nix run ~/Projects/Zosima -- run --continue 1 "now also do this"
 ```
 
+## Telegram
+
+1. In Telegram, open `@BotFather`, send `/newbot`, and choose a name. It gives you a token.
+2. Save the token in `~/.config/zosima/telegram-token`. The command does not show what you paste:
+
+   ```bash
+   (umask 077; read -rs "token?Token: " && printf %s "$token" > ~/.config/zosima/telegram-token)
+   ```
+
+3. Start the service (`zosima serve`), and send your bot any message. The bot ignores you, but the
+   log shows the number of your account: `journalctl -u zosima | grep ignored`.
+4. Save that number in `~/.config/zosima/telegram-user` and restart the service. Only this account
+   can use the bot.
+
+Then write what you want done. `/new` starts another task, `/tasks` lists them, `/stop` stops one.
+
 ## Develop
 
 ```bash
 nix develop -c cargo test
 ```
 
-`nix build` also runs the tests. `src/agent.rs` is the loop, `src/gateway.rs` the requests to the
-model, `src/history.rs` the database, `src/tools.rs` the tools, and the `src/*.md`
-files the instructions to the model.
+`nix build` also runs the tests. In `src/`:
+
+- `agent.rs`: the loop
+- `gateway.rs`: the requests to the model
+- `history.rs`: the database
+- `tools.rs`: the tools
+- `serve.rs` and `telegram.rs`: the service and the requests to Telegram
+- `*.md`: the instructions to the model
 
 The Nix build skips the tests of the sandbox's network, because it has no network device. `cargo
-test` runs them.
+test` runs them. It has no systemd either, so there the commands run without a memory limit.
