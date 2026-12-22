@@ -182,7 +182,7 @@ For everything else, Zosima gives the model information and advice, not fixed ru
 - `zosima run --sandbox "task"` starts a helper whose tools see only one work folder. It uses two
   small programs from nixpkgs: `bubblewrap` hides the machine, and `pasta` gives internet without
   the services that listen only on this machine. Without `pasta`, a program in the sandbox could
-  reach them. One is OpenCode, which answers without a password.
+  reach them, and some such services have no password.
 - `read` and `edit` also run in the sandbox. A check of the path would not be enough, because a
   program can replace a file with a link.
 - The model decides when to use it. It is advised to use it for unknown code and for reading web
