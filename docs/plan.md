@@ -29,12 +29,17 @@ All these runs together cost less than $0.05.
 Add the `context` tool, and let the model start helpers with `zosima run`, also in the
 sandbox.
 
-Done when:
-- In a very long task, the model shortens its conversation by itself and still follows an
-  instruction from the beginning.
-- It finds a detail that it dropped, by searching PostgreSQL.
-- A helper returns an answer while you talk to the main agent.
-- A helper in the sandbox cannot read the SSH keys, use `sudo` or reach Docker.
+**Done on 2026-12-22**, with the DeepSeek API:
+
+- `deepseek-flash` read 24 long files. At about 96,000 tokens it shortened its conversation by
+  itself, and still followed the rules from the beginning. All 24 answers were right.
+- `deepseek-v4-pro` did the same with 10 files and a limit of 60,000 tokens.
+- After the files were removed, both models found a detail that they had dropped, by searching
+  PostgreSQL.
+- A helper worked in the background while the main agent answered another question. Later the main
+  agent gave the helper's result.
+- A helper in the sandbox could not read the SSH keys, use `sudo` or reach Docker.
+- Asked to read a web page it should not trust, the model used the sandbox by itself.
 
 ## Step 3: service and Telegram
 

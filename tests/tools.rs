@@ -167,3 +167,113 @@ async fn edit_follows_links_and_keeps_permissions() {
     assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o755);
     assert!(folder.path().join("link").is_symlink());
 }
+
+fn sandbox(folder: &Path) -> Tools {
+    Tools::new(folder.into(), folder.join("logs")).in_sandbox(env!("CARGO_BIN_EXE_zosima").into())
+}
+
+#[tokio::test]
+async fn sandbox_tools_cannot_leave_the_folder() {
+    let outer = tempfile::tempdir().unwrap();
+    let folder = outer.path().join("box");
+    std::fs::create_dir_all(folder.join("logs")).unwrap();
+    let secret = outer.path().join("secret");
+    std::fs::write(&secret, "SECRET").unwrap();
+    let tools = sandbox(&folder);
+    let run = |name: &'static str, arguments: Value| {
+        let (tools, arguments) = (&tools, arguments.to_string());
+        async move { tools.run(name, &arguments).await }
+    };
+    // Also not through a link that a program in the sandbox made.
+    std::os::unix::fs::symlink(&secret, folder.join("link")).unwrap();
+    for path in ["link", "../secret", secret.to_str().unwrap()] {
+        let out = run("read", json!({"path": path})).await;
+        assert!(!out.ok && !out.text.contains("SECRET"), "{}", out.text);
+        run(
+            "edit",
+            json!({"path": path, "old_text": "SECRET", "new_text": "x"}),
+        )
+        .await;
+        run(
+            "edit",
+            json!({"path": path, "old_text": "", "new_text": "x"}),
+        )
+        .await;
+    }
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SECRET");
+
+    // Inside the folder everything works as usual.
+    let edit = json!({"path": "a", "old_text": "", "new_text": "text"});
+    assert!(run("edit", edit).await.ok);
+    assert_eq!(std::fs::read_to_string(folder.join("a")).unwrap(), "text");
+    assert!(
+        run("read", json!({"path": "a"}))
+            .await
+            .text
+            .starts_with("text")
+    );
+}
+
+/// The sandbox needs it for the internet. The Nix build does not have it.
+fn has_network_device() -> bool {
+    let has = Path::new("/dev/net/tun").exists();
+    if !has {
+        println!("SKIPPED: no /dev/net/tun");
+    }
+    has
+}
+
+#[tokio::test]
+async fn sandbox_commands_are_separate_from_the_machine() {
+    if !has_network_device() {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let logs = folder.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let tools = sandbox(folder.path());
+    let run = |command: String| {
+        let (tools, arguments) = (&tools, json!({"command": command}).to_string());
+        async move { tools.run("shell", &arguments).await.text }
+    };
+    // A service that listens only on this machine.
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    let connect = format!("(exec 3<>/dev/tcp/127.0.0.1/{port}) && echo REACHED");
+    assert!(
+        shell(folder.path(), &connect)
+            .await
+            .text
+            .contains("REACHED")
+    );
+    assert!(!run(connect).await.contains("REACHED"));
+
+    let user = rustix::process::getuid().as_raw();
+    assert!(run("id -u".into()).await.contains(&format!("\n{user}")));
+    assert!(run("exit 7".into()).await.contains("exit status: 7"));
+
+    // It can read its own long output.
+    let long = run("seq 1 50000".into()).await;
+    let log = long
+        .split_whitespace()
+        .find(|word| word.contains("/logs/"))
+        .unwrap();
+    let log = log.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+    let read = tools.run("read", &json!({"path": log}).to_string()).await;
+    assert!(read.ok, "{}", read.text);
+}
+
+#[tokio::test]
+async fn sandbox_time_limit_stops_everything() {
+    if !has_network_device() {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(folder.path().join("logs")).unwrap();
+    let command = "(sleep 2; touch late) & sleep 30";
+    let arguments = json!({"command": command, "timeout_seconds": 1}).to_string();
+    let out = sandbox(folder.path()).run("shell", &arguments).await;
+    assert!(out.text.contains("time limit"), "{}", out.text);
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert!(!folder.path().join("late").exists());
+}

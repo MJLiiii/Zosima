@@ -3,23 +3,56 @@
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{
+    Pid, Signal, WaitOptions, getgid, getuid, kill_process_group, test_kill_process_group, waitpid,
+};
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 /// Longest text result given to the model, in bytes.
 const MAX_OUTPUT: usize = 30_000;
 const MAX_IMAGE: u64 = 10_000_000;
 const DEFAULT_TIMEOUT: u64 = 120;
 
+/// Where this program is in the sandbox.
+const SANDBOX_PROGRAM: &str = "/run/zosima";
+/// Where the sandbox asks for the addresses of internet names.
+const NAMES: &str = "169.254.1.1";
+/// What the sandbox may read outside its folder. No files of the user, and no
+/// sockets of services.
+const SANDBOX_READS: [&str; 15] = [
+    "/nix/store",
+    "/run/current-system",
+    "/bin",
+    "/usr",
+    "/lib64",
+    "/etc/static",
+    "/etc/profiles",
+    "/etc/ssl",
+    "/etc/nsswitch.conf",
+    "/etc/hosts",
+    "/etc/services",
+    "/etc/protocols",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/localtime",
+];
+
 pub struct Tools {
     folder: PathBuf,
     logs: PathBuf,
     count: AtomicU32,
+    /// This program, if the tools may see only the folder.
+    sandbox: Option<PathBuf>,
+    /// Added to the environment of commands.
+    env: Vec<(&'static str, String)>,
+    grace: Duration,
 }
 
 pub struct Output {
@@ -30,7 +63,7 @@ pub struct Output {
 }
 
 impl Output {
-    fn text(ok: bool, text: String) -> Self {
+    pub fn text(ok: bool, text: String) -> Self {
         Self {
             ok,
             text,
@@ -107,6 +140,31 @@ pub fn definitions() -> Value {
                 "required": ["path", "old_text", "new_text"],
                 "additionalProperties": false
             }
+        },
+        {
+            "type": "function",
+            "name": "context",
+            "description": "Replace your conversation with a shorter one: your summary, and the steps \
+                you want to keep word for word. Everything else leaves your conversation. Use it \
+                alone, not together with other tools.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "All you need to continue: what the user wants, their rules \
+                            and wishes, what is done, what is left, and facts such as paths."
+                    },
+                    "keep": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Step numbers of messages and results to keep unchanged."
+                    }
+                },
+                "required": ["summary"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -114,7 +172,9 @@ pub fn definitions() -> Value {
 /// One line that says what a call does, for the user.
 pub fn describe(arguments: &str) -> String {
     let json: Value = serde_json::from_str(arguments).unwrap_or_default();
-    let main = json["command"].as_str().or(json["path"].as_str());
+    let main = ["command", "path", "summary"]
+        .iter()
+        .find_map(|name| json[name].as_str());
     main.unwrap_or(arguments).to_string()
 }
 
@@ -126,7 +186,29 @@ impl Tools {
             folder,
             logs,
             count: AtomicU32::new(0),
+            sandbox: None,
+            env: Vec::new(),
+            grace: Duration::from_secs(5),
         }
+    }
+
+    /// The tools see only the folder, and commands have no access to the rest of
+    /// the machine. `program` is the file of this program.
+    pub fn in_sandbox(mut self, program: PathBuf) -> Self {
+        self.sandbox = Some(program);
+        self
+    }
+
+    /// Adds a variable to the environment of commands.
+    pub fn with_env(mut self, name: &'static str, value: String) -> Self {
+        self.env.push((name, value));
+        self
+    }
+
+    /// How long a command that must stop may take to end by itself.
+    pub fn with_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
     }
 
     /// Problems are reported to the model as a result, so that it can correct
@@ -135,6 +217,7 @@ impl Tools {
         let result = match serde_json::from_str::<Value>(arguments) {
             Ok(args) if args.is_object() => match name {
                 "shell" => self.shell(&args).await,
+                "read" | "edit" if self.sandbox.is_some() => self.inside(name, arguments).await,
                 "read" => self.read(&args),
                 "edit" => self.edit(&args).map(|text| Output::text(true, text)),
                 other => Err(anyhow::anyhow!("there is no tool named '{other}'")),
@@ -159,10 +242,10 @@ impl Tools {
         let log = std::fs::File::create(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
 
-        let mut child = tokio::process::Command::new("bash")
+        let mut child = self
+            .command("bash", true)
             .arg("-c")
             .arg(command)
-            .current_dir(&self.folder)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -175,11 +258,11 @@ impl Tools {
             ])
             .env("GIT_TERMINAL_PROMPT", "0")
             .spawn()
-            .context("cannot start bash")?;
+            .context("cannot start the command")?;
         let pid = child.id().and_then(|id| Pid::from_raw(id as i32));
         let pid = pid.context("bash has no process number")?;
 
-        let mut group = Group(Some(pid));
+        let mut group = Group(Some(pid), self.grace);
         let status = tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await;
         let (ok, mut head) = match status {
             Ok(status) => {
@@ -206,6 +289,116 @@ impl Tools {
             ok,
             format!("{head}\n{output}").trim_end().to_string(),
         ))
+    }
+
+    /// A command that starts in the folder, and in the sandbox if there is one.
+    fn command(&self, program: &str, internet: bool) -> Command {
+        let Some(this_program) = &self.sandbox else {
+            let mut command = Command::new(program);
+            command
+                .current_dir(&self.folder)
+                .envs(self.env.iter().cloned());
+            return command;
+        };
+        // Everything is separate from the machine. pasta adds the internet, but not
+        // the services that listen only on this machine.
+        let mut command = Command::new(if internet { "pasta" } else { "bwrap" });
+        if internet {
+            let _ = std::fs::write(
+                self.logs.join("resolv.conf"),
+                format!("nameserver {NAMES}\n"),
+            );
+            command.args([
+                "--quiet",
+                "--config-net",
+                "--no-map-gw",
+                "--dns-forward",
+                NAMES,
+            ]);
+            command.args(["-t", "none", "-u", "none", "-T", "none", "-U", "none"]);
+            command.args(["--", "bwrap"]);
+        }
+        command.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+        ]);
+        command.args(["--unshare-cgroup-try", "--die-with-parent", "--new-session"]);
+        if !internet {
+            command.arg("--unshare-net");
+        }
+        let (user, group) = (getuid().as_raw(), getgid().as_raw());
+        command.args(["--uid", &user.to_string(), "--gid", &group.to_string()]);
+        command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+        // The programs of the system, and what they need for the internet.
+        for path in SANDBOX_READS {
+            command.args(["--ro-bind-try", path, path]);
+        }
+        command
+            .arg("--ro-bind")
+            .arg(this_program)
+            .arg(SANDBOX_PROGRAM);
+        // An empty home, which is gone after each command.
+        let home = std::env::var_os("HOME").unwrap_or("/tmp".into());
+        command.arg("--dir").arg(&home);
+        command.arg("--ro-bind-try").arg(&self.logs).arg(&self.logs);
+        if internet {
+            let names = self.logs.join("resolv.conf");
+            command.arg("--ro-bind").arg(names).arg("/etc/resolv.conf");
+        }
+        command.arg("--bind").arg(&self.folder).arg(&self.folder);
+        command.arg("--chdir").arg(&self.folder);
+        // Variables can contain keys.
+        command
+            .arg("--clearenv")
+            .arg("--setenv")
+            .arg("HOME")
+            .arg(&home);
+        for name in ["PATH", "LANG", "TERM", "USER"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.args(["--setenv", name]).arg(value);
+            }
+        }
+        for (name, value) in [
+            ("PAGER", "cat"),
+            ("GIT_PAGER", "cat"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ] {
+            command.args(["--setenv", name, value]);
+        }
+        command.arg("--").arg(program);
+        command
+    }
+
+    /// Runs `read` or `edit` in the sandbox. A check of the path would not be
+    /// enough: a program in the sandbox can replace a file with a link.
+    async fn inside(&self, name: &str, arguments: &str) -> Result<Output> {
+        let mut child = self
+            .command(SANDBOX_PROGRAM, false)
+            .args(["tool", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("cannot start the sandbox")?;
+        let mut stdin = child.stdin.take().context("no input")?;
+        let send = async move { stdin.write_all(arguments.as_bytes()).await };
+        let (sent, output) = tokio::join!(send, child.wait_with_output());
+        let output = output?;
+        let Ok(result) = serde_json::from_slice::<Value>(&output.stdout) else {
+            sent?;
+            bail!(
+                "the sandbox failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        };
+        Ok(Output {
+            ok: result["ok"] == true,
+            text: result["text"].as_str().unwrap_or_default().into(),
+            image: result["image"].as_str().map(str::to_string),
+        })
     }
 
     fn read(&self, args: &Value) -> Result<Output> {
@@ -294,14 +487,24 @@ impl Tools {
     }
 }
 
-/// Kills the process group when dropped, also when the work is cancelled.
-struct Group(Option<Pid>);
+/// Stops the process group when dropped, also when the work is cancelled. First
+/// it asks, so that a helper can stop its own commands too.
+struct Group(Option<Pid>, Duration);
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            let _ = kill_process_group(pid, Signal::KILL);
+        let Some(pid) = self.0 else { return };
+        let _ = kill_process_group(pid, Signal::TERM);
+        let start = Instant::now();
+        while start.elapsed() < self.1 {
+            // The group exists until its first process is collected.
+            let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+            if test_kill_process_group(pid).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 

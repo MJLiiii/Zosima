@@ -76,11 +76,32 @@ impl Place {
             .collect())
     }
 
+    /// The real program, with this folder as its home.
+    fn program(&self, fake: &Fake, args: &[&str]) -> Command {
+        let home = self.folder.path();
+        std::fs::create_dir_all(home.join(".config/zosima")).unwrap();
+        std::fs::write(home.join(".config/zosima/gateway-key"), "test-key\n").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zosima"));
+        command
+            .args(args)
+            .current_dir(home)
+            .env("HOME", home)
+            .env("ZOSIMA_GATEWAY", &fake.url)
+            .env("ZOSIMA_DATABASE", self.database("zosima"))
+            .env_remove("ZOSIMA_PARENT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
     async fn agent(&self, fake: &Fake) -> (Agent, Task) {
         let history = History::open(&self.database("zosima"), "reader")
             .await
             .unwrap();
-        let task = history.new_task("test", "/", "gpt-test").await.unwrap();
+        let task = history
+            .new_task("test", "/", "gpt-test", None, false)
+            .await
+            .unwrap();
         let gateway = Gateway::new(&fake.url, "test-key")
             .unwrap()
             .with_first_wait(Duration::from_millis(5));
@@ -91,6 +112,7 @@ impl Place {
                 history,
                 tools,
                 instructions: "Be good.".into(),
+                max_context: 1000,
             },
             task,
         )
@@ -118,38 +140,51 @@ async fn serve(responses: Vec<String>) -> Fake {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     tokio::spawn(async move {
-        for response in responses {
+        let mut responses = responses.into_iter();
+        loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                bytes.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&bytes);
-                let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                    continue;
-                };
-                let length: usize = head
-                    .lines()
-                    .find_map(|l| {
-                        l.to_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(str::to_owned)
-                    })
+            let (head, body) = receive(&mut socket).await;
+            let response = if head.starts_with("GET") {
+                error(
+                    "200 OK",
+                    "",
+                    json!({"data": [{"id": "gpt-test"}, {"id": "gpt-mini"}]}),
+                )
+            } else {
+                seen.lock()
                     .unwrap()
-                    .parse()
-                    .unwrap();
-                if body.len() >= length {
-                    let body = serde_json::from_str(body).unwrap();
-                    seen.lock().unwrap().push((head.to_string(), body));
-                    break;
-                }
-            }
+                    .push((head, serde_json::from_str(&body).unwrap()));
+                let Some(response) = responses.next() else {
+                    return;
+                };
+                response
+            };
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
         }
     });
     Fake { url, requests }
+}
+
+async fn receive(socket: &mut tokio::net::TcpStream) -> (String, String) {
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        bytes.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&bytes);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let lower = head.to_lowercase();
+        let length = lower
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "));
+        let length: usize = length.map_or(0, |length| length.parse().unwrap());
+        if body.len() >= length {
+            return (head.to_string(), body.to_string());
+        }
+    }
 }
 
 fn stream(events: &[Value]) -> String {
@@ -486,8 +521,6 @@ async fn shows_images_to_the_model() {
 async fn continues_after_a_crash() {
     let place = Place::new().await;
     let home = place.folder.path();
-    std::fs::create_dir_all(home.join(".config/zosima")).unwrap();
-    std::fs::write(home.join(".config/zosima/gateway-key"), "test-key\n").unwrap();
     let fake = serve(vec![
         stream(&reply(&[
             call("1", "shell", json!({"command": "echo first"})),
@@ -497,18 +530,7 @@ async fn continues_after_a_crash() {
         answer("Recovered."),
     ])
     .await;
-    let zosima = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zosima"));
-        command
-            .args(args)
-            .current_dir(home)
-            .env("HOME", home)
-            .env("ZOSIMA_GATEWAY", &fake.url)
-            .env("ZOSIMA_DATABASE", place.database("zosima"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
-    };
+    let zosima = |args: &[&str]| place.program(&fake, args);
     let mut first = zosima(&["run", "do", "it"]).spawn().unwrap();
     for _ in 0..200 {
         if home.join("started").exists() {
@@ -547,4 +569,260 @@ async fn continues_after_a_crash() {
     assert!(outputs[1].contains("may even still be running"));
     assert!(outputs[2].contains("Not started"));
     assert!(!home.join("never").exists());
+}
+
+async fn wait_for(what: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if what() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("it did not happen");
+}
+
+fn shell(id: &str, command: &str) -> String {
+    stream(&reply(&[call(id, "shell", json!({"command": command}))]))
+}
+
+#[tokio::test]
+async fn shortens_the_conversation() {
+    let place = Place::new().await;
+    let context = |id: &str, arguments: Value| stream(&reply(&[call(id, "context", arguments)]));
+    let fake = serve(vec![
+        shell("1", "echo KEEP-ME"),
+        shell("2", "echo DROP-ME"),
+        stream(&reply(&[
+            call("3", "context", json!({"summary": "too early"})),
+            call("4", "shell", json!({"command": "echo together"})),
+        ])),
+        context("5", json!({"summary": "S", "keep": [1, 999]})),
+        context("6", json!({"keep": [1]})),
+        // The message is step 1, the first call 2, and its result 3.
+        context("7", json!({"summary": "SUMMARY", "keep": [3]})),
+        answer("Done."),
+        context("8", json!({"summary": "SECOND", "keep": [1]})),
+        answer("Again."),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    assert_eq!(
+        agent.run(&task, Some("THE-RULE"), &|_| {}).await.unwrap(),
+        "Done."
+    );
+
+    // The model sees the numbers and the size.
+    let first = fake.body(1);
+    assert_eq!(first["input"][0]["content"][1]["text"], "[step 1]");
+    assert!(
+        outputs(&first)[0].ends_with("[step 3; conversation: 105 tokens]"),
+        "{first}"
+    );
+    let failed = outputs(&fake.body(5));
+    assert!(
+        failed[2].contains("alone") && failed[3].contains("together"),
+        "{failed:?}"
+    );
+    assert!(failed[4].contains("no step 999"), "{failed:?}");
+    assert!(failed[5].contains("summary is missing"), "{failed:?}");
+
+    let new = fake.body(6);
+    assert_eq!(new["input"].as_array().unwrap().len(), 1);
+    let text = new["input"].to_string();
+    assert!(
+        text.contains("SUMMARY") && text.contains("KEEP-ME") && text.contains("result of shell")
+    );
+    assert!(!text.contains("DROP-ME") && !text.contains("THE-RULE"));
+    assert!(text.contains("User messages not kept: steps 1."), "{text}");
+
+    // It continues from the short conversation, and can bring back what it dropped.
+    drop(agent);
+    let (mut agent, _) = place.agent(&fake).await;
+    assert_eq!(
+        agent.run(&task, Some("more"), &|_| {}).await.unwrap(),
+        "Again."
+    );
+    let length = |n: usize| fake.body(n)["input"].as_array().unwrap().len();
+    assert_eq!((length(7), length(8)), (3, 1));
+    let text = fake.body(8)["input"].to_string();
+    assert!(
+        text.contains("SECOND")
+            && text.contains("message from the user")
+            && text.contains("THE-RULE")
+    );
+
+    // Nothing is lost in the history.
+    let found = "select count(*) from steps where text like '%DROP-ME%' and kind like '%output'";
+    assert_eq!(place.sql("zosima", found).await.unwrap(), ["1"]);
+}
+
+#[tokio::test]
+async fn warns_before_the_conversation_is_too_long() {
+    let place = Place::new().await;
+    let fake = serve(vec![shell("1", "true"), shell("2", "true"), answer("ok")]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.max_context = 120; // The fake model always reports 105.
+    agent.run(&task, Some("go"), &|_| {}).await.unwrap();
+    assert!(outputs(&fake.body(1))[0].contains("Use the context tool now"));
+}
+
+#[tokio::test]
+async fn starts_a_helper_that_returns_its_answer() {
+    let place = Place::new().await;
+    let fake = serve(vec![
+        shell(
+            "1",
+            "zosima run --model gpt-mini 'the part'; echo status $?",
+        ),
+        // The helper.
+        shell("2", "zosima run 'too deep'; echo status $?"),
+        answer("PART-DONE"),
+        // The main agent again.
+        answer("All done."),
+    ])
+    .await;
+    let run = tokio::process::Command::from(place.program(&fake, &["run", "the", "whole"]));
+    let run = { run }.output().await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "All done.\n",
+        "{run:?}"
+    );
+
+    let (main, helper) = (fake.body(0), fake.body(1));
+    assert_eq!(helper["model"], "gpt-mini");
+    assert_eq!(
+        helper["input"].as_array().unwrap().len(),
+        1,
+        "it knows only its part"
+    );
+    assert!(
+        helper["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("You are a helper")
+    );
+    let main = main["instructions"].as_str().unwrap();
+    assert!(
+        !main.contains("You are a helper") && main.contains("gpt-mini, gpt-test"),
+        "{main}"
+    );
+    assert!(outputs(&fake.body(2))[0].contains("cannot start helpers"));
+    let result = &outputs(&fake.body(3))[0];
+    assert!(result.contains("PART-DONE\nstatus 0"), "{result}");
+    let tasks = "select concat(id, ' ', parent, ' ', state) from tasks order by id";
+    assert_eq!(
+        place.sql("zosima", tasks).await.unwrap(),
+        ["1  finished", "2 1 finished"]
+    );
+}
+
+#[tokio::test]
+async fn limits_the_number_of_helpers() {
+    let place = Place::new().await;
+    let database = place.database("zosima");
+    let mut helpers = Vec::new();
+    for _ in 0..3 {
+        let helper = History::open(&database, "").await.unwrap();
+        helper.take_helper_place(7).await.unwrap();
+        helpers.push(helper);
+    }
+    let fourth = History::open(&database, "").await.unwrap();
+    assert!(fourth.take_helper_place(7).await.is_err());
+    fourth.take_helper_place(8).await.unwrap(); // Another task has its own places.
+    helpers.pop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fourth.take_helper_place(7).await.unwrap();
+}
+
+/// Stops the main agent. Its helper must stop, and also the helper's command.
+async fn stops_helper(start: &str) {
+    let place = Place::new().await;
+    let home = place.folder.path();
+    let mut replies = vec![shell("1", start)];
+    if start.ends_with('&') {
+        // The order of these two does not matter: both run a long command.
+        replies.push(shell(
+            "2",
+            "touch a-$ZOSIMA_PARENT; sleep 6; touch late-$ZOSIMA_PARENT",
+        ));
+    }
+    replies.push(shell(
+        "3",
+        "touch a-$ZOSIMA_PARENT; sleep 6; touch late-$ZOSIMA_PARENT",
+    ));
+    let fake = serve(replies).await;
+    let mut main = place.program(&fake, &["run", "whole"]).spawn().unwrap();
+    wait_for(|| home.join("a-none").exists()).await;
+    let start = Instant::now();
+    let pid = rustix::process::Pid::from_child(&main);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let states = "select state from tasks order by id";
+    loop {
+        let states = place.sql("zosima", states).await.unwrap();
+        if states == ["waiting", "waiting"] && main.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{states:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(7).saturating_sub(start.elapsed())).await;
+    assert!(
+        !home.join("late-none").exists(),
+        "the helper's command still ran"
+    );
+    assert!(!home.join("late-1").exists(), "the main command still ran");
+}
+
+#[tokio::test]
+async fn stopping_also_stops_a_helper() {
+    stops_helper("zosima run part").await;
+}
+
+#[tokio::test]
+async fn stopping_also_stops_a_helper_in_the_background() {
+    stops_helper("zosima run part &").await;
+}
+
+#[tokio::test]
+async fn a_sandboxed_helper_sees_only_its_folder() {
+    // The sandbox needs it for the internet. The Nix build does not have it.
+    if !std::path::Path::new("/dev/net/tun").exists() {
+        return println!("SKIPPED: no /dev/net/tun");
+    }
+    let place = Place::new().await;
+    std::fs::write(place.folder.path().join("private"), "SECRET").unwrap();
+    let fake = serve(vec![
+        shell(
+            "1",
+            "zosima run --sandbox x; mkdir box; cd box; echo inside > f; zosima run --sandbox part",
+        ),
+        shell("2", "ls -A ..; cat ../private; env; echo new >> f"),
+        stream(&reply(&[call("3", "read", json!({"path": "../private"}))])),
+        stream(&reply(&[call("4", "read", json!({"path": "f"}))])),
+        answer("BOX-DONE"),
+        answer("Done."),
+    ])
+    .await;
+    let run = tokio::process::Command::from(place.program(&fake, &["run", "whole"]));
+    let run = { run }.output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Done.\n", "{run:?}");
+    let seen = outputs(&fake.body(4));
+    assert!(
+        !seen.concat().contains("SECRET") && !seen.concat().contains("ZOSIMA_DATABASE"),
+        "{seen:?}"
+    );
+    assert!(seen[1].contains("cannot read"), "{seen:?}");
+    assert!(seen[2].starts_with("inside\nnew\n"), "{seen:?}");
+    assert!(
+        fake.body(1)["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("in a sandbox")
+    );
+    let main = &outputs(&fake.body(5))[0];
+    assert!(
+        main.contains("below your home") && main.contains("BOX-DONE"),
+        "{main}"
+    );
 }

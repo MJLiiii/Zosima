@@ -65,6 +65,20 @@ impl Gateway {
         self
     }
 
+    /// The names of all models that can be used.
+    pub async fn models(&self) -> Result<Vec<String>> {
+        let url = self.url.replace("/responses", "/models");
+        let request = self.http.get(url).bearer_auth(&self.key);
+        let answer = request.send().await?.error_for_status()?.text().await?;
+        let answer: Value = serde_json::from_str(&answer)?;
+        let models = answer["data"].as_array().into_iter().flatten();
+        let mut names: Vec<_> = models
+            .filter_map(|model| Some(model["id"].as_str()?.to_string()))
+            .collect();
+        names.sort(); // The gateway changes the order.
+        Ok(names)
+    }
+
     /// Asks the model. Repeats the request when that can help, and waits when
     /// the plan's limit is reached.
     pub async fn ask(&self, request: &Request<'_>, on: OnEvent<'_>) -> Result<Reply> {
@@ -256,8 +270,12 @@ impl Failure {
     }
 }
 
-pub fn message(text: &str) -> Value {
-    json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] })
+/// A message from the user, with its step number.
+pub fn message(text: &str, step: i64) -> Value {
+    json!({ "type": "message", "role": "user", "content": [
+        { "type": "input_text", "text": text },
+        { "type": "input_text", "text": format!("[step {step}]") }
+    ] })
 }
 
 /// The readable part of an item. Empty for reasoning, which is encrypted.

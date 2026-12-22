@@ -2,7 +2,9 @@
   lib,
   rustPlatform,
   bash,
+  bubblewrap,
   makeWrapper,
+  passt,
   postgresql_18,
 }:
 rustPlatform.buildRustPackage {
@@ -24,11 +26,18 @@ rustPlatform.buildRustPackage {
   # The tests start their own database.
   nativeCheckInputs = [
     bash
+    bubblewrap
     postgresql_18
   ];
-  # The shell tool needs bash, also when the service has a short PATH.
+  # The tools need these, also when the service has a short PATH.
   postInstall = ''
-    wrapProgram $out/bin/zosima --suffix PATH : ${lib.makeBinPath [ bash ]}
+    wrapProgram $out/bin/zosima --suffix PATH : ${
+      lib.makeBinPath [
+        bash
+        bubblewrap
+        passt
+      ]
+    }
   '';
 
   meta.mainProgram = "zosima";

@@ -10,7 +10,8 @@ create table if not exists tasks (
     updated_at timestamptz not null default now()
 );
 
--- One row for each message, model reply, tool call and tool result.
+-- One row for each message, model reply, tool call and tool result. A row of kind
+-- 'context' replaces everything before it in the conversation.
 create table if not exists steps (
     id bigint generated always as identity primary key,
     task_id bigint not null references tasks,
@@ -20,6 +21,10 @@ create table if not exists steps (
     item jsonb not null,
     created_at timestamptz not null default now()
 );
+
+-- Added later. A helper has a parent, the task that started it.
+alter table tasks add column if not exists parent bigint references tasks;
+alter table tasks add column if not exists sandbox boolean not null default false;
 
 create index if not exists steps_task on steps (task_id, id);
 

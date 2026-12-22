@@ -19,6 +19,8 @@
           cargo
           clippy
           postgresql_18 # For the tests.
+          bubblewrap
+          passt
           rustc
           rustfmt
         ];

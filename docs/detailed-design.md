@@ -76,20 +76,23 @@ For everything else, Zosima gives the model information and advice, not fixed ru
 - When the exact same step fails five times in a row, code points this out to the model. The model
   decides what to do. (Changed because of rule 1. Before, code paused the task.)
 - The model manages its own context. There is no fixed size or fixed method:
-  - It always sees how large its conversation is.
+  - Each result ends with its step number and the size of the conversation.
   - A `context` tool replaces the conversation with what the model chooses: its own summary, plus
-    the messages and results it wants to keep word for word.
+    the messages and results it wants to keep word for word. It names them by step number, also
+    ones that it dropped before. It is told which of your messages it did not keep.
   - It decides when to do this, what to keep and what to drop. It is told what matters: a long
     conversation costs more at every step, but each replacement also costs money once, and your
     instructions must not get lost.
   - The full text stays in PostgreSQL, so the model can look up anything it dropped.
-  - One limit comes from outside: a request larger than the model's maximum fails. Close to that
-    size, code tells the model that it must use `context` now. If that fails too, the task pauses
+  - One limit comes from outside: a request larger than the model's maximum fails. From 85% of
+    that size, code tells the model that it must use `context` now. The maximum is a setting,
+    1,000,000 tokens, because CLIProxyAPI does not report it. If that fails too, the task pauses
     and tells you.
 - The model may start helper agents with `zosima run`, and decides when. A helper gets one
   part of the task, works in its own conversation and returns only its answer. Code sets two
   limits: helpers cannot start more helpers, and at most three run at once per task. Your messages
-  always go to the main agent, and `/stop` also stops its helpers.
+  always go to the main agent, and `/stop` also stops its helpers. Any program can stop a task by
+  setting its state in PostgreSQL to waiting; the task checks this every second.
 - A helper is a normal command, so it can run in the background while the main agent answers you.
 
 ## 3. Tools
@@ -176,21 +179,31 @@ For everything else, Zosima gives the model information and advice, not fixed ru
 ## 11. Sandbox
 
 - Normal commands run as `mjli` with full access.
-- `zosima run --sandbox "task"` starts a helper whose tools see only one work folder. It uses
-  `bubblewrap`, a small program from nixpkgs.
+- `zosima run --sandbox "task"` starts a helper whose tools see only one work folder. It uses two
+  small programs from nixpkgs: `bubblewrap` hides the machine, and `pasta` gives internet without
+  the services that listen only on this machine. Without `pasta`, a program in the sandbox could
+  reach them. One is OpenCode, which answers without a password.
+- `read` and `edit` also run in the sandbox. A check of the path would not be enough, because a
+  program can replace a file with a link.
 - The model decides when to use it. It is advised to use it for unknown code and for reading web
   pages.
-- Limits: the model can forget to use it. The helper's answer can still contain a trick from a web
-  page. The sandbox has internet, so anything in its work folder could be sent out.
 
-A test on `ms02` with `bubblewrap`, a small program from nixpkgs:
+Tested on `ms02`:
 
 | A command can... | Normal | In the sandbox |
 | --- | --- | --- |
 | See the SSH keys and `~/Nixdotfiles` | Yes | No |
 | Use `sudo`, Docker or the user's systemd | Yes | No |
-| Reach the PostgreSQL socket | Yes | No |
-| Write in the home folder | Yes | No |
+| Reach PostgreSQL, the model gateway and other local services | Yes | No |
+| Write in the home folder | Yes | No. It sees an empty one, which is gone after each command. |
 | Write in its work folder | Yes | Yes |
 | Use the internet | Yes | Yes |
+| Reach other devices in the home network | Yes | **Yes** |
 | Run `nix` | Yes | No. Programs must be fetched before it starts. |
+
+Limits:
+
+- The model can forget to use it.
+- The helper's answer can still contain a trick from a web page.
+- It has internet, so anything in its work folder could be sent out.
+- Its work folder stays untrusted. The model is told not to run code or Git there outside a sandbox.

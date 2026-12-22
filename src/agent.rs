@@ -2,9 +2,9 @@
 
 use crate::gateway::{self, Gateway, Request, item_text};
 use crate::history::{History, Task};
-use crate::tools::{self, Tools};
+use crate::tools::{self, Output, Tools};
 use crate::{Event, OnEvent};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 /// Tell the model when the same call failed in the same way this many times.
@@ -15,6 +15,8 @@ pub struct Agent {
     pub history: History,
     pub tools: Tools,
     pub instructions: String,
+    /// The longest conversation that the model can read, in tokens.
+    pub max_context: i64,
 }
 
 impl Agent {
@@ -27,16 +29,29 @@ impl Agent {
         on: OnEvent<'_>,
     ) -> Result<String> {
         let mut items = self.history.items(task).await?;
-        let mut new = interrupted_calls(&items);
-        new.extend(message.map(gateway::message));
-        if new.is_empty() && items.last().is_none_or(|last| last["role"] == "assistant") {
+        let interrupted = interrupted_calls(&items);
+        if interrupted.is_empty()
+            && message.is_none()
+            && items.last().is_none_or(|last| last["role"] == "assistant")
+        {
             bail!(
                 "task {} is finished; give it a message to continue",
                 task.id
             );
         }
         self.history.set_state(task, "running").await?;
-        items.extend(self.history.add(task, new, None).await?);
+        for (call, text) in interrupted {
+            let item = |step| result(&call, format!("{text}\n[step {step}]").into());
+            items.push(
+                self.history
+                    .add_numbered(task, "function_call_output", item)
+                    .await?,
+            );
+        }
+        if let Some(text) = message {
+            let item = |step| gateway::message(text, step);
+            items.push(self.history.add_numbered(task, "message", item).await?);
+        }
 
         let tools = tools::definitions();
         let conversation = format!("zosima-{}", task.id);
@@ -72,14 +87,32 @@ impl Agent {
                 on(Event::Note(&text));
             }
 
-            for call in of_type("function_call") {
+            // The next request also contains the reply.
+            let size = reply.usage.input + reply.usage.output;
+            let calls: Vec<&Value> = of_type("function_call").collect();
+            for call in &calls {
                 let name = call["name"].as_str().unwrap_or_default();
                 let arguments = call["arguments"].as_str().unwrap_or_default();
                 on(Event::ToolStart {
                     name,
                     detail: &tools::describe(arguments),
                 });
-                let mut output = self.tools.run(name, arguments).await;
+                let mut output = if name != "context" {
+                    self.tools.run(name, arguments).await
+                } else if calls.len() > 1 {
+                    Output::text(
+                        false,
+                        "Error: use context alone, not together with other tools".into(),
+                    )
+                } else {
+                    match self.shorten(task, arguments).await {
+                        Ok(start) => {
+                            items = vec![start];
+                            break;
+                        }
+                        Err(error) => Output::text(false, format!("Error: {error:#}")),
+                    }
+                };
                 on(Event::ToolEnd {
                     ok: output.ok,
                     output: &output.text,
@@ -100,10 +133,41 @@ impl Agent {
                         );
                     }
                 }
-                let result = result(call, output.into_content());
-                items.extend(self.history.add(task, vec![result], None).await?);
+                let near_limit = size > self.max_context * 85 / 100;
+                let item = |step| {
+                    output.text += &format!("\n[step {step}; conversation: {size} tokens]");
+                    if near_limit {
+                        output.text += &format!(
+                            "\n[This is close to your limit of {} tokens. Use the context tool \
+                             now. Above the limit, no request works.]",
+                            self.max_context
+                        );
+                    }
+                    result(call, output.into_content())
+                };
+                items.push(
+                    self.history
+                        .add_numbered(task, "function_call_output", item)
+                        .await?,
+                );
             }
         }
+    }
+
+    /// The context tool.
+    async fn shorten(&self, task: &Task, arguments: &str) -> Result<Value> {
+        let arguments: Value =
+            serde_json::from_str(arguments).context("the arguments are not JSON")?;
+        let summary = arguments["summary"].as_str().unwrap_or_default().trim();
+        if summary.is_empty() {
+            bail!("summary is missing");
+        }
+        let keep = match &arguments["keep"] {
+            Value::Null => Vec::new(),
+            list => serde_json::from_value(list.clone())
+                .context("keep must be a list of step numbers")?,
+        };
+        self.history.shorten(task, summary, &keep).await
     }
 }
 
@@ -112,7 +176,7 @@ fn result(call: &Value, output: Value) -> Value {
 }
 
 /// Every call needs a result, also when the work was stopped in the middle.
-fn interrupted_calls(items: &[Value]) -> Vec<Value> {
+fn interrupted_calls(items: &[Value]) -> Vec<(Value, &'static str)> {
     let has_result = |call: &Value| {
         items
             .iter()
@@ -130,6 +194,6 @@ fn interrupted_calls(items: &[Value]) -> Vec<Value> {
         .iter()
         .filter(|i| i["type"] == "function_call" && !has_result(i))
         .zip(texts)
-        .map(|(call, text)| result(call, text.into()))
+        .map(|(call, text)| (call.clone(), text))
         .collect()
 }
