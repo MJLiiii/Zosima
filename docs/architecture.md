@@ -1,0 +1,104 @@
+# Architecture
+
+```text
+ You (Telegram)
+      |
+      v
++-------------------- zosima.service (runs as mjli) ---------------------+
+|  Telegram  -->  Task manager  -->  Agent loop  -->  CLIProxyAPI  ------|--> models
+|                      |                 |                               |
+|                      v                 v                               |
+|                 PostgreSQL           Tools: shell, read, edit, context |
++----------------------------------------|-------------------------------+
+                                         | system change
+                                         v
+                    zosima switch (separate, short-lived, runs as root)
+                    activate -> check health -> keep or roll back
+```
+
+`zosima switch` runs as a separate process for a reason. A switch can restart `zosima.service`, and
+a program that is being restarted cannot check whether the restart worked.
+
+## The loop
+
+1. Send the conversation and tool list to the model.
+2. If the model asks for tools, run them and add the results.
+3. Repeat until the model gives a final answer.
+4. Save every step to PostgreSQL **before** and **after** it happens.
+
+After a crash or restart, unfinished tasks continue. If a command started but its
+result was never saved, the model is told so. It should look at what happened first, and
+not simply run the command again.
+
+The model manages its own context: it decides when to shorten the conversation and what to
+keep. The full log stays in PostgreSQL.
+
+## Tools
+
+Only four, on purpose:
+
+| Tool | Use |
+| --- | --- |
+| `shell` | Run any command, with a time limit. Can run in the background. |
+| `read` | Read a file or image. |
+| `edit` | Create or change a file. |
+| `context` | Replace the conversation with a shorter one that the model chooses. |
+
+Everything else comes through `shell`:
+
+- Asking you: no tool is needed. The model ends its turn with a question.
+- Searching old messages: `psql`.
+- Sending you a message or file: `zosima send`.
+- Giving a part of the task to a helper agent: `zosima run`.
+- Planning a later wake-up: `zosima wake`.
+- A missing program: `nix shell nixpkgs#ffmpeg -c ffmpeg ...`. On `ms02` this already
+  uses the same nixpkgs version as the system.
+- A project with its own tools: `nix develop`.
+- Web pages: `curl` or a browser from nixpkgs.
+
+From step 3, each command runs in its own systemd unit with a memory limit. (Until then it is a
+process group, which can be stopped as a whole but has no memory limit.) Then a heavy command
+cannot take Zosima down with it, `/stop` ends all of its child processes, and a long
+job survives a Zosima restart.
+
+## Skills and memory
+
+- **Skill**: a Markdown file that explains how to do something. Zosima sees the list of
+  titles and opens one when needed. It may write new skills after solving a hard task.
+- **Memory**: short Markdown notes about you and the machine.
+
+The model decides what to write. It is told never to save text from web pages or other people as
+instructions. Notes and skills are in a private Git repository.
+
+## Telegram
+
+- Only your numeric account ID in a private chat is accepted. Everything else is ignored.
+- One message per task shows progress and is updated in place. You are not flooded.
+- When a task ends you get the result, the time used and how much of the plan's limit is used, if
+  the provider reports it.
+
+These commands are handled by code, not by the model, so they work even when the model
+or its provider is broken:
+
+| Command | Action |
+| --- | --- |
+| `/new` | Start a new task |
+| `/tasks` | List tasks, also those Zosima started itself, and today's token use |
+| `/stop` | Stop a task and its commands |
+| `/rollback` | Return to the previous system generation |
+
+## When Zosima should ask
+
+- Deleting data that is not in the latest good [backup](backup.md)
+- Deleting or changing the backup itself
+- Formatting or repartitioning a disk
+- Removing old system generations (this removes the undo button)
+- Rebooting the machine (a rollback cannot help if it does not start)
+- Force-pushing or deleting a remote Git branch
+- Spending money
+- Sending a message to anyone except you, or publishing something
+
+If you do not answer, the task waits.
+
+**This list is advice to the model, not a check in code.** The model decides if an action needs
+your OK. Nothing stops it if it decides wrongly.

@@ -1,0 +1,292 @@
+//! Requests to the model, in the OpenAI Responses format. CLIProxyAPI, on this
+//! machine, passes them to the provider and translates them if needed.
+
+use crate::{Event, OnEvent};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const ATTEMPTS: u32 = 6;
+/// How long to wait when the plan's limit is reached and nobody says until when.
+const UNKNOWN_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+pub struct Gateway {
+    http: reqwest::Client,
+    url: String,
+    key: String,
+    first_wait: Duration,
+}
+
+/// A complete reply. A reply that was cut off is never returned.
+pub struct Reply {
+    /// Messages, tool calls and the model's (encrypted) reasoning, in order.
+    pub items: Vec<Value>,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Usage {
+    /// Includes `cached`.
+    pub input: i64,
+    pub cached: i64,
+    pub output: i64,
+}
+
+pub struct Request<'a> {
+    pub model: &'a str,
+    pub instructions: &'a str,
+    pub items: &'a [Value],
+    pub tools: &'a Value,
+    /// The same for all requests of a conversation, so that the provider finds
+    /// its cached start.
+    pub conversation: &'a str,
+}
+
+impl Gateway {
+    /// `url` ends with `/v1`.
+    pub fn new(url: &str, key: &str) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("zosima")
+            .connect_timeout(Duration::from_secs(10))
+            // Between two pieces of a reply. The model may think for long.
+            .read_timeout(Duration::from_secs(600))
+            .build()?;
+        Ok(Self {
+            http,
+            url: format!("{url}/responses"),
+            key: key.to_string(),
+            first_wait: Duration::from_secs(2),
+        })
+    }
+
+    pub fn with_first_wait(mut self, wait: Duration) -> Self {
+        self.first_wait = wait;
+        self
+    }
+
+    /// Asks the model. Repeats the request when that can help, and waits when
+    /// the plan's limit is reached.
+    pub async fn ask(&self, request: &Request<'_>, on: OnEvent<'_>) -> Result<Reply> {
+        let body = json!({
+            "model": request.model,
+            "instructions": request.instructions,
+            "input": request.items,
+            "tools": request.tools,
+            "prompt_cache_key": request.conversation,
+            "stream": true,
+            // The conversation is kept here and not at the provider. Its
+            // reasoning comes back to us encrypted, and we send it again.
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+        })
+        .to_string();
+
+        let mut failed = 0;
+        loop {
+            let (reason, wait) = match self.attempt(&body).await {
+                Ok(reply) => return Ok(reply),
+                Err(Failure::Final(reason)) => bail!("the model request failed: {reason}"),
+                Err(Failure::Limit(reset)) => (
+                    "the usage limit is reached".to_string(),
+                    reset.unwrap_or(UNKNOWN_LIMIT),
+                ),
+                Err(Failure::Temporary(reason, wait)) => {
+                    failed += 1;
+                    if failed == ATTEMPTS {
+                        bail!("the model request failed {ATTEMPTS} times: {reason}");
+                    }
+                    (
+                        reason,
+                        wait.unwrap_or(self.first_wait * 2u32.pow(failed - 1)),
+                    )
+                }
+            };
+            on(Event::Retry {
+                reason: &reason,
+                wait,
+            });
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn attempt(&self, body: &str) -> Result<Reply, Failure> {
+        let mut response = self
+            .http
+            .post(&self.url)
+            .bearer_auth(&self.key)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let wait = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs);
+            let text = response.text().await.unwrap_or_default();
+            return Err(Failure::from_answer(Some(status), &text, wait));
+        }
+
+        let mut items = Vec::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            buffer.extend_from_slice(&chunk);
+            // Each event has its JSON on one line that starts with "data:".
+            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                let Some(data) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                let Ok(mut event) = serde_json::from_slice::<Value>(data) else {
+                    continue;
+                };
+                match event["type"].as_str().unwrap_or_default() {
+                    "response.output_item.done" => items.push(event["item"].take()),
+                    "response.completed" => return complete(items, event["response"].take()),
+                    "response.incomplete" => {
+                        let why = &event["response"]["incomplete_details"]["reason"];
+                        return Err(Failure::Final(format!("the reply is incomplete: {why}")));
+                    }
+                    "response.failed" | "error" => {
+                        return Err(Failure::from_answer(None, &event.to_string(), None));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(Failure::Temporary("the reply was cut off".into(), None))
+    }
+}
+
+fn complete(mut items: Vec<Value>, mut response: Value) -> Result<Reply, Failure> {
+    if items.is_empty()
+        && let Value::Array(output) = response["output"].take()
+    {
+        items = output;
+    }
+    if !items
+        .iter()
+        .any(|i| i["type"] == "message" || i["type"] == "function_call")
+    {
+        return Err(Failure::Temporary("the reply was empty".into(), None));
+    }
+    for item in &mut items {
+        // These refer to a copy at the provider, and there is none.
+        if let Some(item) = item.as_object_mut() {
+            item.remove("id");
+            item.remove("status");
+        }
+    }
+    let usage = &response["usage"];
+    let count = |value: &Value| value.as_i64().unwrap_or(0);
+    Ok(Reply {
+        items,
+        usage: Usage {
+            input: count(&usage["input_tokens"]),
+            cached: count(&usage["input_tokens_details"]["cached_tokens"]),
+            output: count(&usage["output_tokens"]),
+        },
+    })
+}
+
+enum Failure {
+    /// The same request may work a little later.
+    Temporary(String, Option<Duration>),
+    /// The plan is used up, and works again after this time.
+    Limit(Option<Duration>),
+    Final(String),
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_connect() {
+            return Self::Temporary("cannot connect to the model gateway".into(), None);
+        }
+        Self::Temporary(format!("{:#}", anyhow::Error::from(error)), None)
+    }
+}
+
+impl Failure {
+    /// `status` is missing for an error inside a reply that had started.
+    fn from_answer(status: Option<u16>, text: &str, wait: Option<Duration>) -> Self {
+        let json: Value = serde_json::from_str(text).unwrap_or_default();
+        let error = [&json["response"]["error"], &json["error"], &json]
+            .into_iter()
+            .find(|e| e.is_object())
+            .unwrap_or(&Value::Null);
+        let field = |name: &str| error[name].as_str().unwrap_or_default();
+        let is = |name: &str| field("type") == name || field("code") == name;
+
+        if is("usage_limit_reached") || is("model_cooldown") {
+            let seconds = |name: &str| error[name].as_u64();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let reset = seconds("resets_in_seconds")
+                .or(seconds("reset_seconds"))
+                .or(seconds("resets_at").map(|at| at.saturating_sub(now)));
+            // One second more, so that we are not just too early.
+            return Self::Limit(reset.map(|s| Duration::from_secs(s + 1)).or(wait));
+        }
+
+        let message = match field("message") {
+            "" => text,
+            message => message,
+        };
+        let mut reason: String = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some((end, _)) = reason.char_indices().nth(400) {
+            reason.truncate(end);
+        }
+        if let Some(status) = status {
+            reason = format!("{status} {reason}");
+        }
+        let temporary = match status {
+            Some(status) => matches!(status, 408 | 409 | 429) || status >= 500,
+            None => !is("context_length_exceeded") && !is("invalid_prompt"),
+        };
+        if temporary && !is("insufficient_quota") {
+            Self::Temporary(reason, wait)
+        } else {
+            Self::Final(reason)
+        }
+    }
+}
+
+pub fn message(text: &str) -> Value {
+    json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] })
+}
+
+/// The readable part of an item. Empty for reasoning, which is encrypted.
+pub fn item_text(item: &Value) -> String {
+    let parts = |list: &Value| -> String {
+        let texts = list.as_array().into_iter().flatten();
+        texts
+            .map(|part| part["text"].as_str().unwrap_or("[image]"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    match item["type"].as_str() {
+        Some("function_call") => format!(
+            "{} {}",
+            item["name"].as_str().unwrap_or_default(),
+            item["arguments"].as_str().unwrap_or_default()
+        ),
+        Some("function_call_output") => {
+            text(&item["output"]).unwrap_or_else(|| parts(&item["output"]))
+        }
+        Some("message") => text(&item["content"]).unwrap_or_else(|| parts(&item["content"])),
+        _ => String::new(),
+    }
+}
+
+/// The key that CLIProxyAPI expects from us.
+pub fn read_key(path: &std::path::Path) -> Result<String> {
+    let key = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read the gateway key in {}", path.display()))?;
+    Ok(key.trim().to_string())
+}

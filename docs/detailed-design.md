@@ -1,0 +1,196 @@
+# Detailed design
+
+We went through these topics one by one. Everything here is decided.
+
+## The two main rules
+
+### 1. The model decides as much as possible
+
+Code does only three kinds of things:
+
+1. What the model cannot do: receive messages, record every step, retry a failed model request,
+   and show the model facts such as conversation size, cost and other running tasks.
+2. What must work when the model is wrong or offline: `/stop`, `/rollback`, the health check
+   after a system change, and accepting only your Telegram account.
+3. Limits that protect the machine: memory, the number of tasks and helpers, and one system
+   change at a time.
+
+For everything else, Zosima gives the model information and advice, not fixed rules.
+
+### 2. The structure is as simple as possible
+
+- Add a part only when something we need does not work without it.
+- Use what is already there: systemd, PostgreSQL, Git, nixpkgs and CLIProxyAPI.
+- One way to do each thing.
+- When two designs do the same, take the one with fewer parts.
+
+## The parts
+
+- **One program**, `zosima`. The same file is the service and these small commands:
+
+  | Command | Use |
+  | --- | --- |
+  | `zosima serve` | The service: Telegram and running tasks |
+  | `zosima run` | Do one task and print the answer. You use it in a terminal, and the model uses it to start a helper. |
+  | `zosima send` | Send you a message or file |
+  | `zosima wake` | Plan a later wake-up |
+  | `zosima switch` | Try a new system, check it, keep it or roll back |
+
+- **Four tools** for the model: `shell`, `read`, `edit` and `context`. It uses the commands above
+  through `shell`.
+- **One place for state**: PostgreSQL. The commands and the service share it, so they need no other
+  connection to each other.
+- **One way to wait**: a task is running, waiting or finished. It waits for your answer, for the
+  plan's limit to reset, for PostgreSQL, or for a planned time.
+- **One way to reach models**: the OpenAI Responses format, sent to CLIProxyAPI, which translates it
+  for other providers.
+
+## 1. Tasks and conversations
+
+- A message sent while Zosima is working joins the current task. The running command is not
+  interrupted. The model sees your message at its next step and can change direction.
+- `/stop` is for stopping at once.
+- Several tasks can run at the same time, at most three. System changes run one at a time.
+- `/new` starts another task and leaves the old one running. A plain message goes to the newest
+  task. To reach another one, reply to one of its messages.
+- A message also continues a task that is already finished, until you send `/new`. After a long
+  pause, the first answer starts with a short line that names the task it continues.
+- A new task starts with only the memory notes. All messages and steps of all tasks are recorded
+  in PostgreSQL, and the model searches them by itself when it needs to. It writes its own SQL
+  through `psql` in the `shell` tool, so no extra tool is needed. It searches with a read-only
+  database user, so a wrong query cannot change the history.
+- When PostgreSQL is down, Zosima pauses its tasks, tells you on Telegram, and continues when
+  the database is back. `/stop` and `/rollback` never need the database.
+- Each task is told which other tasks are running and in which folder. If the project is already
+  in use, the new task works in its own Git worktree and merges at the end. Outside Git, it waits
+  for the other task. This is a rule for the model, not a lock.
+- Commands work with both `/` and the full-width `／`.
+
+## 2. The loop
+
+- A task ends when the model gives an answer instead of using another tool.
+- The same model checks its own work. It must test the result before it answers, and say what it
+  checked and what it could not check. You can ask for a second look when a task is important.
+- When it is stuck, it tries other ways first. When it has no good idea left, it tells you what it
+  tried, what failed and what it needs, and the task waits. Other tasks keep running.
+- When the exact same step fails five times in a row, code points this out to the model. The model
+  decides what to do. (Changed because of rule 1. Before, code paused the task.)
+- The model manages its own context. There is no fixed size or fixed method:
+  - It always sees how large its conversation is.
+  - A `context` tool replaces the conversation with what the model chooses: its own summary, plus
+    the messages and results it wants to keep word for word.
+  - It decides when to do this, what to keep and what to drop. It is told what matters: a long
+    conversation costs more at every step, but each replacement also costs money once, and your
+    instructions must not get lost.
+  - The full text stays in PostgreSQL, so the model can look up anything it dropped.
+  - One limit comes from outside: a request larger than the model's maximum fails. Close to that
+    size, code tells the model that it must use `context` now. If that fails too, the task pauses
+    and tells you.
+- The model may start helper agents with `zosima run`, and decides when. A helper gets one
+  part of the task, works in its own conversation and returns only its answer. Code sets two
+  limits: helpers cannot start more helpers, and at most three run at once per task. Your messages
+  always go to the main agent, and `/stop` also stops its helpers.
+- A helper is a normal command, so it can run in the background while the main agent answers you.
+
+## 3. Tools
+
+- Four tools: `shell`, `read`, `edit` and `context`. The model asks you something by ending its
+  turn with a question.
+- `shell` starts a new shell for each command. When the model wants a terminal that stays open, it
+  uses `tmux`.
+- The model chooses how to search the web, read pages or use a browser. Any program in nixpkgs is
+  available to it.
+- `read` can show images to the model.
+- The model chooses time limits, and what runs in the background: it ends the command with `&`.
+
+## 4. Models
+
+- Models are reached through CLIProxyAPI, the service from nixpkgs. See
+  [decisions.md](decisions.md). It holds the sign-ins and keys. Zosima only knows its local
+  address and one local key.
+- The model may choose any model that CLIProxyAPI offers for a helper.
+- CLIProxyAPI is part of the health check after a system change. `/stop` and `/rollback` work
+  without it.
+- When the usage limit of the plan is reached, all tasks pause. Zosima tells you, with the time
+  of the reset if the provider reports it, and continues by itself after that. It never switches
+  to a paid key.
+- The main model is a setting. We start with `deepseek-v4-pro`, through the DeepSeek API. (The first
+  choice was `gpt-6.2-sol` with a ChatGPT plan, which is not available now.)
+
+## 5. Asking you first
+
+- Zosima asks only before actions that cannot be undone, and **only the model decides** which
+  actions those are. Code does not check or block commands.
+- The model gets the list in [architecture.md](architecture.md) as advice.
+- It asks by ending its turn with a question, and the task waits for your answer.
+- Accepted risk: one wrong decision could destroy the data and the backup together. See
+  `risks.md`.
+
+## 6. Memory and skills
+
+- The model decides what to remember, when to write a skill, and when to correct or delete one.
+- They are Markdown files in a Git repository, so you can read them, change them and undo changes.
+- It tells you in one line when it changed them.
+
+## 7. Saving state and recovery
+
+- Code records each step before and after it happens.
+- After a crash, the task continues by itself. The model is told which command was interrupted, and
+  decides how to check and go on.
+- The history stores everything unchanged, also secrets that a command prints. Only `mjli`, root
+  and the database administrator can read it. The model is advised not to print secrets, because
+  the model provider receives them too.
+
+## 8. System changes
+
+- Code runs the switch, the health check and the rollback. The model cannot skip them.
+- The model may add its own checks for a change, for example that a new service answers.
+- Code and the model decide together whether the new system is healthy. Code rolls back when a way
+  to control the machine is lost: SSH, network, Telegram, Zosima, PostgreSQL or CLIProxyAPI. All
+  other failures go to the model, which fixes them, keeps the change or rolls back. If the model
+  does not confirm within 15 minutes, code rolls back.
+- Zosima asks you before it reboots the machine. A rollback cannot help when the machine does not
+  start. This is an instruction to the model, not a block in code.
+- If `~/Nixdotfiles` has changes that are not committed or pushed, Zosima does not switch. It tells
+  you what is there and asks. Otherwise the switch could remove work you are still testing.
+
+## 9. Starting work by itself
+
+- Zosima may start work whenever it thinks it is useful, without a message from you.
+- It chooses its own next wake-up with `zosima wake`, for example "in
+  two hours" or "every Monday". If it has planned nothing, code wakes it once a day.
+- At a wake-up it looks at the machine, your projects and its notes, and decides what to do. Doing
+  nothing is a normal result.
+- Rules for work it started itself: your tasks go first, only one such task runs at a time, and it
+  still asks before actions that cannot be undone.
+- It writes to you only when it changed something, found a problem or needs an answer. `/tasks`
+  shows everything, including what it did silently.
+
+## 10. The repository
+
+- The Zosima repository stays public, with no secrets in it.
+- Memory notes and skills are in a separate, private repository.
+- `docs/risks.md` stays on this machine and is not in Git, because it lists the weak points of the
+  server.
+
+## 11. Sandbox
+
+- Normal commands run as `mjli` with full access.
+- `zosima run --sandbox "task"` starts a helper whose tools see only one work folder. It uses
+  `bubblewrap`, a small program from nixpkgs.
+- The model decides when to use it. It is advised to use it for unknown code and for reading web
+  pages.
+- Limits: the model can forget to use it. The helper's answer can still contain a trick from a web
+  page. The sandbox has internet, so anything in its work folder could be sent out.
+
+A test on `ms02` with `bubblewrap`, a small program from nixpkgs:
+
+| A command can... | Normal | In the sandbox |
+| --- | --- | --- |
+| See the SSH keys and `~/Nixdotfiles` | Yes | No |
+| Use `sudo`, Docker or the user's systemd | Yes | No |
+| Reach the PostgreSQL socket | Yes | No |
+| Write in the home folder | Yes | No |
+| Write in its work folder | Yes | Yes |
+| Use the internet | Yes | Yes |
+| Run `nix` | Yes | No. Programs must be fetched before it starts. |
