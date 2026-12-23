@@ -198,7 +198,7 @@ impl Setup {
         let gateway = Gateway::new(&self.gateway, &key)?;
         let mut instructions = instructions(task, &gateway, is_helper).await;
         if report.is_some() {
-            instructions += include_str!("telegram.md");
+            instructions += include_str!("prompts/telegram.md");
         }
         Ok(Agent {
             gateway,
@@ -282,12 +282,12 @@ fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
 
 async fn instructions(task: &Task, gateway: &Gateway, is_helper: bool) -> String {
     let mut text = if task.sandbox {
-        include_str!("sandbox.md").to_string()
+        include_str!("prompts/sandbox.md").to_string()
     } else {
-        include_str!("system.md").to_string()
+        include_str!("prompts/system.md").to_string()
     };
     if is_helper {
-        text += include_str!("helper.md");
+        text += include_str!("prompts/helper.md");
     }
     // Without an answer, the first request to the model reports the problem.
     let models = gateway.models().await.unwrap_or_default().join(", ");
