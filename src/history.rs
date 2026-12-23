@@ -869,11 +869,11 @@ impl History {
                 item_text(&item)
             )));
             let parts = item["output"].as_array().or(item["content"].as_array());
-            let images = parts
+            let media = parts
                 .into_iter()
                 .flatten()
-                .filter(|p| p["type"] == "input_image");
-            content.extend(images.cloned());
+                .filter(|p| p["type"] == "input_image" || p["type"] == "input_file");
+            content.extend(media.cloned());
         }
         self.add_numbered(
             task,

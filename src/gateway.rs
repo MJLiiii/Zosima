@@ -293,7 +293,12 @@ pub fn item_text(item: &Value) -> String {
     let parts = |list: &Value| -> String {
         let texts = list.as_array().into_iter().flatten();
         texts
-            .map(|part| part["text"].as_str().unwrap_or("[image]"))
+            .map(|part| match (&part["text"], &part["filename"]) {
+                (Value::String(text), _) => text.clone(),
+                (_, Value::String(name)) => format!("[file: {name}]"),
+                _ if part["type"] == "input_file" => "[file]".into(),
+                _ => "[image]".into(),
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };

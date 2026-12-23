@@ -379,7 +379,7 @@ async fn tool(mut args: impl Iterator<Item = String>) -> Result<()> {
     let output = Tools::new(folder, "/tmp".into())
         .run(&name, &arguments)
         .await;
-    let output = json!({ "ok": output.ok, "text": output.text, "image": output.image });
+    let output = json!({ "ok": output.ok, "text": output.text, "media": output.media });
     println!("{output}");
     Ok(())
 }

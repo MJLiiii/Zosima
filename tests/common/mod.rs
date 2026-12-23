@@ -198,7 +198,8 @@ pub async fn receive(socket: &mut tokio::net::TcpStream) -> (String, String) {
             .lines()
             .find_map(|line| line.strip_prefix("content-length: "));
         let length: usize = length.map_or(0, |length| length.parse().unwrap());
-        if body.len() >= length {
+        // Not the length of the text, which differs when a file is not text.
+        if bytes.len() >= head.len() + 4 + length {
             return (head.to_string(), body.to_string());
         }
     }

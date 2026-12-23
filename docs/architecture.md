@@ -40,7 +40,7 @@ Only four, on purpose:
 | Tool | Use |
 | --- | --- |
 | `shell` | Run any command, with a time limit. Can run in the background. |
-| `read` | Read a file or image. |
+| `read` | Read a text file, image, audio, video or PDF. |
 | `edit` | Create or change a file. |
 | `context` | Replace the conversation with a shorter one that the model chooses. |
 
@@ -73,6 +73,9 @@ See [detailed-design.md](detailed-design.md), part 6.
 - One message per task shows progress and is updated in place. You are not flooded.
 - When a task ends you get the result, the time and the tokens used.
 - You can send files up to 20 MB, and Zosima can send files up to 50 MB. These are Telegram's limits.
+- Photos, voice messages, videos, animations and stickers from you arrive as files, which the model
+  opens with `read`. Zosima sends pictures, audio and video so that Telegram shows or plays them. If
+  Telegram refuses that, or a picture is larger than 10 MB, you get a normal file.
 - Answers show Markdown: bold text, lists, headings, tables, links and code. If Telegram refuses the
   format, you get the same text as it is written, cut into several messages if it is long.
 

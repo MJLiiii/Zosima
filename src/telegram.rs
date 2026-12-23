@@ -5,11 +5,14 @@ use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
+use zosima::tools::media_type;
 
 /// Telegram's limit is 4096. Counted in UTF-16, as Telegram does.
 const MAX_TEXT: usize = 4000;
 /// Telegram's limit for a text with Markdown is 32768.
 const MAX_MARKDOWN: usize = 30_000;
+const MAX_PHOTO: u64 = 10_000_000;
+const MAX_FILE: u64 = 50_000_000;
 /// How long Telegram waits for a new message before it answers with nothing.
 const LONG_POLL: u64 = 50;
 
@@ -121,12 +124,20 @@ impl Telegram {
             return None;
         }
         let text = message["text"].as_str().or(message["caption"].as_str());
+        let sticker = match &message["sticker"] {
+            sticker if sticker["is_video"] == true => "sticker.webm",
+            sticker if sticker["is_animated"] == true => "sticker.tgs",
+            _ => "sticker.webp",
+        };
         let kinds = [
+            // Before the document, because Telegram sends an animation as both.
+            ("animation", "animation.mp4"),
             ("document", "file"),
             ("video", "video.mp4"),
             ("audio", "audio.mp3"),
             ("voice", "voice.ogg"),
             ("video_note", "video.mp4"),
+            ("sticker", sticker),
         ];
         let mut file = kinds
             .into_iter()
@@ -214,19 +225,36 @@ impl Telegram {
         Ok(())
     }
 
+    /// Sends a file in the way that Telegram shows best. If Telegram refuses that,
+    /// the user gets it as a document.
     pub async fn send_file(&self, path: &Path) -> Result<i64> {
-        let refused = |error: std::io::Error| Refused(format!("{}: {error}", path.display()));
-        if std::fs::metadata(path).map_err(refused)?.len() > 50_000_000 {
+        let size = std::fs::metadata(path)
+            .map_err(|error| unreadable(path, error))?
+            .len();
+        if size > MAX_FILE {
             bail!(Refused("the file is larger than 50 MB".into()));
         }
+        // The upload reports a file that cannot be read.
+        let (method, field) = upload_method(media_type(path).unwrap_or_default(), size);
+        match self.upload(path, method, field).await {
+            Err(error) if method != "sendDocument" && error.is::<Refused>() => {
+                eprintln!("sent as a document: {error:#}");
+                self.upload(path, "sendDocument", "document").await
+            }
+            result => result,
+        }
+    }
+
+    async fn upload(&self, path: &Path, method: &str, field: &'static str) -> Result<i64> {
+        let content = std::fs::read(path).map_err(|error| unreadable(path, error))?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let part = Part::bytes(std::fs::read(path).map_err(refused)?).file_name(name.into_owned());
+        let part = Part::bytes(content).file_name(name.into_owned());
         let form = Form::new()
             .text("chat_id", self.user()?.to_string())
-            .part("document", part);
+            .part(field, part);
         let request = self
             .http
-            .post(format!("{}/bot{}/sendDocument", self.address, self.token))
+            .post(format!("{}/bot{}/{method}", self.address, self.token))
             .multipart(form)
             .timeout(Duration::from_secs(600));
         let message = answer(request).await?;
@@ -244,6 +272,22 @@ impl Telegram {
         let answer = request.send().await.map_err(|e| e.without_url())?;
         let answer = answer.error_for_status().map_err(|e| e.without_url())?;
         Ok(answer.bytes().await.map_err(|e| e.without_url())?.to_vec())
+    }
+}
+
+fn unreadable(path: &Path, error: std::io::Error) -> Refused {
+    Refused(format!("{}: {error}", path.display()))
+}
+
+/// The method that sends this type of file, and its field for the file.
+fn upload_method(kind: Option<&str>, size: u64) -> (&'static str, &'static str) {
+    match kind.unwrap_or_default() {
+        "image/gif" => ("sendAnimation", "animation"),
+        kind if kind.starts_with("image/") && size <= MAX_PHOTO => ("sendPhoto", "photo"),
+        "audio/ogg" => ("sendVoice", "voice"),
+        kind if kind.starts_with("audio/") => ("sendAudio", "audio"),
+        kind if kind.starts_with("video/") => ("sendVideo", "video"),
+        _ => ("sendDocument", "document"),
     }
 }
 
@@ -383,6 +427,69 @@ mod tests {
         ] {
             assert_eq!(markdown(text), expected);
         }
+    }
+
+    #[test]
+    fn recognizes_files_from_the_user() {
+        let telegram = Telegram {
+            http: reqwest::Client::new(),
+            address: String::new(),
+            token: String::new(),
+            user: Some(1),
+        };
+        let file = json!({ "file_id": "F" });
+        for (content, expected) in [
+            (
+                json!({ "animation": file, "document": file }),
+                "animation.mp4",
+            ),
+            (
+                json!({ "animation": { "file_id": "F", "file_name": "cat.mp4" }, "document": file }),
+                "cat.mp4",
+            ),
+            (json!({ "sticker": file }), "sticker.webp"),
+            (
+                json!({ "sticker": { "file_id": "F", "is_video": true, "is_animated": false } }),
+                "sticker.webm",
+            ),
+            (
+                json!({ "sticker": { "file_id": "F", "is_video": false, "is_animated": true } }),
+                "sticker.tgs",
+            ),
+            (json!({ "document": file }), "file"),
+            (json!({ "voice": file }), "voice.ogg"),
+            (
+                json!({ "photo": [{ "file_id": "small" }, file] }),
+                "photo.jpg",
+            ),
+        ] {
+            let mut message = content;
+            message["message_id"] = 7.into();
+            message["from"] = json!({ "id": 1 });
+            message["chat"] = json!({ "id": 1 });
+            let found = telegram.message(&message).unwrap().file;
+            assert_eq!(found, Some(("F".into(), expected.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn chooses_how_to_send_a_file() {
+        for (kind, size, expected) in [
+            ("image/png", MAX_PHOTO, "sendPhoto"),
+            ("image/jpeg", 1, "sendPhoto"),
+            ("image/webp", 1, "sendPhoto"),
+            ("image/png", MAX_PHOTO + 1, "sendDocument"),
+            ("image/gif", MAX_PHOTO + 1, "sendAnimation"),
+            ("audio/ogg", 1, "sendVoice"),
+            ("audio/mpeg", 1, "sendAudio"),
+            ("audio/mp4", 1, "sendAudio"),
+            ("video/mp4", MAX_FILE, "sendVideo"),
+            ("video/webm", 1, "sendVideo"),
+            ("application/pdf", 1, "sendDocument"),
+        ] {
+            assert_eq!(upload_method(Some(kind), size).0, expected, "{kind}");
+        }
+        assert_eq!(upload_method(None, 1).0, "sendDocument");
     }
 
     #[test]

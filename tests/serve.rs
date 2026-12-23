@@ -152,11 +152,20 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             message.1 = json["text"].as_str().unwrap().into();
             ok(json!({"message_id": id}))
         }
-        "sendDocument" => {
+        "sendDocument" | "sendPhoto" | "sendVoice" | "sendAudio" | "sendVideo"
+        | "sendAnimation" => {
+            let field = method.strip_prefix("send").unwrap().to_lowercase();
+            assert!(body.contains(&format!("name=\"{field}\"")), "{body}");
+            if method != "sendDocument" && body.contains("BAD MEDIA") || body.contains("BAD FILE") {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "description": "Bad Request: no"}),
+                );
+            }
             let mut chat = chat.lock().unwrap();
             chat.last += 1;
             let id = chat.last;
-            chat.sent.push((id, "(file)".into(), body.into()));
+            chat.sent.push((id, format!("({method})"), body.into()));
             ok(json!({"message_id": id}))
         }
         "getFile" => ok(json!({"file_path": "docs/notes.txt"})),
@@ -649,7 +658,7 @@ async fn sends_files_and_long_answers() {
         "{text}"
     );
     let chat = t.chat.lock().unwrap().sent.clone();
-    let at = chat.iter().position(|m| m.1 == "(file)").unwrap();
+    let at = chat.iter().position(|m| m.1 == "(sendDocument)").unwrap();
     let file = &chat[at].2;
     assert!(file.contains("CONTENT"), "{file}");
     assert_eq!(chat[at + 1].1, "here `it` is");
@@ -666,6 +675,40 @@ async fn sends_files_and_long_answers() {
     assert!(text.contains("line 1300") && !text.contains("line 1\n"));
     let texts = t.texts();
     assert_eq!(texts.iter().filter(|t| t.contains("line 1\n")).count(), 2);
+}
+
+#[tokio::test]
+async fn sends_media_as_what_it_is() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    let files: [(&str, &[u8], &str); 8] = [
+        ("a.png", b"\x89PNG\r\n\x1a\n", "(sendPhoto)"),
+        ("a.gif", b"GIF89a", "(sendAnimation)"),
+        ("a.ogg", b"OggS", "(sendVoice)"),
+        ("a.mp3", b"ID3\x04", "(sendAudio)"),
+        ("a.mp4", b"\0\0\0\x20ftypisom", "(sendVideo)"),
+        ("a.pdf", b"%PDF-1.7", "(sendDocument)"),
+        // Telegram refuses it as a photo, and then takes it as a document.
+        ("b.png", b"\x89PNG BAD MEDIA", "(sendDocument)"),
+        // Telegram refuses it in both ways.
+        ("c.png", b"\x89PNG BAD FILE", ""),
+    ];
+    for (name, content, _) in files {
+        std::fs::write(world.path(name), content).unwrap();
+    }
+    let names = files.map(|file| file.0).join(" ");
+    t.user(&format!(
+        "run: for f in {names}; do zosima send --file $f; done"
+    ));
+    let (_, text) = t.gets("RESULT").await;
+    assert_eq!(text.matches("not sent: Telegram refused it").count(), 1);
+    let chat = t.chat.lock().unwrap().sent.clone();
+    let sent: Vec<_> = chat.iter().filter(|m| m.1.starts_with("(send")).collect();
+    assert_eq!(sent.len(), files.len() - 1);
+    for ((_, method, body), (name, _, expected)) in sent.into_iter().zip(files) {
+        assert_eq!(method, expected, "{name}");
+        assert!(body.contains(&format!("filename=\"{name}\"")), "{body}");
+    }
 }
 
 #[tokio::test]

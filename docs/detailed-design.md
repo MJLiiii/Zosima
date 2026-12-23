@@ -117,7 +117,10 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
   uses `tmux`.
 - The model chooses how to search the web, read pages or use a browser. Any program in nixpkgs is
   available to it.
-- `read` can show images to the model.
+- `read` gives images (up to 10 MB), audio, video and PDF files (up to 20 MB) to the model as they
+  are. The first bytes of a file decide what it is, not its name. The chosen model must support that
+  kind of file. For other formats, the model makes a copy that it can read, for example with `ffmpeg`.
+- When the model keeps such a result with `context`, it keeps the file too.
 - The model chooses time limits, and what runs in the background: it ends the command with `&`.
 
 ## 4. Models

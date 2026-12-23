@@ -19,6 +19,8 @@ use tokio::process::Command;
 /// Longest text result given to the model, in bytes.
 const MAX_OUTPUT: usize = 30_000;
 const MAX_IMAGE: u64 = 10_000_000;
+/// For audio, video and PDF.
+const MAX_FILE: u64 = 20_000_000;
 const DEFAULT_TIMEOUT: u64 = 120;
 /// Counts the commands of this process, for their names.
 static COMMANDS: AtomicU32 = AtomicU32::new(0);
@@ -64,8 +66,8 @@ pub struct Tools {
 pub struct Output {
     pub ok: bool,
     pub text: String,
-    /// As a data URL.
-    pub image: Option<String>,
+    /// An image or another file, as the part of the content that the model gets.
+    pub media: Option<Value>,
 }
 
 impl Output {
@@ -73,18 +75,15 @@ impl Output {
         Self {
             ok,
             text,
-            image: None,
+            media: None,
         }
     }
 
     /// In the form the model gets it.
     pub fn into_content(self) -> Value {
-        match self.image {
+        match self.media {
             None => self.text.into(),
-            Some(url) => json!([
-                { "type": "input_text", "text": self.text },
-                { "type": "input_image", "image_url": url }
-            ]),
+            Some(media) => json!([{ "type": "input_text", "text": self.text }, media]),
         }
     }
 }
@@ -115,7 +114,9 @@ pub fn definitions() -> Value {
         {
             "type": "function",
             "name": "read",
-            "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP).",
+            "description": "Read a text file, look at an image (PNG, JPEG, GIF or WebP) or a video (MP4, \
+                WebM or MOV), listen to audio (OGG, MP3, WAV, FLAC, M4A or AAC), or read a PDF. \
+                Images can have up to 10 MB, and audio, video and PDF up to 20 MB.",
             "strict": false,
             "parameters": {
                 "type": "object",
@@ -424,7 +425,7 @@ impl Tools {
         let send = async move { stdin.write_all(arguments.as_bytes()).await };
         let (sent, output) = tokio::join!(send, child.wait_with_output());
         let output = output?;
-        let Ok(result) = serde_json::from_slice::<Value>(&output.stdout) else {
+        let Ok(mut result) = serde_json::from_slice::<Value>(&output.stdout) else {
             sent?;
             bail!(
                 "the sandbox failed: {}",
@@ -434,20 +435,15 @@ impl Tools {
         Ok(Output {
             ok: result["ok"] == true,
             text: result["text"].as_str().unwrap_or_default().into(),
-            image: result["image"].as_str().map(str::to_string),
+            media: Some(result["media"].take()).filter(|media| !media.is_null()),
         })
     }
 
     fn read(&self, args: &Value) -> Result<Output> {
         let path = self.path(args)?;
         let first = whole_number(args, "first_line")?.unwrap_or(1).max(1);
-        if let Some(url) = image(&path)? {
-            let text = format!("Image {}", path.display());
-            return Ok(Output {
-                ok: true,
-                text,
-                image: Some(url),
-            });
+        if let Some(kind) = media_type(&path)? {
+            return read_media(&path, kind);
         }
 
         let content = read_text(&path)?;
@@ -560,26 +556,73 @@ fn whole_number(args: &Value, name: &str) -> Result<Option<u64>> {
     }
 }
 
-/// The file as a data URL if it is an image, judged by its first bytes.
-fn image(path: &Path) -> Result<Option<String>> {
+/// The type of an image, audio, video or PDF file, judged by its first bytes.
+pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
     let file =
         std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
     let mut start = Vec::new();
-    if (&file).take(12).read_to_end(&mut start).is_err() {
+    if file.take(12).read_to_end(&mut start).is_err() {
         return Ok(None); // For example a folder. Reading it as text explains it.
     }
-    let kind = match start.as_slice() {
-        [0x89, b'P', b'N', b'G', ..] => "png",
-        [0xff, 0xd8, 0xff, ..] => "jpeg",
-        [b'G', b'I', b'F', b'8', ..] => "gif",
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => "webp",
-        _ => return Ok(None),
+    Ok(match start.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, kind @ ..] => match kind {
+            b"WEBP" => Some("image/webp"),
+            b"WAVE" => Some("audio/wav"),
+            _ => None,
+        },
+        [b'O', b'g', b'g', b'S', ..] => Some("audio/ogg"),
+        [b'f', b'L', b'a', b'C', ..] => Some("audio/flac"),
+        // With its version, because a text can start with "ID3" too.
+        [b'I', b'D', b'3', 2..=4, ..] => Some("audio/mpeg"),
+        [0xff, 0xf1 | 0xf9, ..] => Some("audio/aac"),
+        // Layer 2 or 3. Layer 1 would include the first bytes of UTF-16 text.
+        [0xff, second, ..] if matches!(second & 0xe6, 0xe2 | 0xe4) => Some("audio/mpeg"),
+        [_, _, _, _, b'f', b't', b'y', b'p', brand @ ..] => match brand {
+            b"M4A " | b"M4B " => Some("audio/mp4"),
+            b"qt  " => Some("video/quicktime"),
+            // HEIC and AVIF are images in the same container.
+            b"heic" | b"heix" | b"mif1" | b"msf1" | b"avif" | b"avis" => None,
+            _ => Some("video/mp4"),
+        },
+        [0x1a, 0x45, 0xdf, 0xa3, ..] if path.extension().is_some_and(|e| e == "weba") => {
+            Some("audio/webm")
+        }
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => Some("video/webm"),
+        [b'%', b'P', b'D', b'F', b'-', ..] => Some("application/pdf"),
+        _ => None,
+    })
+}
+
+/// The file itself, for the model.
+fn read_media(path: &Path, kind: &str) -> Result<Output> {
+    let is_image = kind.starts_with("image/");
+    let (what, limit) = if is_image {
+        ("Image", MAX_IMAGE)
+    } else {
+        ("File", MAX_FILE)
     };
-    if file.metadata()?.len() > MAX_IMAGE {
-        bail!("the image is larger than 10 MB; make a smaller copy first");
+    if std::fs::metadata(path)?.len() > limit {
+        bail!(
+            "this {kind} file is larger than {} MB; make a smaller copy or a part of it first",
+            limit / 1_000_000
+        );
     }
     let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path)?);
-    Ok(Some(format!("data:image/{kind};base64,{data}")))
+    let data = format!("data:{kind};base64,{data}");
+    let media = if is_image {
+        json!({ "type": "input_image", "image_url": data })
+    } else {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        json!({ "type": "input_file", "filename": name, "file_data": data })
+    };
+    Ok(Output {
+        ok: true,
+        text: format!("{what} {}", path.display()),
+        media: Some(media),
+    })
 }
 
 fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str> {

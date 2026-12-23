@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use zosima::tools::{Output, Tools};
+use zosima::tools::{Output, Tools, media_type};
 
 async fn run(folder: &Path, name: &str, arguments: Value) -> Output {
     Tools::new(folder.into(), folder.join("logs"))
@@ -177,6 +177,90 @@ async fn read_continues_a_long_file() {
     assert!(!run(folder.path(), "read", json!({"path": "."})).await.ok);
 }
 
+#[test]
+fn knows_media_by_the_first_bytes() {
+    let folder = tempfile::tempdir().unwrap();
+    let files: [(&str, &[u8], Option<&str>); 26] = [
+        ("a", b"\x89PNG\r\n\x1a\n", Some("image/png")),
+        ("a", b"\xff\xd8\xff\xe0", Some("image/jpeg")),
+        ("a", b"GIF89a", Some("image/gif")),
+        ("a", b"RIFF1234WEBPVP8 ", Some("image/webp")),
+        ("a", b"RIFF1234WAVEfmt ", Some("audio/wav")),
+        ("a", b"RIFF1234AVI LIST", None),
+        ("a", b"OggS", Some("audio/ogg")),
+        ("a", b"fLaC", Some("audio/flac")),
+        ("a", b"ID3\x03", Some("audio/mpeg")),
+        ("a", b"ID3 is a format", None),
+        ("a", b"\xff\xfb\x90", Some("audio/mpeg")),
+        ("a", b"\xff\xf3\x90", Some("audio/mpeg")),
+        ("a", b"\xff\xf1\x50", Some("audio/aac")),
+        ("a", b"\xff\xf9\x50", Some("audio/aac")),
+        ("a", b"\xff\xfeh\0i\0", None), // UTF-16 text.
+        ("a", b"\0\0\0\x20ftypM4A \0", Some("audio/mp4")),
+        ("a", b"\0\0\0\x20ftypM4B \0", Some("audio/mp4")),
+        ("a", b"\0\0\0\x20ftypisom\0", Some("video/mp4")),
+        ("a", b"\0\0\0\x20ftypqt  \0", Some("video/quicktime")),
+        ("a", b"\0\0\0\x20ftypheic\0", None),
+        ("a.webm", b"\x1a\x45\xdf\xa3", Some("video/webm")),
+        ("a.weba", b"\x1a\x45\xdf\xa3", Some("audio/webm")),
+        ("a", b"%PDF-1.7", Some("application/pdf")),
+        ("a.pdf", b"text", None),
+        ("a.png", b"", None),
+        ("a", "é".as_bytes(), None),
+    ];
+    for (name, content, expected) in files {
+        let path = folder.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        assert_eq!(media_type(&path).unwrap(), expected, "{name} {content:?}");
+    }
+    assert_eq!(media_type(folder.path()).unwrap(), None);
+}
+
+#[tokio::test]
+async fn read_gives_files_to_the_model() {
+    let folder = tempfile::tempdir().unwrap();
+    let files: [(&str, &[u8], &str); 3] = [
+        ("a.ogg", b"OggS12", "data:audio/ogg;base64,T2dnUzEy"),
+        (
+            "a.mp4",
+            b"\0\0\0\x20ftypisom",
+            "data:video/mp4;base64,AAAAIGZ0eXBpc29t",
+        ),
+        ("a.pdf", b"%PDF-1", "data:application/pdf;base64,JVBERi0x"),
+    ];
+    for (name, content, data) in files {
+        std::fs::write(folder.path().join(name), content).unwrap();
+        let out = run(folder.path(), "read", json!({"path": name})).await;
+        assert!(out.ok && out.text.ends_with(name), "{}", out.text);
+        let content = out.into_content();
+        assert_eq!(content[0]["type"], "input_text");
+        let file = json!({"type": "input_file", "filename": name, "file_data": data});
+        assert_eq!(content[1], file);
+    }
+}
+
+#[tokio::test]
+async fn read_limits_the_size_of_media() {
+    let folder = tempfile::tempdir().unwrap();
+    for (name, start, limit) in [
+        ("image", "GIF89a", 10),
+        ("audio", "OggS", 20),
+        ("video", "1234ftypisom", 20),
+        ("pdf", "%PDF-", 20),
+    ] {
+        let path = folder.path().join(name);
+        std::fs::write(&path, start).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(limit * 1_000_000).unwrap();
+        assert!(run(folder.path(), "read", json!({"path": name})).await.ok);
+        file.set_len(limit * 1_000_000 + 1).unwrap();
+        let out = run(folder.path(), "read", json!({"path": name})).await;
+        assert!(!out.ok && out.media.is_none());
+        let problem = format!("larger than {limit} MB");
+        assert!(out.text.contains(&problem), "{}", out.text);
+    }
+}
+
 #[tokio::test]
 async fn edit_changes_one_exact_place() {
     let folder = tempfile::tempdir().unwrap();
@@ -254,6 +338,18 @@ async fn sandbox_tools_cannot_leave_the_folder() {
             .text
             .starts_with("text")
     );
+    for (name, content, kind) in [
+        ("a.pdf", "%PDF-1.7", "input_file"),
+        ("a.ogg", "OggS", "input_file"),
+        ("a.gif", "GIF89a", "input_image"),
+    ] {
+        std::fs::write(folder.join(name), content).unwrap();
+        let inside = run("read", json!({"path": name})).await.into_content();
+        assert_eq!(inside[1]["type"], kind);
+        let normal = Tools::new(folder.clone(), folder.join("logs"));
+        let arguments = json!({"path": name}).to_string();
+        assert_eq!(inside, normal.run("read", &arguments).await.into_content());
+    }
 }
 
 /// The sandbox needs it for the internet. The Nix build does not have it.

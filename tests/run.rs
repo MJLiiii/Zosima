@@ -333,6 +333,41 @@ async fn shows_images_to_the_model() {
     );
 }
 
+#[tokio::test]
+async fn keeps_files_in_a_shorter_conversation() {
+    let place = Place::new().await;
+    std::fs::write(place.folder.path().join("a.ogg"), "OggS1234").unwrap();
+    std::fs::write(place.folder.path().join("p"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let fake = serve(vec![
+        stream(&reply(&[call("1", "read", json!({"path": "a.ogg"}))])),
+        stream(&reply(&[call("2", "read", json!({"path": "p"}))])),
+        // The message is step 1, and the results are steps 3 and 5.
+        stream(&reply(&[call(
+            "3",
+            "context",
+            json!({"summary": "S", "keep": [3, 5]}),
+        )])),
+        answer("Nice."),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.run(&task, Some("listen"), &|_| {}).await.unwrap();
+    let file = &fake.body(1)["input"][2]["output"][1];
+    assert_eq!(
+        *file,
+        json!({"type": "input_file", "filename": "a.ogg",
+            "file_data": "data:audio/ogg;base64,T2dnUzEyMzQ="})
+    );
+    let short = fake.body(3);
+    let content = short["input"][0]["content"].as_array().unwrap();
+    let text = content[1]["text"].as_str().unwrap();
+    assert!(text.contains("[Kept: step 3, result of read"), "{text}");
+    assert!(text.contains("[file: a.ogg]"), "{text}");
+    assert_eq!(content[2], *file);
+    assert!(content[3]["text"].as_str().unwrap().contains("[image]"));
+    assert_eq!(content[4]["type"], "input_image");
+}
+
 /// The real program, killed without warning in the middle of a command.
 #[tokio::test]
 async fn continues_after_a_crash() {
