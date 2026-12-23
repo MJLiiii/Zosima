@@ -75,21 +75,32 @@ impl History {
         // Ends by itself when the client is dropped. Errors also reach the client.
         tokio::spawn(connection);
 
-        // Two programs that start together must not create the tables together.
-        db.batch_execute("begin; select pg_advisory_xact_lock(0)")
-            .await?;
-        db.batch_execute(include_str!("schema.sql")).await?;
         let grant = db
             .query_opt(
-                "select format('grant select on tasks, steps, usage, messages to %I', rolname)
+                "select format('grant select on tasks, steps, usage, messages to %I;', rolname)
                  from pg_roles where rolname = $1 and rolname <> current_user",
                 &[&reader],
             )
             .await?;
-        if let Some(row) = grant {
-            db.batch_execute(row.get(0)).await?;
+        let grant = grant.map_or(String::new(), |row| row.get(0));
+        let setup = format!("{}\n{grant}", include_str!("schema.sql"));
+        // The setup locks the tables, which can stop the work of other tasks. So
+        // it runs only when it is new. The comment of a table has the last one.
+        let mark = "select format('comment on table tasks is %L', md5($1)),
+                    obj_description(to_regclass('tasks'), 'pg_class') is not distinct from md5($1)";
+        if !db.query_one(mark, &[&setup]).await?.get::<_, bool>(1) {
+            // Two programs that start together must not create the tables together.
+            db.batch_execute("begin; select pg_advisory_xact_lock(0)")
+                .await?;
+            let mark = db.query_one(mark, &[&setup]).await?;
+            if !mark.get::<_, bool>(1) {
+                // Shorter than `deadlock_timeout`, so that a working task never fails.
+                db.batch_execute("set local lock_timeout = '500ms'").await?;
+                db.batch_execute(&setup).await?;
+                db.batch_execute(mark.get(0)).await?;
+            }
+            db.batch_execute("commit").await?;
         }
-        db.batch_execute("commit").await?;
         Ok(Self { db })
     }
 

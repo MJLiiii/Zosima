@@ -464,6 +464,42 @@ async fn starts_a_helper_that_returns_its_answer() {
     );
 }
 
+/// A start once locked the tables, so that PostgreSQL stopped a working task.
+#[tokio::test]
+async fn a_start_does_not_disturb_other_tasks() {
+    let place = Place::new().await;
+    let database = place.database("zosima");
+    History::open(&database, "").await.unwrap();
+    let mut work = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let database = database.clone();
+        work.spawn(async move {
+            for _ in 0..25 {
+                let mut history = History::open(&database, "").await.unwrap();
+                let task = history.new_task("test", "/", "gpt-test", None, false);
+                let task = task.await.unwrap();
+                for _ in 0..5 {
+                    let items = vec![says("one"), says("two")];
+                    history.add(&task, items, None).await.unwrap();
+                }
+            }
+        });
+    }
+    work.join_all().await;
+
+    // Even while another program holds a table, a start does not wait.
+    let hold = "begin; lock table steps; select pg_sleep(3); commit";
+    let holder = place.sql("zosima", hold);
+    let start = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let open = History::open(&database, "");
+        let open = tokio::time::timeout(Duration::from_secs(1), open).await;
+        assert!(open.expect("the start waits for the table").is_ok());
+    };
+    let (held, ()) = tokio::join!(holder, start);
+    held.unwrap();
+}
+
 #[tokio::test]
 async fn limits_the_number_of_helpers() {
     let place = Place::new().await;

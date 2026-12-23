@@ -1,4 +1,5 @@
--- The history. Runs at every start, so each statement must be safe to repeat.
+-- The history. Runs at the first start after a change here, so each statement must
+-- be safe to repeat.
 
 create table if not exists tasks (
     id bigint generated always as identity primary key,
