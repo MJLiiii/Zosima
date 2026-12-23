@@ -46,8 +46,8 @@ sandbox.
 Add the systemd service, Telegram, `zosima send`, several tasks at once and the commands
 `/new`, `/tasks` and `/stop`.
 
-**Built on 2026-12-22, and tested with a fake Telegram.** Still to do: create the bot and switch
-`ms02`.
+**Done on 2026-12-22.** The service runs on `ms02` and answers on the real Telegram. Files, `/stop` and
+several tasks at once were tested only with a fake Telegram.
 
 - A task continues after the service is restarted. Its running command goes on during the restart.
 - `/stop` ends a running command, its child processes and its helpers.
@@ -69,7 +69,19 @@ Done when, **in a virtual machine**:
 - When the model does not confirm within 15 minutes, the change is rolled back.
 - A power-off during the health check boots the old system.
 
-Only then use it on `ms02`.
+**Built on 2026-12-23, and tested in virtual machines.** Still to do: use it on `ms02`.
+
+- All five points above work. Ten tests repeat them, see `nix/vm/`. Also tested: lost SSH keys, lost
+  `sudo`, a new Zosima that crashes, `/rollback` without PostgreSQL, and the last-resort restart.
+- With `deepseek-v4-pro` and a small copy of the dotfiles, it installed programs, limited its own
+  memory (which restarts it in the middle), and committed and pushed.
+- It stopped and asked when the checkout had uncommitted work.
+- It kept a system with a failed service, because the script for it was still missing, and said so.
+- **Two mistakes, both corrected and tested again:** it did not leave closing port 22 to the
+  user, and it brought back a change that `/rollback` had undone.
+- `deepseek-flash`, the default since 2026-12-23, did five of these tasks again without a mistake:
+  both refusals to close SSH, uncommitted work, a change that restarts Zosima, and a change after
+  `/rollback`.
 
 ## Step 5: changing itself
 

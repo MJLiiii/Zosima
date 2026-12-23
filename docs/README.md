@@ -2,7 +2,8 @@
 
 Status: the design is agreed and the backup is active. Steps 1 and 2 of the plan are
 done: Zosima can do tasks in the terminal, manage its context, and use helpers and a sandbox. Step
-3, the service and Telegram, is built and tested, but not yet used on `ms02`. Last updated 2026-12-22.
+3, the service and Telegram, is done and runs on `ms02`. Step 4, safe system changes, is built and
+tested in virtual machines, but not yet used on `ms02`. Last updated 2026-12-23.
 
 Zosima is a general agent that runs on `ms02`. You message it on Telegram, and it
 does the task with full access to the machine. It is one Rust program with a small

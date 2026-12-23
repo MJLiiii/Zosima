@@ -26,4 +26,13 @@ pub enum Event<'a> {
     },
 }
 
+/// Tells systemd how this service is, if it asks for that.
+pub fn notify(state: &str) {
+    if let Some(socket) = std::env::var_os("NOTIFY_SOCKET")
+        && let Ok(from) = std::os::unix::net::UnixDatagram::unbound()
+    {
+        let _ = from.send_to(state.as_bytes(), socket);
+    }
+}
+
 pub type OnEvent<'a> = &'a (dyn Fn(Event<'_>) + Send + Sync);

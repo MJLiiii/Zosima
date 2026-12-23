@@ -36,7 +36,8 @@ another task, reply to one of its messages.
 /new starts a new task. The old one goes on.
 /tasks lists the tasks.
 /stop stops a task and its commands. With several tasks: /stop NUMBER, or reply to a message of \
-the task.";
+the task.
+/rollback goes back to the system before the last change.";
 
 struct Service {
     setup: Setup,
@@ -46,6 +47,8 @@ struct Service {
     inbox: Mutex<VecDeque<(i64, Received)>>,
     /// Messages that were sent directly: the task, and Telegram's number.
     shown: Mutex<Vec<(i64, i64)>>,
+    /// Whether Telegram and PostgreSQL work.
+    works: Mutex<(bool, bool)>,
 }
 
 #[derive(Clone)]
@@ -63,6 +66,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         running: Mutex::default(),
         inbox: Mutex::default(),
         shown: Mutex::default(),
+        works: Mutex::default(),
     });
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -88,6 +92,20 @@ fn wait_after(failures: u32) -> Duration {
 }
 
 impl Service {
+    /// Shows systemd what works. `zosima switch` relies on the word "Ready".
+    fn report(&self, change: impl Fn(&mut (bool, bool))) {
+        let mut works = lock(&self.works);
+        let before = *works;
+        change(&mut works);
+        if *works != before {
+            zosima::notify(match *works {
+                (true, true) => "STATUS=Ready",
+                (false, _) => "STATUS=Telegram does not work",
+                (_, false) => "STATUS=PostgreSQL does not work",
+            });
+        }
+    }
+
     /// Gets the messages. The commands work here at once, without PostgreSQL
     /// and without the model.
     async fn receive(self: &Arc<Self>) {
@@ -97,15 +115,18 @@ impl Service {
             failures += 1;
             sleep(wait_after(failures)).await;
         }
+        self.report(|works| works.0 = true);
         let mut next = 0;
         failures = 0;
         loop {
             // Telegram keeps the messages that are not in PostgreSQL yet.
             let unsaved = lock(&self.inbox).front().map(|(update, _)| *update);
             let first = unsaved.unwrap_or(next);
-            match self.telegram.updates(first, unsaved.is_none()).await {
+            let wait = unsaved.is_none() && failures == 0;
+            match self.telegram.updates(first, wait).await {
                 Ok(updates) => {
                     failures = 0;
+                    self.report(|works| works.0 = true);
                     for incoming in updates {
                         if incoming.update < next {
                             continue;
@@ -118,6 +139,7 @@ impl Service {
                 }
                 Err(error) => {
                     eprintln!("Telegram: {error:#}");
+                    self.report(|works| works.0 = false);
                     failures += 1;
                     sleep(wait_after(failures)).await;
                 }
@@ -141,7 +163,17 @@ impl Service {
         match name.as_str() {
             "start" | "help" => self.tell(HELLO.into()),
             "rollback" => {
-                self.tell("/rollback does not exist yet. It comes with the system changes.".into());
+                // Not in the menu of the bot, where a wrong touch would send it.
+                if !self.is_new_rollback(update) {
+                    return;
+                }
+                tokio::spawn(async move {
+                    let text = match crate::switch::rollback().await {
+                        Ok(text) => text,
+                        Err(error) => format!("Going back did not start: {error:#}"),
+                    };
+                    service.say(&text).await;
+                });
             }
             "stop" => {
                 tokio::spawn(async move { service.stop(&rest, message.reply_to).await });
@@ -169,6 +201,22 @@ impl Service {
                 lock(&self.inbox).push_back((update, received));
             }
         }
+    }
+
+    /// Going back restarts this service. Then Telegram can send the same message
+    /// again, and a second time would go back too far.
+    fn is_new_rollback(&self, update: i64) -> bool {
+        let folder = self.setup.home.join(".local/state/zosima");
+        let file = folder.join("last-rollback");
+        let update = update.to_string();
+        if std::fs::read_to_string(&file).is_ok_and(|last| last == update) {
+            return false;
+        }
+        let saved = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(file, update));
+        if let Err(error) = saved {
+            eprintln!("cannot remember the last /rollback: {error}");
+        }
+        true
     }
 
     async fn save_file(&self, message: i64, file: &str, name: &str) -> String {
@@ -279,6 +327,7 @@ impl Service {
             let result = tokio::time::timeout(Duration::from_secs(10), work).await;
             match result.unwrap_or_else(|_| Err(anyhow::anyhow!("PostgreSQL does not answer"))) {
                 Ok(()) => {
+                    self.report(|works| works.1 = true);
                     if told {
                         self.tell("PostgreSQL is back. The tasks go on.".into());
                     }
@@ -286,6 +335,7 @@ impl Service {
                 }
                 Err(error) => {
                     history = None;
+                    self.report(|works| works.1 = false);
                     let since = *broken.get_or_insert_with(|| {
                         eprintln!("PostgreSQL: {error:#}");
                         Instant::now()

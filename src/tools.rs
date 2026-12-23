@@ -269,6 +269,7 @@ impl Tools {
                 ("SYSTEMD_PAGER", "cat"),
             ])
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("NOTIFY_SOCKET")
             .spawn()
             .context("cannot start the command")?;
         let pid = child.id().and_then(|id| Pid::from_raw(id as i32));
@@ -323,6 +324,8 @@ impl Tools {
             command.arg("--expand-environment=no");
             command.args(["--slice=zosima", &format!("--unit={unit}")]);
             command.args(["-p", MEMORY, "-p", "MemorySwapMax=0"]);
+            // All of it at once. Otherwise the rest of a pipe could still succeed.
+            command.args(["-p", "OOMPolicy=kill"]);
             command.args(["-p", &format!("TimeoutStopSec={}", self.grace.as_secs())]);
             command.args(["--", program]);
             command

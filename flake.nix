@@ -12,7 +12,13 @@
     {
       # Building the package also runs the tests.
       packages.${system}.default = pkgs.callPackage ./nix/package.nix { };
-      checks.${system}.default = self.packages.${system}.default;
+      checks.${system} = {
+        default = self.packages.${system}.default;
+      }
+      // pkgs.callPackage ./nix/vm {
+        # The package itself is tested above.
+        zosima = self.packages.${system}.default.overrideAttrs { doCheck = false; };
+      };
 
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [

@@ -14,8 +14,8 @@ and the gateway's key in `~/.config/zosima/gateway-key`. Start it in the folder 
 nix run ~/Projects/Zosima -- run "what is in this folder?"
 ```
 
-The model is `deepseek-v4-pro`. Choose another with `--model`, for example
-`run --model deepseek-flash "..."`.
+The model is `deepseek-flash`, which is always the newest flash version of DeepSeek. Choose another with `--model`, for example
+`run --model deepseek-v4-pro "..."`.
 
 With `run --sandbox`, it sees only the current folder and the internet.
 
@@ -40,6 +40,15 @@ nix run ~/Projects/Zosima -- run --continue 1 "now also do this"
    can use the bot.
 
 Then write what you want done. `/new` starts another task, `/tasks` lists them, `/stop` stops one.
+`/rollback` goes back to the system before the last change.
+
+## System changes
+
+`zosima switch SYSTEM` tries a built NixOS system, for example `./result`. It checks SSH, `sudo`,
+Telegram, Zosima, PostgreSQL and the model gateway, and goes back if one of them breaks. Then keep
+the system with `--keep`, or go back with `--back`. After 15 minutes without a decision, it goes back.
+
+The unit of the service needs `NotifyAccess=main`, because the check reads its status.
 
 ## Develop
 
@@ -54,7 +63,11 @@ nix develop -c cargo test
 - `history.rs`: the database
 - `tools.rs`: the tools
 - `serve.rs` and `telegram.rs`: the service and the requests to Telegram
+- `switch.rs`: trying a new system, and going back
 - `*.md`: the instructions to the model
+
+`zosima switch` is tested in virtual machines, for example
+`nix build .#checks.x86_64-linux.keep -L`. The tests are in `nix/vm/`.
 
 The Nix build skips the tests of the sandbox's network, because it has no network device. `cargo
 test` runs them. It has no systemd either, so there the commands run without a memory limit.

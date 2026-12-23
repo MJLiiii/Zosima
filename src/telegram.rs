@@ -81,6 +81,12 @@ impl Telegram {
         answer(request).await
     }
 
+    /// Whether Telegram can be reached, and accepts the token.
+    pub async fn check(&self) -> Result<()> {
+        self.call("getMe", json!({})).await?;
+        Ok(())
+    }
+
     /// Everything new from `first` on. Telegram forgets what comes before it.
     pub async fn updates(&self, first: i64, wait: bool) -> Result<Vec<Incoming>> {
         let updates = self

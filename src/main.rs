@@ -1,6 +1,7 @@
 //! The command line of Zosima.
 
 mod serve;
+mod switch;
 mod telegram;
 
 use anyhow::{Context, Result, bail};
@@ -26,11 +27,14 @@ Usage:
   zosima run --continue ID [MESSAGE]           Continue a task
   zosima send [--file PATH] [TEXT]             Send the user a message on Telegram
   zosima serve                                 The service: Telegram and its tasks
+  zosima switch SYSTEM                         Try a built NixOS system
+  zosima switch --keep | --back                Then keep it, or go back
+  zosima switch --previous                     Go to the system before this one
 
 With --sandbox, the task sees only the current folder and the internet.
 
 Settings, as environment variables:
-  ZOSIMA_MODEL      The model for new tasks. Default: deepseek-v4-pro
+  ZOSIMA_MODEL      The model for new tasks. Default: deepseek-flash
   ZOSIMA_CONTEXT    The longest conversation of the model, in tokens. Default: 1000000
   ZOSIMA_GATEWAY    Default: http://127.0.0.1:8317/v1
   ZOSIMA_DATABASE   Default: host=/run/postgresql user=zosima dbname=zosima
@@ -45,6 +49,11 @@ async fn main() -> Result<()> {
         Some("serve") => serve::serve(Setup::read()?).await,
         Some("run") => run(args).await,
         Some("send") => send(args).await,
+        Some("switch") => {
+            println!("{}", switch::command(args).await?);
+            Ok(())
+        }
+        Some("guard") => switch::guard(Setup::read()?, args).await,
         Some("tool") => tool(args).await,
         Some("help" | "--help" | "-h") => {
             println!("{HELP}");
@@ -161,7 +170,7 @@ impl Setup {
     fn read() -> Result<Self> {
         Ok(Self {
             home: PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?),
-            model: setting("ZOSIMA_MODEL", "deepseek-v4-pro"),
+            model: setting("ZOSIMA_MODEL", "deepseek-flash"),
             gateway: setting("ZOSIMA_GATEWAY", "http://127.0.0.1:8317/v1"),
             database: setting(
                 "ZOSIMA_DATABASE",

@@ -131,7 +131,9 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 - When the usage limit of the plan is reached, all tasks pause. Zosima tells you, with the time
   of the reset if the provider reports it, and continues by itself after that. It never switches
   to a paid key.
-- The main model is a setting. We start with `deepseek-v4-pro`, through the DeepSeek API. (The first
+- The main model is a setting. It is `deepseek-flash`, through the DeepSeek API: the
+  newest flash version, cheaper than `deepseek-v4-pro`, and it can see images. Until 2026-12-23 it was
+  `deepseek-v4-pro`. (The first
   choice was `gpt-6.2-sol` with a ChatGPT plan, which is not available now.)
 
 ## 5. Asking you first
@@ -160,14 +162,19 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 
 ## 8. System changes
 
-- Code runs the switch, the health check and the rollback. The model cannot skip them.
+- Code runs the switch, the health check and the rollback. The model must not overrule them.
+  The user gets a message when a check is skipped. See [nixos.md](nixos.md).
+- The model does everything else: Git, building, comparing, and pushing. So `zosima switch` gets
+  only a finished system.
 - The model may add its own checks for a change, for example that a new service answers.
 - Code and the model decide together whether the new system is healthy. Code rolls back when a way
-  to control the machine is lost: SSH, network, Telegram, Zosima, PostgreSQL or CLIProxyAPI. All
+  to control the machine is lost: SSH, `sudo`, Telegram, Zosima, PostgreSQL or CLIProxyAPI. All
   other failures go to the model, which fixes them, keeps the change or rolls back. If the model
   does not confirm within 15 minutes, code rolls back.
 - Zosima asks you before it reboots the machine. A rollback cannot help when the machine does not
   start. This is an instruction to the model, not a block in code.
+- One exception: when SSH and Telegram are both still dead after going back, code restarts the
+  machine once, because nobody could reach it anyway.
 - If `~/Nixdotfiles` has changes that are not committed or pushed, Zosima does not switch. It tells
   you what is there and asks. Otherwise the switch could remove work you are still testing.
 
