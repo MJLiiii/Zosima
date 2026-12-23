@@ -571,6 +571,29 @@ async fn a_helper_uses_the_models_of_its_task() {
 }
 
 #[tokio::test]
+async fn knows_the_index_of_its_notes() {
+    let place = Place::new().await;
+    let fake = serve(vec![answer("1"), answer("2"), answer("3")]).await;
+    let run = async || {
+        let run = place.program(&fake, &["run", "hello"]);
+        let run = tokio::process::Command::from(run).output().await.unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let body = fake.body(fake.count() - 1);
+        body["instructions"].as_str().unwrap().to_string()
+    };
+    assert!(run().await.contains("There is no index yet."));
+    let notes = place.folder.path().join("Notes");
+    std::fs::create_dir(&notes).unwrap();
+    std::fs::write(notes.join("index.md"), "The user likes tea.").unwrap();
+    let text = run().await;
+    assert!(text.trim_end().ends_with("The user likes tea."), "{text}");
+    std::fs::write(notes.join("index.md"), "é".repeat(10_001)).unwrap();
+    let text = run().await;
+    assert!(text.contains(&"é".repeat(10_000)) && !text.contains(&"é".repeat(10_001)));
+    assert!(text.contains("longer than 10000 letters"));
+}
+
+#[tokio::test]
 async fn limits_the_number_of_helpers() {
     let place = Place::new().await;
     let database = place.database("zosima");

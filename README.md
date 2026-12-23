@@ -41,7 +41,9 @@ nix run ~/Projects/Zosima -- run --continue 1 "now also do this"
    can use the bot.
 
 Then write what you want done. `/new` starts another task, `/tasks` lists them, `/stop` stops one.
-`/model` shows and chooses the model. `/rollback` goes back to the system before the last change.
+`/model` shows and chooses the model. "Remind me tomorrow at 9" and "do this every Monday" work too.
+Zosima keeps notes in `~/Notes`, and looks at the machine once a day. `/rollback` goes back to the
+system before the last change.
 
 ## System changes
 

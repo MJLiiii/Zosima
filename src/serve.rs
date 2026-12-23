@@ -49,6 +49,8 @@ struct Service {
     inbox: Mutex<VecDeque<(i64, Received)>>,
     /// Messages that were sent directly: the task, and Telegram's number.
     shown: Mutex<Vec<(i64, i64)>>,
+    /// The time of the daily look, like "09:00".
+    daily: Option<String>,
     /// Whether Telegram and PostgreSQL work.
     works: Mutex<(bool, bool)>,
 }
@@ -56,6 +58,7 @@ struct Service {
 #[derive(Clone)]
 struct Running {
     title: String,
+    silent: bool,
     stop: Arc<Notify>,
 }
 
@@ -68,6 +71,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         running: Mutex::default(),
         inbox: Mutex::default(),
         shown: Mutex::default(),
+        daily: Some(setting("ZOSIMA_DAILY", "09:00")).filter(|time| time != "no"),
         works: Mutex::default(),
     });
     let mut terminate = signal(SignalKind::terminate())?;
@@ -481,11 +485,19 @@ impl Service {
             }
         }
 
+        let folder = self.setup.home.display().to_string();
+        history.start_due(&folder, &self.setup.model).await?;
+        history.plan_daily(self.daily.as_deref()).await?;
+        // The tasks of the user come first.
         let ready = history.ready_tasks().await?;
         waiting.retain(|id| ready.iter().any(|task| task.id == *id));
         for task in ready {
             if lock(&self.running).contains_key(&task.id) {
                 continue;
+            }
+            let is_silent = lock(&self.running).values().any(|running| running.silent);
+            if task.silent && (is_silent || lock(&self.running).len() >= MAX_TASKS) {
+                continue; // Its turn comes, and the user need not know.
             }
             if lock(&self.running).len() < MAX_TASKS {
                 history.mark(task.id, "running", Duration::ZERO).await?;
@@ -507,6 +519,7 @@ impl Service {
         let stop = Arc::new(Notify::new());
         let running = Running {
             title: task.title.clone(),
+            silent: task.silent,
             stop: stop.clone(),
         };
         lock(&self.running).insert(id, running);
@@ -535,7 +548,12 @@ impl Service {
             ended.notify_one();
             result
         };
-        let (result, ()) = tokio::join!(run, self.show(id, &progress, &ended));
+        let show = async {
+            if !task.silent {
+                self.show(id, &progress, &ended).await;
+            }
+        };
+        let (result, ()) = tokio::join!(run, show);
         let end = match result {
             Some(Ok(())) => "Done",
             Some(Err(error)) if is_database_down(&error) => {
@@ -591,7 +609,7 @@ impl Service {
             };
             let mut progress = lock(progress);
             progress.add(event);
-            if let (Some(start), Some(line)) = (start, progress.lines.back()) {
+            if let (Some(start), Some(line), false) = (start, progress.lines.back(), ready.silent) {
                 let _ = news.send(format!("Task {}{start}: {line}", task.id));
             }
         };

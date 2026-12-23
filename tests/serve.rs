@@ -183,9 +183,17 @@ fn model(request: &Value) -> String {
         .filter(|i| i["role"] == "user")
         .map(text)
         .collect();
-    match said.last().unwrap().strip_prefix("run: ") {
+    let last = said.last().unwrap();
+    if last.starts_with("[This is your daily look") {
+        return shell("look", "zosima send LOOKED");
+    }
+    let last = match last.strip_prefix("[This is a wake-up") {
+        Some(wake) => wake.rsplit_once(".]\n\n").unwrap().1,
+        None => last,
+    };
+    match last.strip_prefix("run: ") {
         Some(command) => {
-            let command = command.split("\n\n[Other").next().unwrap();
+            let command = command.split("\n\n[").next().unwrap();
             shell(&format!("call-{}", items.len()), command)
         }
         None => answer(&format!("HEARD {}", said.join(" | "))),
@@ -334,6 +342,93 @@ async fn messages_reach_the_right_task() {
     let log = std::fs::read_to_string(world.path("service.log")).unwrap();
     assert!(log.contains("ignored a message from the Telegram account 666"));
     assert!(!log.contains("TOKEN"));
+}
+
+#[tokio::test]
+async fn wakes_up_silently() {
+    let mut world = World::new().await;
+    let wake = |world: &World, args: &[&str]| {
+        let args = [&["wake"], args].concat();
+        let done = world.command(&args).output().unwrap();
+        let text = [done.stdout, done.stderr].concat();
+        (done.status.success(), String::from_utf8(text).unwrap())
+    };
+    world.telegram.user("one");
+    world.telegram.gets("HEARD one").await;
+
+    for (time, problem) in [
+        ("today 00:00", "in the past"),
+        ("09:00", "write the time like"),
+        ("soon", "write the time like"),
+    ] {
+        let (ok, text) = wake(&world, &[time, "work"]);
+        assert!(!ok && text.contains(problem), "{text}");
+    }
+    let (ok, text) = wake(&world, &["2 days", "run: echo never"]);
+    assert!(ok, "{text}");
+    let id = text.split(' ').nth(2).unwrap().to_string();
+    let (_, list) = wake(&world, &[]);
+    assert!(list.starts_with(&format!("{id} at 2")), "{list}");
+    world.telegram.user("/tasks");
+    let (_, text) = world.telegram.gets("Planned wake-ups:").await;
+    assert!(text.contains("run: echo never"), "{text}");
+    assert!(wake(&world, &["--cancel", &id]).0);
+    assert!(!wake(&world, &["--cancel", &id]).0);
+    assert_eq!(wake(&world, &[]), (true, String::new()));
+
+    // Planned while the service runs, and due while it does not.
+    let (ok, text) = wake(
+        &world,
+        &["1 second", "run: echo $((40 + 2)); zosima send FOUND"],
+    );
+    assert!(ok, "{text}");
+    world.stop_service();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    world.start();
+    let t = &world.telegram;
+    let (found, text) = t.gets("FOUND").await;
+    assert_eq!(text, "FOUND\n\n[To answer, reply to this message. Task 2]");
+    world.is_state(2, "finished").await;
+    // A plain message does not join it, but a reply does.
+    t.user("two");
+    t.gets("HEARD one | two").await;
+    let reply = json!({"reply_to_message": {"message_id": found}});
+    t.write(USER, "run: echo yes", reply);
+    let (_, text) = t.gets("\nyes\n").await;
+    assert!(text.contains("[task 2 · "), "{text}");
+    // From now on it is a normal task. Its first answer was never sent.
+    t.user("run: echo last");
+    let (_, text) = t.gets("\nlast\n").await;
+    assert!(text.contains("[task 2 · "), "{text}");
+    assert!(!t.texts().iter().any(|text| text.contains("42\n")));
+}
+
+#[tokio::test]
+async fn looks_once_a_day() {
+    let mut world = World::new().await;
+    world.telegram.user("zero");
+    world.telegram.gets("HEARD zero").await;
+    world.stop_service();
+    let sql = "select to_char(now() + interval '3 seconds', 'HH24:MI:SS')";
+    let time = world.place.sql("zosima", sql).await.unwrap().remove(0);
+    let mut command = world.command(&["serve"]);
+    let command = command.env("ZOSIMA_DAILY", time);
+    world.service = Some(command.spawn().unwrap());
+    let (_, text) = world.telegram.gets("LOOKED").await;
+    assert!(text.contains("[To answer, reply"), "{text}");
+    world.is_state(2, "finished").await;
+    // The next one is planned for tomorrow, once.
+    let next = "select due_at > now() + interval '23 hours' from messages
+                where due_at is not null and task_id is null";
+    assert_eq!(world.place.sql("zosima", next).await.unwrap(), ["t"]);
+    let texts = world.telegram.texts();
+    assert_eq!(texts.len(), 2, "{texts:#?}");
+    // Without the setting, it is no longer planned.
+    world.stop_service();
+    world.start();
+    world.telegram.user("one");
+    world.telegram.gets("HEARD zero | one").await;
+    assert!(world.place.sql("zosima", next).await.unwrap().is_empty());
 }
 
 #[tokio::test]

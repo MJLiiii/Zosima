@@ -9,6 +9,8 @@ use tokio_postgres::{Client, NoTls};
 
 /// How many helpers of one task may run at once.
 const MAX_HELPERS: i32 = 3;
+/// The text of the wake-up that the service plans by itself.
+const DAILY: &str = "Daily look";
 
 pub struct History {
     db: Client,
@@ -46,6 +48,15 @@ pub struct Ready {
     pub title: String,
     /// Nothing happened in it for a long time.
     pub old: bool,
+    /// Zosima started it with a wake-up, and the user has not written in it.
+    pub silent: bool,
+}
+
+/// A planned wake-up.
+pub struct Wake {
+    pub id: i64,
+    pub time: String,
+    pub text: String,
 }
 
 /// A message that waits to be sent to the user.
@@ -209,7 +220,8 @@ impl History {
     }
 
     /// The task is finished with this answer. Returns false when the user has
-    /// sent another message, so that the work goes on.
+    /// sent another message, so that the work goes on. The user does not get the
+    /// answer to a wake-up.
     pub async fn finish(
         &mut self,
         task: &Task,
@@ -239,7 +251,10 @@ impl History {
             );
             change
                 .execute(
-                    "insert into messages (task_id, from_user, text) values ($1, false, $2)",
+                    "insert into messages (task_id, from_user, text)
+                     select $1, false, $2 where exists (
+                         select 1 from messages where task_id = $1 and from_user and done
+                             and due_at is null)",
                     &[&task.id, &clean(&text)],
                 )
                 .await?;
@@ -253,8 +268,8 @@ impl History {
         let change = self.db.transaction().await?;
         let new = change
             .query(
-                "select id, text from messages where task_id = $1 and from_user and not done
-                 order by id for update",
+                "select id, text, due_at is not null from messages
+                 where task_id = $1 and from_user and not done order by id for update",
                 &[&task.id],
             )
             .await?;
@@ -278,6 +293,13 @@ impl History {
         let mut items = Vec::new();
         for (n, row) in new.iter().enumerate() {
             let mut text: String = row.get(1);
+            if row.get(2) {
+                text = if text == DAILY {
+                    include_str!("prompts/daily.md").into()
+                } else {
+                    format!("{}{text}", include_str!("prompts/wake.md"))
+                };
+            }
             if n + 1 == new.len() && !others.is_empty() {
                 text += &format!("\n\n[Other running tasks: {}]", others.join("; "));
             }
@@ -402,7 +424,10 @@ impl History {
         let rows = self
             .db
             .query(
-                "select t.id, t.title, t.updated_at < now() - interval '6 hours' from tasks t
+                "select t.id, t.title, t.updated_at < now() - interval '6 hours', not exists (
+                     select 1 from messages m
+                     where m.task_id = t.id and m.from_user and m.due_at is null) as silent
+                 from tasks t
                  where t.parent is null
                      and exists (select 1 from messages m where m.task_id = t.id and m.from_user)
                      and (t.state = 'running' or exists (
@@ -415,7 +440,7 @@ impl History {
                              and (l.classid::bigint << 32) | l.objid::bigint = t.id
                              and l.database = (select oid from pg_database
                                  where datname = current_database()))
-                 order by t.id",
+                 order by silent, t.id",
                 &[],
             )
             .await?;
@@ -425,8 +450,92 @@ impl History {
                 id: row.get(0),
                 title: row.get(1),
                 old: row.get(2),
+                silent: row.get(3),
             })
             .collect())
+    }
+
+    /// Plans a wake-up. PostgreSQL reads the time, like "2 hours" or "tomorrow
+    /// 09:00".
+    pub async fn plan(&self, time: &str, text: &str, task: Option<i64>) -> Result<Wake> {
+        // PostgreSQL would read "09:00" as "in nine hours".
+        let sql = if time.contains(':') || time.contains('-') {
+            "select $1::text::timestamptz"
+        } else {
+            "select now() + $1::text::interval"
+        };
+        let help = "write the time like \"2 hours\", \"tomorrow 09:00\" or \"2027-01-31 09:00\"";
+        let sql = format!(
+            "insert into messages (from_user, text, due_at)
+             select true, $2, due from ({sql} as due) as time where due > now()
+             returning id, {TIME}, text"
+        );
+        let mut text = clean(text);
+        if let Some(task) = task {
+            text += &format!("\n\n[Planned in task {task}]");
+        }
+        let row = self.db.query_opt(&sql, &[&time, &text]).await;
+        let row = row
+            .context(help)?
+            .with_context(|| format!("{time} is in the past"))?;
+        Ok(wake(&row))
+    }
+
+    /// The planned wake-ups, the next one first.
+    pub async fn planned(&self) -> Result<Vec<Wake>> {
+        let sql = format!(
+            "select id, {TIME}, text from messages
+             where due_at is not null and task_id is null order by due_at"
+        );
+        Ok(self.db.query(&sql, &[]).await?.iter().map(wake).collect())
+    }
+
+    /// Returns false when there is no such wake-up.
+    pub async fn cancel(&self, id: i64) -> Result<bool> {
+        let sql = "delete from messages
+                   where id = $1 and due_at is not null and task_id is null and text <> $2";
+        Ok(self.db.execute(sql, &[&id, &DAILY]).await? == 1)
+    }
+
+    /// Plans the next daily look at this time, like "09:00", if there is none.
+    pub async fn plan_daily(&self, time: Option<&str>) -> Result<()> {
+        let Some(time) = time else {
+            let sql =
+                "delete from messages where due_at is not null and task_id is null and text = $1";
+            self.db.execute(sql, &[&DAILY]).await?;
+            return Ok(());
+        };
+        self.db
+            .execute(
+                "insert into messages (from_user, text, due_at)
+                 select true, $1, min(due) from (
+                     select current_date + days + $2::text::time as due from generate_series(0, 1) days
+                 ) as times
+                 where due > now() and not exists (
+                     select 1 from messages
+                     where due_at is not null and task_id is null and text = $1)
+                 having min(due) is not null",
+                &[&DAILY, &time],
+            )
+            .await
+            .context("ZOSIMA_DAILY is not a time like 09:00")?;
+        Ok(())
+    }
+
+    /// Makes a task of each wake-up whose time has come.
+    pub async fn start_due(&self, folder: &str, models: &str) -> Result<()> {
+        let sql = format!(
+            "with due as (
+                 select id, text, nextval(pg_get_serial_sequence('tasks', 'id')) as task
+                 from messages where due_at <= now() and task_id is null
+             ), made as (
+                 insert into tasks (id, title, folder, model) overriding system value
+                 select task, left(text, 100), $1, coalesce(({CHOSEN_MODELS}), $2) from due
+             )
+             update messages m set task_id = due.task from due where m.id = due.id"
+        );
+        self.db.execute(&sql, &[&folder, &models]).await?;
+        Ok(())
     }
 
     /// Which of these tasks another program changed to waiting, to stop them.
@@ -454,13 +563,17 @@ impl History {
         Ok(())
     }
 
-    /// Leaves a message or file for the user. The service sends it.
+    /// Leaves a message or file for the user. The service sends it. A plain answer
+    /// would not reach a task that Zosima started, so the message says how.
     pub async fn send(&self, task: Option<i64>, text: &str, file: Option<&str>) -> Result<i64> {
         let row = self
             .db
             .query_one(
                 "insert into messages (task_id, from_user, text, file)
-                 values ($1, false, $2, $3) returning id",
+                 select $1, false, $2 || case when count(*) > 0 and count(*) = count(due_at)
+                     then E'\\n\\n[To answer, reply to this message. Task ' || $1::bigint || ']'
+                     else '' end, $3
+                 from messages where task_id = $1 and from_user returning id",
                 &[&task, &clean(text), &file],
             )
             .await?;
@@ -557,6 +670,15 @@ impl History {
         }
         if rows.is_empty() {
             text += "There are no tasks.\n";
+        }
+        let mut planned = String::new();
+        for wake in self.planned().await?.iter().take(5) {
+            let text: String = wake.text.chars().take(60).collect();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            planned += &format!("{}: {text}\n", wake.time);
+        }
+        if !planned.is_empty() {
+            text += &format!("\nPlanned wake-ups:\n{planned}");
         }
         let today = self
             .db
@@ -779,14 +901,27 @@ impl History {
 }
 
 /// The newest task of the user, unless "/new" came after it.
+/// Not one that Zosima started, unless the user has replied in it.
 const CURRENT_TASK: &str = "select max(t.id) from tasks t
-    where exists (select 1 from messages m where m.task_id = t.id and m.from_user)
+    where exists (select 1 from messages m
+            where m.task_id = t.id and m.from_user and m.due_at is null)
         and t.created_at > coalesce((select max(created_at) from messages
-            where from_user and task_id is null and text = '/new'), '-infinity')";
+            where from_user and task_id is null and due_at is null and text = '/new'), '-infinity')";
 
 /// What the user chose last with /model. Null after "/model auto".
 const CHOSEN_MODELS: &str = "select nullif(substr(text, 8), 'auto') from messages
-    where from_user and task_id is null and text like '/model %' order by id desc limit 1";
+    where from_user and task_id is null and due_at is null and text like '/model %' order by id desc limit 1";
+
+/// The time of a wake-up, for people.
+const TIME: &str = "to_char(due_at, 'YYYY-MM-DD HH24:MI TZ')";
+
+fn wake(row: &tokio_postgres::Row) -> Wake {
+    Wake {
+        id: row.get(0),
+        time: row.get(1),
+        text: row.get(2),
+    }
+}
 
 const TASK_OF_MESSAGE: &str = "select task_id from messages
     where telegram_id = $1 and task_id is not null order by id desc limit 1";

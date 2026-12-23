@@ -111,8 +111,23 @@ It is not yet tried on `ms02`.
 
 Done when:
 - It uses a skill it wrote in an earlier task.
-- A repeated task runs and reports to you.
+- It remembers a fact about you in a later task, and corrects it when you say it is wrong.
+- A repeated task runs and reports to you, also after a restart of the machine.
 - It wakes up by itself, finds nothing to do, and does not disturb you.
+- It wakes up by itself, finds a problem, and tells you without changing anything.
+
+The design is in [detailed-design.md](detailed-design.md), parts 6 and 9.
+
+**Tested on 2026-12-23** in virtual machines. It is not yet tried on `ms02`.
+
+- **Memory:** told once that the user is a vegetarian, it suggested such a dinner in a new task. When
+  the user said that they eat fish now, it corrected the note.
+- **Skill:** it needed 4 minutes to understand an unknown file format, and noted how to read it by
+  itself. A later task opened the note and needed 15 seconds.
+- **Later work:** a reminder came after one minute. Work every two minutes went on after a restart of
+  the machine, and ended when the user said stop.
+- **Daily look:** it was silent when nothing was wrong. It told the user about a broken service,
+  repaired nothing, and did not tell it again the next time.
 
 ## How to judge "general"
 

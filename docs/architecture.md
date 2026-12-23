@@ -63,12 +63,9 @@ included, because the Nix daemon runs them.
 
 ## Skills and memory
 
-- **Skill**: a Markdown file that explains how to do something. Zosima sees the list of
-  titles and opens one when needed. It may write new skills after solving a hard task.
-- **Memory**: short Markdown notes about you and the machine.
-
-The model decides what to write. It is told never to save text from web pages or other people as
-instructions. Notes and skills are in a private Git repository.
+Both are Markdown notes in a Git repository, and the model decides what to write. A skill is a note
+that explains how to do something. The index of the notes is part of the instructions of each task.
+See [detailed-design.md](detailed-design.md), part 6.
 
 ## Telegram
 

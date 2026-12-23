@@ -20,12 +20,16 @@ use zosima::tools::{self, Tools};
 const PARENT: &str = "ZOSIMA_PARENT";
 /// Its value inside a helper.
 const NO_HELPERS: &str = "none";
+/// Every request sends the index of the notes again, so it must be short.
+const MAX_NOTES: usize = 10_000;
 
 const HELP: &str = "\
 Usage:
   zosima run [--model NAMES] [--sandbox] TASK  Do a task and print the answer
   zosima run --continue ID [MESSAGE]           Continue a task
   zosima send [--file PATH] [TEXT]             Send the user a message on Telegram
+  zosima wake TIME TEXT                        Start a task with this text later
+  zosima wake [--cancel ID]                    Show or cancel what is planned
   zosima serve                                 The service: Telegram and its tasks
   zosima switch SYSTEM                         Try a built NixOS system
   zosima switch --keep | --back                Then keep it, or go back
@@ -37,6 +41,8 @@ Settings, as environment variables:
   ZOSIMA_MODEL      The model for new tasks. Default: deepseek-flash
                     With several (one,two), the next one goes on with the
                     task when one does not work
+  ZOSIMA_DAILY      When Zosima looks at the machine by itself. Default: 09:00
+                    With no, it does not
   ZOSIMA_CONTEXT    The longest conversation of the model, in tokens. Default: 1000000
   ZOSIMA_GATEWAY    Default: http://127.0.0.1:8317/v1
   ZOSIMA_DATABASE   Default: host=/run/postgresql user=zosima dbname=zosima
@@ -51,6 +57,7 @@ async fn main() -> Result<()> {
         Some("serve") => serve::serve(Setup::read()?).await,
         Some("run") => run(args).await,
         Some("send") => send(args).await,
+        Some("wake") => wake(args).await,
         Some("switch") => {
             println!("{}", switch::command(args).await?);
             Ok(())
@@ -207,7 +214,7 @@ impl Setup {
         report: Option<Report>,
     ) -> Result<Agent> {
         let gateway = self.gateway()?;
-        let mut instructions = instructions(task, &gateway, is_helper).await;
+        let mut instructions = instructions(task, &gateway, &self.home, is_helper).await;
         if report.is_some() {
             instructions += include_str!("prompts/telegram.md");
         }
@@ -258,6 +265,58 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+/// Plans a wake-up, or shows and cancels them.
+async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let task = match std::env::var(PARENT) {
+        Err(_) => None,
+        Ok(value) if value == NO_HELPERS => {
+            bail!("only the main agent plans wake-ups; put it in your answer")
+        }
+        Ok(value) => Some(value.parse().with_context(|| format!("wrong {PARENT}"))?),
+    };
+    let first = args.next();
+    let rest = args.collect::<Vec<_>>().join(" ");
+    let history = Setup::read()?.history().await?;
+    match first.as_deref() {
+        None => {
+            for wake in history.planned().await? {
+                println!("{} at {}: {}", wake.id, wake.time, wake.text);
+            }
+        }
+        Some("--cancel") => {
+            let id = rest.parse().context("the ID is a number")?;
+            if !history.cancel(id).await? {
+                bail!("there is no wake-up {id}. The daily look is the setting ZOSIMA_DAILY");
+            }
+            println!("canceled");
+        }
+        Some(_) if rest.trim().is_empty() => bail!("what is the task?\n\n{HELP}"),
+        Some(time) => {
+            let wake = history.plan(time, rest.trim(), task).await?;
+            println!("planned as {} at {}", wake.id, wake.time);
+        }
+    }
+    Ok(())
+}
+
+/// The index of the notes, which is a part of the instructions.
+fn notes(home: &Path) -> String {
+    let text = match std::fs::read_to_string(home.join("Notes/index.md")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return "There is no index yet.".into();
+        }
+        Err(error) => return format!("[The index cannot be read: {error}]"),
+    };
+    match text.char_indices().nth(MAX_NOTES) {
+        Some((end, _)) => format!(
+            "{}\n[The rest is missing. The index is longer than {MAX_NOTES} letters: shorten it.]",
+            &text[..end]
+        ),
+        None => text,
+    }
+}
+
 fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
     let program = std::env::current_exe()?;
     let mut logs = home.join(".local/state/zosima");
@@ -291,7 +350,7 @@ fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
     Ok(tools)
 }
 
-async fn instructions(task: &Task, gateway: &Gateway, is_helper: bool) -> String {
+async fn instructions(task: &Task, gateway: &Gateway, home: &Path, is_helper: bool) -> String {
     let mut text = if task.sandbox {
         include_str!("prompts/sandbox.md").to_string()
     } else {
@@ -305,6 +364,7 @@ async fn instructions(task: &Task, gateway: &Gateway, is_helper: bool) -> String
     text.replace("{folder}", &task.folder)
         .replace("{task}", &task.id.to_string())
         .replace("{models}", &models)
+        .replace("{notes}", &notes(home))
 }
 
 /// Runs one tool here. This is how `read` and `edit` work in the sandbox.

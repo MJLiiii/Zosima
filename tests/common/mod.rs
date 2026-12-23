@@ -103,6 +103,8 @@ impl Place {
             .env_remove("ZOSIMA_MODEL")
             .env_remove("ZOSIMA_CONTEXT")
             .env_remove("ZOSIMA_PARENT")
+            // Otherwise a test at 09:00 has one more task.
+            .env("ZOSIMA_DAILY", "no")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command

@@ -54,3 +54,8 @@ create table if not exists messages (
 );
 
 create index if not exists messages_task on messages (task_id, id);
+
+-- Added later. A wake-up is a message from Zosima to itself, with from_user, and
+-- the time when it becomes a task. Until then it has no task.
+alter table messages add column if not exists due_at timestamptz;
+create index if not exists messages_due on messages (due_at) where task_id is null;

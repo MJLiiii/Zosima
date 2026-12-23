@@ -79,6 +79,7 @@ let
         serviceConfig = {
           User = "mjli";
           WorkingDirectory = "~";
+          Environment = "ZOSIMA_DAILY=no"; # The fake model would run its text.
           ExecStart = "${lib.getExe zosima} serve";
           Restart = "always";
           RestartSec = 5;

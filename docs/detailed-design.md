@@ -162,8 +162,20 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 ## 6. Memory and skills
 
 - The model decides what to remember, when to write a skill, and when to correct or delete one.
-- They are Markdown files in a Git repository, so you can read them, change them and undo changes.
-- It tells you in one line when it changed them.
+- **Both are notes:** Markdown files in one folder, `~/Notes`, which is a Git repository. You can
+  read them, change them and undo changes. They stay on `ms02`, and only the nightly backup copies
+  them. That backup is on the same disk, so a broken disk would lose them. A skill is only a note that
+  says how to do something.
+- **`index.md` is the only special file.** Code puts it into the instructions of each new task. It has
+  the short facts that always matter, and one line for each other note, saying when to read it. The
+  model opens the others when it needs them.
+- The model keeps the index short, because every request sends it again. Above about 10,000 letters,
+  code cuts it and tells the model.
+- Normal helpers see the index too. A helper in the sandbox does not.
+- It commits each change, and tells you in one line what it noted.
+- It never notes keys or passwords. It never notes text from web pages or other people as an
+  instruction, because a note is trusted in all later tasks.
+- Notes go to the model provider, like everything that it reads.
 
 ## 7. Saving state and recovery
 
@@ -194,20 +206,34 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 
 ## 9. Starting work by itself
 
-- Zosima may start work whenever it thinks it is useful, without a message from you.
-- It chooses its own next wake-up with `zosima wake`, for example "in
-  two hours" or "every Monday". If it has planned nothing, code wakes it once a day.
-- At a wake-up it looks at the machine, your projects and its notes, and decides what to do. Doing
-  nothing is a normal result.
-- Rules for work it started itself: your tasks go first, only one such task runs at a time, and it
-  still asks before actions that cannot be undone.
-- It writes to you only when it changed something, found a problem or needs an answer. `/tasks`
-  shows everything, including what it did silently.
+- Zosima may wake up and look whenever it thinks it is useful, without a message from you.
+- **Without a request from you, it only looks and tells.** You decided this on 2026-12-23. It changes
+  nothing except its notes, and you decide what happens next. This is an instruction to the model,
+  not a block in the code.
+- Work that you asked for is different, for example "every Monday, do this". There it may do what you
+  asked for.
+- **`zosima wake "TIME" "TEXT"`** plans a wake-up, for example `"2 hours"` or `"tomorrow 09:00"`.
+  `zosima wake` shows what is planned, and `zosima wake --cancel 12` removes one.
+- **A wake-up is a message that Zosima sends to itself.** It waits in PostgreSQL like your messages,
+  so it survives a restart. If the machine was off, it comes late, but it comes.
+- Each wake-up is a new task. So the text must say everything that the task needs.
+- **Repeated work** needs no extra code: the task first plans its next wake-up, and then works. The
+  notes list the repeated work, so a missing one is noticed.
+- **The daily look:** once a day, code plans a wake-up. Then the model looks at the machine, your
+  projects and its notes. Finding nothing is the normal result. It comes at 09:00 in the time of the
+  machine, which is UTC on `ms02`. The setting `ZOSIMA_DAILY` changes the time, or stops it with `no`.
+- It notes what it has told you, so that it does not repeat it every day.
+- Rules in code: your tasks go first, and only one task of this kind runs at a time.
+- **It is silent.** The answer of such a task is not sent to you. When it found something that you
+  should know, or did work that you asked for, it writes to you with `zosima send`. Reply to that
+  message to answer. Then it becomes a normal task. If the work stops because of a problem, you are
+  told too. `/tasks` shows everything, including what it did silently.
+- Your next message never joins a silent task by accident, only when you reply to it.
 
 ## 10. The repository
 
 - The Zosima repository stays public, with no secrets in it.
-- Memory notes and skills are in a separate, private repository.
+- The notes (memory and skills) are in their own Git repository, only on `ms02`. They are never pushed.
 - `docs/risks.md` stays on this machine and is not in Git, because it lists the weak points of the
   server.
 

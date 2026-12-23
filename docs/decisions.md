@@ -15,7 +15,7 @@
 | Who decides | The model, as much as possible | Few fixed rules in code. See the main rules in [detailed-design.md](detailed-design.md). |
 | Structure | As simple as possible | A part is added only when something does not work without it. |
 | Sandbox | The model decides when to use it | Normal commands have full access. Unknown code and web pages can go to a helper that sees only one folder. |
-| Own initiative | May start work whenever it thinks it is useful | It can find problems early, but also uses the plan's limit and may surprise you. |
+| Own initiative | May look whenever it thinks it is useful, but without a request it only looks and tells | It can find problems early and does not surprise you. It uses some of the plan's limit. |
 | Ask first | Only for actions that cannot be undone. Only the model decides which ones | Simple and general, but nothing in code stops a wrong decision. The advice list is in [architecture.md](architecture.md). |
 | Cost | Report use only, no limit of our own | For now Zosima uses the DeepSeek API, which is paid per use. When a plan reaches its limit, the next model in the order goes on, or the task waits for the reset. |
 | Backup | On `ms02` only, no cloud | Undoes mistakes, but not a failed disk. See [backup.md](backup.md). |
@@ -109,7 +109,7 @@ per use. Google AI Pro includes $10 of API credit a month, which you must claim 
 | --- | --- | --- |
 | Telegram | A few direct HTTP calls | We need about six methods, so a bot framework is not worth it. |
 | Task storage | PostgreSQL | It already runs on the server and is in the nightly backup, and the model can search old messages with SQL. The cost: Zosima depends on it, so a broken PostgreSQL must count as an unhealthy system. |
-| Memory and skills | Markdown files in Git | You can read, edit and undo them. |
+| Memory and skills | Markdown files in Git, only on `ms02` | You can read, edit and undo them. Nothing personal goes to GitHub. |
 | Secrets | Files outside Git and the Nix store | Anything in the Nix store can be read by every user on the machine. |
 
 ## Sources
