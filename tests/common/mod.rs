@@ -99,6 +99,9 @@ impl Place {
             .env("ZOSIMA_GATEWAY", &fake.url)
             .env("ZOSIMA_DATABASE", self.database("zosima"))
             .env("ZOSIMA_UNITS", self.units())
+            // Zosima runs these tests too, and has settings of its own.
+            .env_remove("ZOSIMA_MODEL")
+            .env_remove("ZOSIMA_CONTEXT")
             .env_remove("ZOSIMA_PARENT")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

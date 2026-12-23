@@ -11,7 +11,7 @@
 | Interface | Service on `ms02` plus Telegram | Tasks continue when you disconnect. No open port is needed. |
 | System changes | Switch automatically | Needs a health check and automatic rollback. |
 | Git | Commit and push `main` after a healthy switch | `main` matches the running system. The macbook also gets shared changes. |
-| Its own code | May change and redeploy itself | Uses the same build, check and rollback path. |
+| Its own code | May change, redeploy and push itself. Asks first for the guard and its safety rules | Uses the same build, check and rollback path. A mistake in the guard would show only at the next change. |
 | Who decides | The model, as much as possible | Few fixed rules in code. See the main rules in [detailed-design.md](detailed-design.md). |
 | Structure | As simple as possible | A part is added only when something does not work without it. |
 | Sandbox | The model decides when to use it | Normal commands have full access. Unknown code and web pages can go to a helper that sees only one folder. |

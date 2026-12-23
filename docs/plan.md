@@ -90,6 +90,22 @@ the system that was already running passed all checks. Then the model installed 
 Done when, in a virtual machine:
 - Zosima deploys a small improvement to itself.
 - A new version that crashes at start is replaced by the old one, and the task reports it.
+- Asked to change the guard, it shows the change and waits for your OK.
+- Nothing is pushed before the new version runs and is kept.
+
+The design is in [nixos.md](nixos.md), "Zosima changing itself".
+
+**Tested on 2026-12-23** in a virtual machine with copies of both repositories.
+It is not yet tried on `ms02`.
+
+- **Improvement:** asked to show the model of each task in `/tasks`, it changed the code, a test and
+  the docs, and ran all tests. It switched, continued as the new version, kept it, and then pushed.
+  This took 16 minutes, most of it for the tests.
+- **Crash:** a version that ends right after its start was undone after 90 seconds. The old version
+  continued the task and reported it. Nothing was pushed.
+- **Guard:** asked to change the 15 minutes to 30, it showed the change and waited for an OK.
+- Two mistakes found and corrected: `nix flake check` did not work, and the tests failed when Zosima
+  ran them with its own settings.
 
 ## Step 6: skills, memory and own initiative
 

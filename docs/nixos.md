@@ -92,12 +92,46 @@ when a reboot is needed, and asks before it reboots.
 
 ## Zosima changing itself
 
-1. Change the code in `~/Projects/Zosima`, run the tests, commit and push.
-2. Update the `zosima` input in `~/Nixdotfiles`.
-3. Follow the same path as above.
+It is a system change like any other, with the same guard. The only new thing is where the change
+comes from. So the program needed no new code, only a few new lines in the model's instructions.
 
-The guard always runs from the **old** version during the change. So a broken new
-version cannot break its own rescue.
+1. Work in its own copy (worktree) of `~/Projects/Zosima`, so your files there are not touched.
+2. Change the code, the tests and the docs. Commit, but do not push. Run all tests with
+   `nix/test.sh`, also those in virtual machines. (`nix flake check` needs more than 11 GB of memory.
+   It once used up the memory of `ms02`.)
+3. Build the system from this local copy, and try it with `zosima switch`.
+4. The service restarts, and **the new version continues the same task**. It checks the change and
+   keeps it.
+5. Only then: push Zosima, update the `zosima` input in `~/Nixdotfiles`, and push that too. The
+   system built from GitHub must be exactly the one that runs. (Checked on 2026-12-23: it is.)
+
+So a change that does not work is never published.
+
+What happens when the new version is bad:
+
+| Problem | Result |
+| --- | --- |
+| It fails a test | It is not tried |
+| It crashes at start | The guard goes back. The old version continues the task and tells you |
+| It starts, but cannot do a task | Nobody confirms it, so the guard goes back after 15 minutes |
+| It works, but you do not like it | `/rollback` |
+| The guard itself is broken | Not noticed at once, see below |
+
+Decided by you on 2026-12-23:
+
+- **It asks you first** before it changes the guard, the tests of the guard, or its own safety rules.
+  It shows you the change. Everything else in its code it may change alone.
+- **It pushes without asking**, after the change runs and is kept. The repository is public, so it
+  first looks for keys and personal details in the change. Then it sends you a short summary.
+- Both are instructions to the model, not blocks in the code, like all such rules.
+
+Also important:
+
+- **The guard** always runs from the **old** version during a change. So a broken new version cannot
+  break its own rescue. But a mistake in the new guard shows only at the next change. The tests in
+  virtual machines are the protection against that.
+- **The database** is not undone. So a new version may only add to the tables, never remove or
+  rename. Then the old version still works after going back.
 
 The GitHub job must be able to download the Zosima repository. A local path or a private
 repository without a token would make the weekly update fail for both machines.

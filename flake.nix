@@ -15,7 +15,9 @@
       checks.${system} = {
         default = self.packages.${system}.default;
       }
-      // pkgs.callPackage ./nix/vm {
+      // import ./nix/vm {
+        inherit pkgs;
+        inherit (pkgs) lib;
         # The package itself is tested above.
         zosima = self.packages.${system}.default.overrideAttrs { doCheck = false; };
       };
