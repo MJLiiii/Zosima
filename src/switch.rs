@@ -21,6 +21,9 @@ const UNIT: &str = "zosima-switch";
 const STATE: &str = "/run/zosima-switch";
 const RUNNING: &str = "/run/current-system";
 const PROFILE: &str = "/nix/var/nix/profiles/system";
+/// The systems that /rollback left, so that a later one does not go to them. One
+/// on each line: its number and its path, because Nix can use a number again.
+const UNDONE: &str = "/var/lib/zosima-undone";
 
 const ACTIVATION_LIMIT: Duration = Duration::from_secs(600);
 /// The names of the two ways into the machine.
@@ -87,13 +90,21 @@ pub async fn rollback() -> Result<String> {
 fn previous() -> Result<(u32, PathBuf)> {
     let running = std::fs::canonicalize(RUNNING)?;
     let newest = default_generation()?;
+    let undone = std::fs::read_to_string(UNDONE).unwrap_or_default();
     for generation in (1..=newest).rev() {
         let link = PathBuf::from(format!("{PROFILE}-{generation}-link"));
-        if std::fs::canonicalize(&link).is_ok_and(|system| system != running) {
+        if std::fs::canonicalize(&link).is_ok_and(|system| {
+            let name = undone_line(generation, &system);
+            system != running && !undone.lines().any(|line| line == name)
+        }) {
             return Ok((generation, link));
         }
     }
     bail!("There is no earlier system.")
+}
+
+fn undone_line(generation: u32, system: &Path) -> String {
+    format!("{generation} {}", system.display())
 }
 
 /// The generation that starts at the next boot.
@@ -320,6 +331,9 @@ impl Guard {
         make_default(system, generation)
             .await
             .context("The new system could not be made the boot default")?;
+        if generation.is_some() {
+            self.remember_undone();
+        }
         let number = default_generation()?;
         Ok(match generation {
             Some(_) => format!(
@@ -331,6 +345,22 @@ impl Guard {
                 kernel(system)
             ),
         })
+    }
+
+    /// The old system was left with /rollback.
+    fn remember_undone(&self) {
+        let link = format!("{PROFILE}-{}-link", self.default);
+        if std::fs::canonicalize(link).ok().as_ref() != Some(&self.old) {
+            return; // It was only a trial, and has no number.
+        }
+        let line = undone_line(self.default, &self.old);
+        let file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(UNDONE);
+        if let Err(error) = file.and_then(|mut file| writeln!(file, "{line}")) {
+            log(&format!("cannot write {UNDONE}: {error}"));
+        }
     }
 
     /// Two good results in a row, with the same start of Zosima.

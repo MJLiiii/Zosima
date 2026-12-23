@@ -202,6 +202,28 @@ lib.mapAttrs (name: test "zosima-${name}") {
     assert running() == OLD
   '';
 
+  # A second /rollback does not bring back what the first one undid.
+  undone = ''
+    switch("good")
+    me("zosima switch --keep")
+    assert "System 1 runs now" in me("zosima switch --previous")
+    switch("failing")
+    assert "It is system 3" in me("zosima switch --keep")
+    restart()
+    assert "System 1 runs now" in me("zosima switch --previous")
+    assert running() == OLD and default() == OLD
+    assert "There is no earlier system" in me("zosima switch --previous", works=False)
+
+    # The same system again is a new decision.
+    switch("good")
+    assert "It is system 4" in me("zosima switch --keep")
+    me("zosima switch " + OLD + "/specialisation/failing")
+    assert "It is system 5" in me("zosima switch --keep")
+    assert "System 4 runs now" in me("zosima switch --previous")
+    machine.succeed("test -e /etc/good")
+    assert "System 1 runs now" in me("zosima switch --previous")
+  '';
+
   broken-network = ''
     breaks("no-network", "Telegram")
     breaks("no-port", "SSH: ")

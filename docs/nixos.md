@@ -44,6 +44,8 @@ It gets a finished system and knows nothing about Git or your repository.
 - During a trial, it ends the trial.
 - Otherwise it goes to the system before this one, with the same checks. If you could not reach the
   machine with that one, it returns to the present system and tells you.
+- It skips systems that you have already undone. The guard notes them in `/var/lib/zosima-undone`,
+  so this also works after a restart and without PostgreSQL.
 - It is not in the bot's menu, so that a wrong touch does not send it. Type it.
 - It does not change `~/Nixdotfiles`. The next change would bring back what you undid, so Zosima
   undoes it there first.

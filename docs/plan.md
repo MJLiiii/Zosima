@@ -70,10 +70,10 @@ Done when, **in a virtual machine**:
 - A power-off during the health check boots the old system.
 
 **Done on 2026-12-23.** Tested in virtual machines, and then installed on `ms02`. There, a trial with
-the system that was already running passed all checks. A real change by the model, and `/rollback`,
-are not yet tried on `ms02`.
+the system that was already running passed all checks. Then the model installed a program there, and
+`/rollback` undid it.
 
-- All five points above work. Ten tests repeat them, see `nix/vm/`. Also tested: lost SSH keys, lost
+- All five points above work. Eleven tests repeat them, see `nix/vm/`. Also tested: lost SSH keys, lost
   `sudo`, a new Zosima that crashes, `/rollback` without PostgreSQL, and the last-resort restart.
 - With `deepseek-v4-pro` and a small copy of the dotfiles, it installed programs, limited its own
   memory (which restarts it in the middle), and committed and pushed.
