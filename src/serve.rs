@@ -710,17 +710,21 @@ impl Service {
         };
         for message in history.unsent().await? {
             let result = match &message.file {
-                // The text under a file has a lower limit.
-                Some(file) if message.text.encode_utf16().count() <= 1000 => self
-                    .telegram
-                    .send_file(Path::new(file), &message.text)
-                    .await
-                    .map(|number| vec![number]),
-                Some(file) => match self.telegram.send_file(Path::new(file), "").await {
-                    Ok(_) => self.telegram.send(&message.text, false).await,
-                    error => error.map(|number| vec![number]),
+                Some(file) => match self.telegram.send_file(Path::new(file)).await {
+                    Ok(number) if message.text.trim().is_empty() => Ok(vec![number]),
+                    // A text under a file cannot show Markdown.
+                    Ok(number) => self
+                        .telegram
+                        .send_markdown(&message.text)
+                        .await
+                        .map(|texts| {
+                            let mut numbers = vec![number];
+                            numbers.extend(texts);
+                            numbers
+                        }),
+                    Err(error) => Err(error),
                 },
-                None => self.telegram.send(&message.text, false).await,
+                None => self.telegram.send_markdown(&message.text).await,
             };
             match result {
                 Ok(numbers) => {

@@ -33,8 +33,9 @@ def telegram(method, body):
             if updates or time.time() >= end:
                 return list(updates)
             time.sleep(0.1)
-    if method == "sendMessage":
-        sent.append(body["text"])
+    if method in ("sendMessage", "sendRichMessage"):
+        text = body.get("text") or body["rich_message"]["markdown"]
+        sent.append(text.strip().replace("  \n", "\n").replace("&lt;", "<"))
         return {"message_id": next_number()}
     return {}
 

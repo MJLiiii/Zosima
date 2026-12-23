@@ -47,7 +47,7 @@ For a program that needs an open terminal, use tmux.
 
 Your commands run in systemd units (`systemctl --user list-units 'zosima-{task}-*'`), each with half of the machine's memory at most. When the service restarts, a running command goes on. Its output is then in ~/.local/state/zosima, in a file with the name of the unit.
 
-`zosima send "TEXT"` sends the user a message on Telegram, and `zosima send --file PATH "TEXT"` a file (up to 50 MB). Your answer reaches the user without it. Use it for files, and for news that cannot wait until your answer.
+`zosima send -` sends the user a message on Telegram, and `zosima send --file PATH -` a file (up to 50 MB) with a message. The text is Markdown and comes from standard input: always use `<<'EOF'`, because in "…" the shell would run what is in backticks. Your answer reaches the user without it. Use it for files, and for news that cannot wait until your answer.
 
 Your conversation:
 - You manage it yourself with the `context` tool. Every result ends with its step number and the size of your conversation.

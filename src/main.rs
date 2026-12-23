@@ -27,7 +27,8 @@ const HELP: &str = "\
 Usage:
   zosima run [--model NAMES] [--sandbox] TASK  Do a task and print the answer
   zosima run --continue ID [MESSAGE]           Continue a task
-  zosima send [--file PATH] [TEXT]             Send the user a message on Telegram
+  zosima send [--file PATH] [TEXT]             Send the user a message on Telegram; - reads the text
+                                               from standard input
   zosima wake TIME TEXT                        Start a task with this text later
   zosima wake [--cancel ID]                    Show or cancel what is planned
   zosima serve                                 The service: Telegram and its tasks
@@ -241,7 +242,10 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
         }
         file = Some(path.display().to_string());
     }
-    let text = args.collect::<Vec<_>>().join(" ");
+    let mut text = args.collect::<Vec<_>>().join(" ");
+    if text == "-" {
+        text = std::io::read_to_string(std::io::stdin())?;
+    }
     if text.trim().is_empty() && file.is_none() {
         bail!("what is the message?\n\n{HELP}");
     }

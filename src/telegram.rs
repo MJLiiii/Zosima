@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// Telegram's limit is 4096. Counted in UTF-16, as Telegram does.
 const MAX_TEXT: usize = 4000;
+/// Telegram's limit for a text with Markdown is 32768.
+const MAX_MARKDOWN: usize = 30_000;
 /// How long Telegram waits for a new message before it answers with nothing.
 const LONG_POLL: u64 = 50;
 
@@ -170,6 +172,25 @@ impl Telegram {
         Ok(sent)
     }
 
+    /// Sends Markdown. If Telegram refuses it, the user gets it as it is written.
+    pub async fn send_markdown(&self, text: &str) -> Result<Vec<i64>> {
+        let markdown = markdown(text);
+        if markdown.chars().count() <= MAX_MARKDOWN {
+            let arguments = json!({
+                "chat_id": self.user()?,
+                "rich_message": { "markdown": markdown },
+            });
+            match self.call("sendRichMessage", arguments).await {
+                Ok(message) => {
+                    return Ok(vec![message["message_id"].as_i64().context("no number")?]);
+                }
+                Err(error) if error.is::<Refused>() => eprintln!("sent without format: {error:#}"),
+                Err(error) => return Err(error),
+            }
+        }
+        self.send(text, false).await
+    }
+
     pub async fn edit(&self, message: i64, text: &str) -> Result<()> {
         let text = split(text).swap_remove(0);
         let arguments = json!({ "chat_id": self.user()?, "message_id": message, "text": text });
@@ -193,8 +214,7 @@ impl Telegram {
         Ok(())
     }
 
-    /// `text` is at most 1024 characters long.
-    pub async fn send_file(&self, path: &Path, text: &str) -> Result<i64> {
+    pub async fn send_file(&self, path: &Path) -> Result<i64> {
         let refused = |error: std::io::Error| Refused(format!("{}: {error}", path.display()));
         if std::fs::metadata(path).map_err(refused)?.len() > 50_000_000 {
             bail!(Refused("the file is larger than 50 MB".into()));
@@ -203,7 +223,6 @@ impl Telegram {
         let part = Part::bytes(std::fs::read(path).map_err(refused)?).file_name(name.into_owned());
         let form = Form::new()
             .text("chat_id", self.user()?.to_string())
-            .text("caption", text.to_string())
             .part("document", part);
         let request = self
             .http
@@ -249,6 +268,69 @@ async fn answer(request: reqwest::RequestBuilder) -> Result<Value> {
     }
 }
 
+/// Telegram's Markdown differs from what models write: it drops `<String>` as an unknown tag, reads
+/// `$5 and $6` as a formula, and joins lines. It also refuses pictures from the web.
+fn markdown(text: &str) -> String {
+    let mut out = String::new();
+    let mut fence: Option<&str> = None;
+    for line in text.trim().lines() {
+        let start = line.trim();
+        let mark = &start[..start.len() - start.trim_start_matches(['`', '~']).len()];
+        if let Some(open) = fence {
+            out.push_str(line);
+            if start == mark && mark.starts_with(open) {
+                fence = None;
+            }
+        } else if mark.len() >= 3 && !start[mark.len()..].contains('`') {
+            out.push_str(line);
+            fence = Some(mark);
+        } else if !start.is_empty() {
+            escape(line, &mut out);
+            // Keeps the end of the line.
+            out.push_str("  ");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Escapes one line, but not the code in it.
+fn escape(line: &str, out: &mut String) {
+    let mut rest = line;
+    while let Some(at) = rest.find(['`', '<', '$', '!']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let mut length = 1;
+        let escaped = out.ends_with('\\');
+        match rest.as_bytes()[0] {
+            b'`' if !escaped => {
+                length = rest.len() - rest.trim_start_matches('`').len();
+                let (ticks, code) = rest.split_at(length);
+                let end = code.match_indices(ticks).find(|(at, _)| {
+                    !code[..*at].ends_with('`') && !code[at + length..].starts_with('`')
+                });
+                if let Some((at, _)) = end {
+                    length = at + 2 * length;
+                }
+                out.push_str(&rest[..length]);
+            }
+            b'<' if rest.starts_with("<br>") => out.push('<'),
+            b'<' => {
+                if escaped {
+                    out.pop();
+                }
+                out.push_str("&lt;");
+            }
+            b'$' if !escaped => out.push_str("\\$"),
+            // A picture becomes a link.
+            b'!' if rest.starts_with("![") => {}
+            _ => out.push_str(&rest[..1]),
+        }
+        rest = &rest[length..];
+    }
+    out.push_str(rest);
+}
+
 /// Cuts a text into parts that Telegram accepts, at the end of a line if possible.
 fn split(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
@@ -277,6 +359,31 @@ fn split(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepares_markdown() {
+        for (text, expected) in [
+            ("a **b**\nc\n\n- d", "a **b**  \nc  \n\n- d  \n"),
+            (
+                "Vec<String> $5 `Vec<T> $x`",
+                "Vec&lt;String> \\$5 `Vec<T> $x`  \n",
+            ),
+            (r"\<a> \$5 \`<b>", "&lt;a> \\$5 \\`&lt;b>  \n"),
+            ("``a`<b>`` ` <c>", "``a`<b>`` ` &lt;c>  \n"),
+            ("a<br>b! ![c](d)", "a<br>b! [c](d)  \n"),
+            (
+                "```rust\n<a>\n\n  $5\n```\n<b>",
+                "```rust\n<a>\n\n  $5\n```\n&lt;b>  \n",
+            ),
+            (
+                "````\n```\n<a>\n````\n<b>",
+                "````\n```\n<a>\n````\n&lt;b>  \n",
+            ),
+            ("```inline``` <é>", "```inline``` &lt;é>  \n"),
+        ] {
+            assert_eq!(markdown(text), expected);
+        }
+    }
 
     #[test]
     fn splits_long_texts() {

@@ -122,11 +122,18 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        "sendMessage" => {
+        "sendMessage" | "sendRichMessage" => {
             assert_eq!(json["chat_id"], USER);
-            let text = json["text"].as_str().unwrap();
-            assert!(text.encode_utf16().count() <= 4096);
-            if text.contains("REFUSE") {
+            let rich = method == "sendRichMessage";
+            let text = if rich {
+                // What the user sees of it.
+                let text = json["rich_message"]["markdown"].as_str().unwrap();
+                text.trim().replace("  \n", "\n").replace("&lt;", "<")
+            } else {
+                json["text"].as_str().unwrap().to_string()
+            };
+            assert!(rich || text.encode_utf16().count() <= 4096);
+            if text.contains("REFUSE") || rich && text.contains("BAD FORMAT") {
                 return (
                     "400 Bad Request",
                     json!({"ok": false, "description": "Bad Request: no"}),
@@ -135,7 +142,7 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             let mut chat = chat.lock().unwrap();
             chat.last += 1;
             let id = chat.last;
-            chat.sent.push((id, text.into(), String::new()));
+            chat.sent.push((id, text, method.into()));
             ok(json!({"message_id": id}))
         }
         "editMessageText" => {
@@ -634,7 +641,7 @@ async fn sends_files_and_long_answers() {
     assert!(path.starts_with(world.path(".local/state/zosima/received").to_str().unwrap()));
     assert_eq!(std::fs::read_to_string(path).unwrap(), "NOTES");
 
-    t.user("/new run: echo CONTENT > out.txt; zosima send --file out.txt here it is; zosima send REFUSE");
+    t.user("/new run: echo CONTENT > out.txt; echo 'here `it` is' | zosima send --file out.txt -; zosima send REFUSE");
     let (_, text) = t.gets("RESULT").await;
     assert!(text.contains("sent"), "{text}");
     assert!(
@@ -642,21 +649,23 @@ async fn sends_files_and_long_answers() {
         "{text}"
     );
     let chat = t.chat.lock().unwrap().sent.clone();
-    let (_, _, file) = chat.iter().find(|m| m.1 == "(file)").unwrap();
-    assert!(
-        file.contains("CONTENT") && file.contains("here it is"),
-        "{file}"
-    );
+    let at = chat.iter().position(|m| m.1 == "(file)").unwrap();
+    let file = &chat[at].2;
+    assert!(file.contains("CONTENT"), "{file}");
+    assert_eq!(chat[at + 1].1, "here `it` is");
+    assert_eq!(chat[at + 1].2, "sendRichMessage");
     assert!(file.contains("filename=\"out.txt\""), "{file}");
 
     t.user("/new run: for i in $(seq 1200); do echo line $i; done");
-    t.gets("line 1200").await;
-    let parts = t.texts();
-    assert!(
-        parts
-            .iter()
-            .any(|p| p.contains("line 1\n") && !p.contains("line 1200"))
-    );
+    let (_, text) = t.gets("line 1200").await;
+    assert!(text.contains("line 1\n"));
+
+    // Telegram refuses the format. Then it comes as plain text, in parts.
+    t.user("/new run: for i in $(seq 1300); do echo line $i; done; echo BAD FORMAT");
+    let (_, text) = t.gets("BAD FORMAT\n").await;
+    assert!(text.contains("line 1300") && !text.contains("line 1\n"));
+    let texts = t.texts();
+    assert_eq!(texts.iter().filter(|t| t.contains("line 1\n")).count(), 2);
 }
 
 #[tokio::test]

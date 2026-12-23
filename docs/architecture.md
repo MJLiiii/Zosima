@@ -73,7 +73,8 @@ See [detailed-design.md](detailed-design.md), part 6.
 - One message per task shows progress and is updated in place. You are not flooded.
 - When a task ends you get the result, the time and the tokens used.
 - You can send files up to 20 MB, and Zosima can send files up to 50 MB. These are Telegram's limits.
-- Answers are plain text. Long ones are cut into several messages.
+- Answers show Markdown: bold text, lists, headings, tables, links and code. If Telegram refuses the
+  format, you get the same text as it is written, cut into several messages if it is long.
 
 These commands are handled by code, not by the model, so they work even when the model
 or its provider is broken:
