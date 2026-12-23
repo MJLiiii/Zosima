@@ -24,6 +24,12 @@ pub enum Event<'a> {
         reason: &'a str,
         wait: Duration,
     },
+    /// The model does not work, so another one goes on with the task.
+    Switch {
+        reason: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
 }
 
 /// Tells systemd how this service is, if it asks for that.

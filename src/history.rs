@@ -1,5 +1,6 @@
 //! The history in PostgreSQL: the only place where Zosima keeps its state.
 
+use crate::agent::first;
 use crate::gateway::{self, Usage, item_text};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -16,7 +17,6 @@ pub struct History {
 pub struct Task {
     pub id: i64,
     pub folder: String,
-    pub model: String,
     /// Its tools see only its folder.
     pub sandbox: bool,
 }
@@ -35,6 +35,8 @@ pub struct Received {
     pub reply_to: Option<i64>,
     /// Starts a new task.
     pub new: bool,
+    /// Chooses these models. Then the text is "/model NAMES" or "/model auto".
+    pub models: Option<String>,
     pub text: String,
 }
 
@@ -128,10 +130,7 @@ impl History {
     pub async fn open_task(&self, id: i64) -> Result<Task> {
         let row = self
             .db
-            .query_opt(
-                "select folder, model, sandbox from tasks where id = $1",
-                &[&id],
-            )
+            .query_opt("select folder, sandbox from tasks where id = $1", &[&id])
             .await?
             .with_context(|| format!("there is no task {id}"))?;
         // Held until this program ends, also when it crashes.
@@ -145,9 +144,47 @@ impl History {
         Ok(Task {
             id,
             folder: row.get(0),
-            model: row.get(1),
-            sandbox: row.get(2),
+            sandbox: row.get(1),
         })
+    }
+
+    /// The models of the task, like "one,two". The first one works on it, and the
+    /// others follow when it cannot.
+    pub async fn models(&self, task: &Task) -> Result<String> {
+        self.models_of(task.id).await
+    }
+
+    pub async fn models_of(&self, task: i64) -> Result<String> {
+        let sql = "select model from tasks where id = $1";
+        Ok(self.db.query_one(sql, &[&task]).await?.get(0))
+    }
+
+    /// Returns when they are no longer `old`.
+    pub async fn models_changed(&self, task: &Task, old: &str) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.models(task).await.is_ok_and(|now| now != old) {
+                return;
+            }
+        }
+    }
+
+    /// The user's choice for new tasks, if there is one, and the newest task with
+    /// its models.
+    pub async fn chosen_models(&self) -> Result<(Option<String>, Option<(i64, String)>)> {
+        let chosen = self.db.query_opt(CHOSEN_MODELS, &[]).await?;
+        let task: Option<i64> = self.db.query_one(CURRENT_TASK, &[]).await?.get(0);
+        let task = match task {
+            Some(id) => Some((id, self.models_of(id).await?)),
+            None => None,
+        };
+        Ok((chosen.and_then(|row| row.get(0)), task))
+    }
+
+    /// Does nothing when the user has chosen others meanwhile.
+    pub async fn change_models(&self, task: &Task, old: &str, new: &str) -> Result<bool> {
+        let sql = "update tasks set model = $3 where id = $1 and model = $2";
+        Ok(self.db.execute(sql, &[&task.id, &old, &new]).await? == 1)
     }
 
     pub async fn is_running(&self, task: &Task) -> Result<bool> {
@@ -180,6 +217,7 @@ impl History {
         report: Option<&Report>,
     ) -> Result<bool> {
         let usage = self.usage(task).await?;
+        let models = self.models(task).await?;
         let change = self.db.transaction().await?;
         let finished = change
             .execute(
@@ -192,9 +230,10 @@ impl History {
             == 1;
         if let Some(report) = report {
             let text = format!(
-                "{}{answer}\n\n[task {} · {} · {}k tokens in total]",
+                "{}{answer}\n\n[task {} · {} · {} · {}k tokens in total]",
                 report.start,
                 task.id,
+                first(&models),
                 duration(report.started.elapsed()),
                 (usage.input + usage.output + 500) / 1000
             );
@@ -266,11 +305,12 @@ impl History {
 
     /// Saves a message of the user, and creates a task when it starts one.
     /// Returns the task, or nothing when there is none or the message is known.
+    /// `models` are for a new task when the user has chosen none.
     pub async fn receive(
         &mut self,
         message: &Received,
         folder: &str,
-        model: &str,
+        models: &str,
     ) -> Result<Option<i64>> {
         let text = clean(message.text.trim());
         let only_new = message.new && text.is_empty();
@@ -310,27 +350,29 @@ impl History {
                     .map(|row| row.get(0));
             }
             if task.is_none() {
-                task = change
-                    .query_one(
-                        "select max(t.id) from tasks t
-                         where exists (select 1 from messages m where m.task_id = t.id and m.from_user)
-                             and t.created_at > coalesce((
-                                 select max(created_at) from messages
-                                 where from_user and task_id is null), '-infinity')",
-                        &[],
-                    )
-                    .await?
-                    .get(0);
+                task = change.query_one(CURRENT_TASK, &[]).await?.get(0);
             }
+        }
+        if let Some(models) = &message.models {
+            let sql = "update tasks set model = $2 where id = $1";
+            change.execute(sql, &[&task, models]).await?;
+            let sql = "insert into messages (from_user, text, telegram_id, done)
+                       values (true, $1, $2, true)";
+            change.execute(sql, &[&text, &message.telegram_id]).await?;
+            change.commit().await?;
+            return Ok(task);
         }
         let task: i64 = match task {
             Some(id) => id,
             None => {
                 let title: String = text.chars().take(100).collect();
+                let chosen = change.query_opt(CHOSEN_MODELS, &[]).await?;
+                let chosen: Option<String> = chosen.and_then(|row| row.get(0));
+                let models = chosen.as_deref().unwrap_or(models);
                 change
                     .query_one(
                         "insert into tasks (title, folder, model) values ($1, $2, $3) returning id",
-                        &[&title, &folder, &model],
+                        &[&title, &folder, &models],
                     )
                     .await?
                     .get(0)
@@ -735,6 +777,16 @@ impl History {
         })
     }
 }
+
+/// The newest task of the user, unless "/new" came after it.
+const CURRENT_TASK: &str = "select max(t.id) from tasks t
+    where exists (select 1 from messages m where m.task_id = t.id and m.from_user)
+        and t.created_at > coalesce((select max(created_at) from messages
+            where from_user and task_id is null and text = '/new'), '-infinity')";
+
+/// What the user chose last with /model. Null after "/model auto".
+const CHOSEN_MODELS: &str = "select nullif(substr(text, 8), 'auto') from messages
+    where from_user and task_id is null and text like '/model %' order by id desc limit 1";
 
 const TASK_OF_MESSAGE: &str = "select task_id from messages
     where telegram_id = $1 and task_id is not null order by id desc limit 1";

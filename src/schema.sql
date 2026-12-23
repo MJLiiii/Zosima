@@ -43,7 +43,7 @@ create table if not exists usage (
 -- service sends it, and a message from the user until the model gets it.
 create table if not exists messages (
     id bigint generated always as identity primary key,
-    task_id bigint references tasks, -- Missing for "/new" and for messages of no task.
+    task_id bigint references tasks, -- Missing for "/new", "/model" and messages of no task.
     from_user boolean not null,
     text text not null,
     file text, -- The path of a file to send.

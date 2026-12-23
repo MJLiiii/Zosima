@@ -128,10 +128,24 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 - The model may choose any model that CLIProxyAPI offers for a helper.
 - CLIProxyAPI is part of the health check after a system change. `/stop` and `/rollback` work
   without it.
-- When the usage limit of the plan is reached, all tasks pause. Zosima tells you, with the time
-  of the reset if the provider reports it, and continues by itself after that. It never switches
-  to a paid key.
-- The main model is a setting. It is `deepseek-flash`, through the DeepSeek API: the
+- **The models have an order**, for example `one,two,three`. A task starts with the first one. When
+  that has reached its limit or is blocked, the next one goes on at once, with the whole
+  conversation. After other errors, Zosima first tries again for about a minute.
+  - The task stays with the new model. The next new task starts with the first one again.
+  - You get a message when this happens, and each answer shows its model.
+  - The order can end with a paid key, if you put one there. (Before 2026-12-23, Zosima never
+    switched to a paid key by itself.)
+- When only one model is left and its limit is reached, the task pauses. Zosima tells you, with the
+  time of the reset if the provider reports it, and continues by itself after that.
+- **You choose with `/model` on Telegram**, for the newest task and all new ones, also while a task
+  works. Reply to a message to choose for its task.
+  - `/model` shows what is used now, and all models.
+  - `/model one` uses only this model. A part of the name is enough. Zosima then never moves to
+    another one by itself.
+  - `/model one two` sets an order.
+  - `/model auto` goes back to the order in the settings.
+- A helper gets the models of its task, unless the main agent chooses another one.
+- The main model is a setting, `ZOSIMA_MODEL`. Without it, it is `deepseek-flash`, through the DeepSeek API: the
   newest flash version, cheaper than `deepseek-v4-pro`, and it can see images. Until 2026-12-23 it was
   `deepseek-v4-pro`. (The first
   choice was `gpt-6.2-sol` with a ChatGPT plan, which is not available now.)

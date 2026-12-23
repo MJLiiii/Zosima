@@ -17,7 +17,7 @@
 | Sandbox | The model decides when to use it | Normal commands have full access. Unknown code and web pages can go to a helper that sees only one folder. |
 | Own initiative | May start work whenever it thinks it is useful | It can find problems early, but also uses the plan's limit and may surprise you. |
 | Ask first | Only for actions that cannot be undone. Only the model decides which ones | Simple and general, but nothing in code stops a wrong decision. The advice list is in [architecture.md](architecture.md). |
-| Cost | Report use only, no limit of our own | For now Zosima uses the DeepSeek API, which is paid per use. With a plan, tasks wait at its limit for the reset. |
+| Cost | Report use only, no limit of our own | For now Zosima uses the DeepSeek API, which is paid per use. When a plan reaches its limit, the next model in the order goes on, or the task waits for the reset. |
 | Backup | On `ms02` only, no cloud | Undoes mistakes, but not a failed disk. See [backup.md](backup.md). |
 | Alyosha | Start clean, copy no code | See below. |
 

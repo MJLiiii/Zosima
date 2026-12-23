@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
 use zosima::Event;
 use zosima::history::{History, Ready, Received, Report, duration, is_database_down};
@@ -21,10 +21,11 @@ const DATABASE_PATIENCE: Duration = Duration::from_secs(5);
 /// Tell the user when the model cannot be used for longer than this.
 const LONG_WAIT: Duration = Duration::from_secs(120);
 
-const COMMANDS: [(&str, &str); 3] = [
+const COMMANDS: [(&str, &str); 4] = [
     ("new", "Start a new task"),
     ("tasks", "List the tasks, and the tokens used today"),
     ("stop", "Stop a task and its commands"),
+    ("model", "Show or choose the model"),
 ];
 
 const HELLO: &str = "\
@@ -37,6 +38,7 @@ another task, reply to one of its messages.
 /tasks lists the tasks.
 /stop stops a task and its commands. With several tasks: /stop NUMBER, or reply to a message of \
 the task.
+/model shows the models, and /model NAME chooses one.
 /rollback goes back to the system before the last change.";
 
 struct Service {
@@ -181,6 +183,28 @@ impl Service {
             "tasks" => {
                 tokio::spawn(async move { service.list().await });
             }
+            "model" if rest.is_empty() => {
+                tokio::spawn(async move { service.show_models().await });
+            }
+            "model" => {
+                let auto = rest.eq_ignore_ascii_case("auto");
+                let models = if auto {
+                    self.setup.model.clone()
+                } else {
+                    match self.find_models(&rest).await {
+                        Ok(models) => models,
+                        Err(error) => return self.tell(format!("{error:#}")),
+                    }
+                };
+                let received = Received {
+                    telegram_id: message.id,
+                    reply_to: message.reply_to,
+                    new: false,
+                    text: format!("/model {}", if auto { "auto" } else { &models }),
+                    models: Some(models),
+                };
+                lock(&self.inbox).push_back((update, received));
+            }
             // Later messages wait for the download, so that they stay in order.
             _ => {
                 let new = name == "new";
@@ -196,6 +220,7 @@ impl Service {
                     telegram_id: message.id,
                     reply_to: message.reply_to,
                     new,
+                    models: None,
                     text,
                 };
                 lock(&self.inbox).push_back((update, received));
@@ -304,6 +329,67 @@ impl Service {
         self.say(text.trim()).await;
     }
 
+    async fn all_models(&self) -> Result<Vec<String>> {
+        let search = async { self.setup.gateway()?.models().await };
+        let found = tokio::time::timeout(Duration::from_secs(5), search).await;
+        found
+            .context("it is too slow")
+            .flatten()
+            .context("The model gateway does not answer")
+    }
+
+    /// The models for words like "neon" or "helium flash", as the history saves
+    /// them.
+    async fn find_models(&self, words: &str) -> Result<String> {
+        let all = self.all_models().await?;
+        let mut found: Vec<&str> = Vec::new();
+        for word in words.split(|c: char| c == ',' || c.is_whitespace()) {
+            // "neon" is in "x-neon" and in "x-neon-low", and means the first.
+            let word = word.to_lowercase();
+            let names = all
+                .iter()
+                .filter(|name| name.to_lowercase().contains(&word));
+            let Some(name) = names.min_by_key(|name| name.len()) else {
+                bail!(
+                    "There is no model \"{word}\". These are: {}",
+                    all.join(", ")
+                );
+            };
+            if !word.is_empty() && !found.contains(&name.as_str()) {
+                found.push(name);
+            }
+        }
+        if found.is_empty() {
+            bail!("Write it like this: /model NAME");
+        }
+        Ok(found.join(","))
+    }
+
+    async fn show_models(&self) {
+        let search = async { self.setup.history().await?.chosen_models().await };
+        let now = match tokio::time::timeout(Duration::from_secs(5), search).await {
+            Ok(Ok((chosen, task))) => {
+                let new = order(chosen.as_deref().unwrap_or(&self.setup.model));
+                let task = task.map(|(id, models)| format!("Task {id}: {}\n", order(&models)));
+                format!("{}New tasks: {new}", task.unwrap_or_default())
+            }
+            _ => "PostgreSQL does not answer.".into(),
+        };
+        let all = match self.all_models().await {
+            Ok(all) => format!("All models: {}", all.join(", ")),
+            Err(error) => format!("{error:#}"),
+        };
+        let text = format!(
+            "{now}\n\n\
+             /model NAME chooses a model for this task and for new ones. A part of the name is \
+             enough.\n\
+             /model NAME NAME sets an order. The next one goes on when one does not work.\n\
+             /model auto is the normal order: {}\n\n{all}",
+            order(&self.setup.model)
+        );
+        self.say(&text).await;
+    }
+
     async fn list(&self) {
         let search = async { self.setup.history().await?.overview().await };
         let text = match tokio::time::timeout(Duration::from_secs(5), search).await {
@@ -371,12 +457,16 @@ impl Service {
                 break;
             };
             let folder = self.setup.home.display().to_string();
-            history
+            let task = history
                 .receive(&message, &folder, &self.setup.model)
                 .await?;
             lock(&self.inbox).pop_front();
             if message.new && message.text.is_empty() {
                 self.tell("What is the new task?".into());
+            }
+            if let Some(models) = &message.models {
+                let task = task.map_or(String::new(), |id| format!("Task {id} and "));
+                self.tell(format!("{task}new tasks: {}", order(models)));
             }
         }
         let shown = std::mem::take(&mut *lock(&self.shown));
@@ -492,21 +582,22 @@ impl Service {
             .setup
             .agent(history, &task, false, Some(report))
             .await?;
-        let limit = Notify::new();
+        let (news, mut unsaid) = mpsc::unbounded_channel();
         let show = |event: Event<'_>| {
-            if let Event::Retry { wait, .. } = event
-                && wait >= LONG_WAIT
-            {
-                limit.notify_one();
+            let start = match event {
+                Event::Retry { wait, .. } if wait >= LONG_WAIT => Some(" pauses"),
+                Event::Switch { .. } => Some(""),
+                _ => None,
+            };
+            let mut progress = lock(progress);
+            progress.add(event);
+            if let (Some(start), Some(line)) = (start, progress.lines.back()) {
+                let _ = news.send(format!("Task {}{start}: {line}", task.id));
             }
-            lock(progress).add(event);
         };
         let tell = async {
-            loop {
-                limit.notified().await;
-                let reason = lock(progress).lines.back().cloned().unwrap_or_default();
-                self.say(&format!("Task {} pauses: {reason}", task.id))
-                    .await;
+            while let Some(text) = unsaid.recv().await {
+                self.say(&text).await;
             }
         };
         tokio::select! {
@@ -642,6 +733,11 @@ async fn stop_commands(id: i64) {
     let _ = tokio::task::spawn_blocking(move || tools::stop_all(id)).await;
 }
 
+/// "one,two" for people.
+fn order(models: &str) -> String {
+    models.replace(',', ", then ")
+}
+
 fn names(running: &BTreeMap<i64, Running>) -> String {
     if running.is_empty() {
         return String::new();
@@ -688,6 +784,10 @@ impl Progress {
                 "{}; trying again in {}",
                 short(reason, 200),
                 duration(wait)
+            )),
+            Event::Switch { reason, from, to } => self.lines.push_back(format!(
+                "{from} does not work: {}. {to} goes on.",
+                short(reason, 200)
             )),
         }
         while self.lines.len() > 4 {

@@ -299,7 +299,9 @@ pub async fn think(model: impl Fn(&Value) -> String + Send + Sync + 'static) -> 
             tokio::spawn(async move {
                 let (head, body) = receive(&mut socket).await;
                 let response = if head.starts_with("GET") {
-                    error("200 OK", "", json!({"data": []}))
+                    let names = ["x-mini-low", "x-mini", "x-bad", "x-big"];
+                    let names = names.map(|name| json!({ "id": name }));
+                    error("200 OK", "", json!({ "data": names }))
                 } else {
                     let body: Value = serde_json::from_str(&body).unwrap();
                     let response = model(&body);

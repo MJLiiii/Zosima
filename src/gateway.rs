@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const ATTEMPTS: u32 = 6;
 /// How long to wait when the plan's limit is reached and nobody says until when.
 const UNKNOWN_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Another model is better than a longer wait.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 pub struct Gateway {
     http: reqwest::Client,
@@ -40,6 +42,8 @@ pub struct Request<'a> {
     /// The same for all requests of a conversation, so that the provider finds
     /// its cached start.
     pub conversation: &'a str,
+    /// Another model can do it. Then a long wait is an error.
+    pub replaceable: bool,
 }
 
 impl Gateway {
@@ -101,6 +105,9 @@ impl Gateway {
             let (reason, wait) = match self.attempt(&body).await {
                 Ok(reply) => return Ok(reply),
                 Err(Failure::Final(reason)) => bail!("the model request failed: {reason}"),
+                Err(Failure::Limit(_)) if request.replaceable => {
+                    bail!("the usage limit is reached")
+                }
                 Err(Failure::Limit(reset)) => (
                     "the usage limit is reached".to_string(),
                     reset.unwrap_or(UNKNOWN_LIMIT),
@@ -116,6 +123,9 @@ impl Gateway {
                     )
                 }
             };
+            if request.replaceable && wait > PATIENCE {
+                bail!("{reason}");
+            }
             on(Event::Retry {
                 reason: &reason,
                 wait,

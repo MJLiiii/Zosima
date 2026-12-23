@@ -160,6 +160,13 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
 
 /// Runs `run: COMMAND` and reports its output. Answers other messages at once.
 fn model(request: &Value) -> String {
+    if request["model"] == "x-bad" {
+        return error(
+            "403 Forbidden",
+            "",
+            json!({"error": {"message": "blocked"}}),
+        );
+    }
     let items = request["input"].as_array().unwrap();
     let text = |item: &Value| {
         item["content"][0]["text"]
@@ -327,6 +334,58 @@ async fn messages_reach_the_right_task() {
     let log = std::fs::read_to_string(world.path("service.log")).unwrap();
     assert!(log.contains("ignored a message from the Telegram account 666"));
     assert!(!log.contains("TOKEN"));
+}
+
+#[tokio::test]
+async fn the_user_chooses_the_model() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    let last_model = || {
+        let last = world.model.count() - 1;
+        let model = world.model.body(last)["model"].clone();
+        model.as_str().unwrap().to_string()
+    };
+    t.user("one");
+    let (_, text) = t.gets("HEARD one").await;
+    assert!(text.contains("[task 1 · deepseek-flash · "), "{text}");
+    // A part of the name is enough.
+    t.user("/model Mini");
+    t.gets("Task 1 and new tasks: x-mini").await;
+    t.user("two");
+    // It does not start a new task, as /new does.
+    let (_, text) = t.gets("HEARD one | two").await;
+    assert!(text.contains("[task 1 · x-mini · "), "{text}");
+    t.user("/new three");
+    t.gets("HEARD three").await;
+    assert_eq!(last_model(), "x-mini");
+    t.user("/model strange");
+    let (_, text) = t.gets("no model \"strange\"").await;
+    assert!(text.contains("x-big"), "{text}");
+
+    // An order. The first one is blocked.
+    t.user("/model bad, big");
+    t.gets("Task 2 and new tasks: x-bad, then x-big").await;
+    t.user("four");
+    t.gets("Task 2: x-bad does not work: ").await;
+    let (_, text) = t.gets("HEARD three | four").await;
+    assert!(text.contains("[task 2 · x-big · "), "{text}");
+    t.user("/model");
+    let (_, text) = t.gets("All models: ").await;
+    assert!(
+        text.contains("Task 2: x-big\nNew tasks: x-bad, then x-big\n"),
+        "{text}"
+    );
+
+    t.user("/model auto");
+    t.gets("Task 2 and new tasks: deepseek-flash").await;
+    t.user("/new");
+    t.gets("What is the new task?").await;
+    t.user("/model low");
+    t.gets("new tasks: x-mini-low").await;
+    t.user("/model auto");
+    t.user("five");
+    t.gets("HEARD five").await;
+    assert_eq!(last_model(), "deepseek-flash");
 }
 
 #[tokio::test]

@@ -15,7 +15,6 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{sleep, timeout};
-use zosima::gateway::{Gateway, read_key};
 
 const UNIT: &str = "zosima-switch";
 /// The first line is one word, the rest is for the model.
@@ -406,8 +405,7 @@ impl Guard {
             }
         };
         let gateway = async {
-            let key = read_key(&self.setup.home.join(".config/zosima/gateway-key"))?;
-            Gateway::new(&self.setup.gateway, &key)?.models().await?;
+            self.setup.gateway()?.models().await?;
             Ok(String::new())
         };
         let (ssh, keys, sudo, telegram, service, gateway) = tokio::join!(

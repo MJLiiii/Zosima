@@ -14,6 +14,7 @@ pub struct Agent {
     pub gateway: Gateway,
     pub history: History,
     pub tools: Tools,
+    /// Contains `{model}`, because the model can change.
     pub instructions: String,
     /// The longest conversation that the model can read, in tokens.
     pub max_context: i64,
@@ -75,14 +76,38 @@ impl Agent {
         let mut last_failure = (String::new(), 0);
         loop {
             items.extend(self.history.take_messages(task).await?);
+            let models = self.history.models(task).await?;
+            let (model, others) = match models.split_once(',') {
+                Some((model, others)) => (model, Some(others)),
+                None => (models.as_str(), None),
+            };
+            let instructions = self.instructions.replace("{model}", model);
             let request = Request {
-                model: &task.model,
-                instructions: &self.instructions,
+                model,
+                instructions: &instructions,
                 items: &items,
                 tools: &tools,
                 conversation: &conversation,
+                replaceable: others.is_some(),
             };
-            let reply = self.gateway.ask(&request, on).await?;
+            let reply = tokio::select! {
+                reply = self.gateway.ask(&request, on) => reply,
+                // The user has chosen another one.
+                () = self.history.models_changed(task, &models) => continue,
+            };
+            let reply = match (reply, others) {
+                (Err(error), Some(others)) => {
+                    if self.history.change_models(task, &models, others).await? {
+                        on(Event::Switch {
+                            reason: &format!("{error:#}"),
+                            from: model,
+                            to: first(others),
+                        });
+                    }
+                    continue;
+                }
+                (reply, _) => reply?,
+            };
             // Saved before the tools run. After a crash, a call without a result
             // shows what was going on.
             let reply_items = self
@@ -193,6 +218,11 @@ impl Agent {
         };
         self.history.shorten(task, summary, &keep).await
     }
+}
+
+/// The model that works now, of a list like "one,two".
+pub fn first(models: &str) -> &str {
+    models.split(',').next().unwrap_or(models)
 }
 
 fn result(call: &Value, output: Value) -> Value {

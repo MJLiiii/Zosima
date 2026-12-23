@@ -15,7 +15,8 @@ nix run ~/Projects/Zosima -- run "what is in this folder?"
 ```
 
 The model is `deepseek-flash`, which is always the newest flash version of DeepSeek. Choose another with `--model`, for example
-`run --model deepseek-v4-pro "..."`.
+`run --model deepseek-v4-pro "..."`. With several names, like `--model one,two`, the next model goes on
+with the task when one does not work. The setting `ZOSIMA_MODEL` does the same for all new tasks.
 
 With `run --sandbox`, it sees only the current folder and the internet.
 
@@ -40,7 +41,7 @@ nix run ~/Projects/Zosima -- run --continue 1 "now also do this"
    can use the bot.
 
 Then write what you want done. `/new` starts another task, `/tasks` lists them, `/stop` stops one.
-`/rollback` goes back to the system before the last change.
+`/model` shows and chooses the model. `/rollback` goes back to the system before the last change.
 
 ## System changes
 

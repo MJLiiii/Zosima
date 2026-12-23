@@ -86,6 +86,7 @@ or its provider is broken:
 | `/new` | Start a new task |
 | `/tasks` | List tasks, also those Zosima started itself, and today's token use |
 | `/stop` | Stop a task and its commands |
+| `/model` | Show the models, choose one, or set their order. See [detailed-design.md](detailed-design.md) |
 | `/rollback` | Return to the system before the last change. See [nixos.md](nixos.md) |
 
 ## When Zosima should ask

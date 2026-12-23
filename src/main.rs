@@ -23,7 +23,7 @@ const NO_HELPERS: &str = "none";
 
 const HELP: &str = "\
 Usage:
-  zosima run [--model NAME] [--sandbox] TASK   Do a task and print the answer
+  zosima run [--model NAMES] [--sandbox] TASK  Do a task and print the answer
   zosima run --continue ID [MESSAGE]           Continue a task
   zosima send [--file PATH] [TEXT]             Send the user a message on Telegram
   zosima serve                                 The service: Telegram and its tasks
@@ -35,6 +35,8 @@ With --sandbox, the task sees only the current folder and the internet.
 
 Settings, as environment variables:
   ZOSIMA_MODEL      The model for new tasks. Default: deepseek-flash
+                    With several (one,two), the next one goes on with the
+                    task when one does not work
   ZOSIMA_CONTEXT    The longest conversation of the model, in tokens. Default: 1000000
   ZOSIMA_GATEWAY    Default: http://127.0.0.1:8317/v1
   ZOSIMA_DATABASE   Default: host=/run/postgresql user=zosima dbname=zosima
@@ -66,7 +68,7 @@ async fn main() -> Result<()> {
 async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut args = args.peekable();
     let setup = Setup::read()?;
-    let mut model = setup.model.clone();
+    let mut model = None;
     let mut old_task = None;
     let mut sandbox = false;
     while let Some(option) = args.next_if(|arg| arg.starts_with("--")) {
@@ -78,7 +80,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             .next()
             .with_context(|| format!("{option} needs a value"))?;
         match option.as_str() {
-            "--model" => model = value,
+            "--model" => model = Some(model_list(&value)?),
             "--continue" => old_task = Some(value.parse().context("the task ID is a number")?),
             other => bail!("unknown option {other}\n\n{HELP}"),
         }
@@ -106,6 +108,11 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let task = match (old_task, message) {
         (Some(id), _) => history.open_task(id).await?,
         (None, Some(text)) => {
+            let model = match (model, parent) {
+                (Some(model), _) => model,
+                (None, Some(parent)) => history.models_of(parent).await?,
+                (None, None) => setup.model.clone(),
+            };
             let title: String = text.chars().take(100).collect();
             let folder = std::env::current_dir()?;
             if sandbox && setup.home.starts_with(&folder) {
@@ -170,7 +177,7 @@ impl Setup {
     fn read() -> Result<Self> {
         Ok(Self {
             home: PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?),
-            model: setting("ZOSIMA_MODEL", "deepseek-flash"),
+            model: model_list(&setting("ZOSIMA_MODEL", "deepseek-flash"))?,
             gateway: setting("ZOSIMA_GATEWAY", "http://127.0.0.1:8317/v1"),
             database: setting(
                 "ZOSIMA_DATABASE",
@@ -186,6 +193,11 @@ impl Setup {
         History::open(&self.database, &setting("USER", "")).await
     }
 
+    fn gateway(&self) -> Result<Gateway> {
+        let key = read_key(&self.home.join(".config/zosima/gateway-key"))?;
+        Gateway::new(&self.gateway, &key)
+    }
+
     /// With `report`, the user gets the answer on Telegram.
     async fn agent(
         &self,
@@ -194,8 +206,7 @@ impl Setup {
         is_helper: bool,
         report: Option<Report>,
     ) -> Result<Agent> {
-        let key = read_key(&self.home.join(".config/zosima/gateway-key"))?;
-        let gateway = Gateway::new(&self.gateway, &key)?;
+        let gateway = self.gateway()?;
         let mut instructions = instructions(task, &gateway, is_helper).await;
         if report.is_some() {
             instructions += include_str!("prompts/telegram.md");
@@ -270,11 +281,11 @@ fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
         // Shorter than the time its own parent gives it.
         tools = tools.with_grace(Duration::from_secs(2));
     }
-    // So that the model can use `zosima`.
+    // So that the model can use `zosima`, in this version and not another one.
     if let Some(folder) = program.parent() {
-        let mut path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = folder.as_os_str().to_owned();
         path.push(":");
-        path.push(folder);
+        path.push(std::env::var_os("PATH").unwrap_or_default());
         tools = tools.with_env("PATH", path.to_string_lossy().into_owned());
     }
     Ok(tools)
@@ -293,7 +304,6 @@ async fn instructions(task: &Task, gateway: &Gateway, is_helper: bool) -> String
     let models = gateway.models().await.unwrap_or_default().join(", ");
     text.replace("{folder}", &task.folder)
         .replace("{task}", &task.id.to_string())
-        .replace("{model}", &task.model)
         .replace("{models}", &models)
 }
 
@@ -308,6 +318,16 @@ async fn tool(mut args: impl Iterator<Item = String>) -> Result<()> {
     let output = json!({ "ok": output.ok, "text": output.text, "image": output.image });
     println!("{output}");
     Ok(())
+}
+
+/// Names with commas or spaces between them, as the history saves them.
+fn model_list(names: &str) -> Result<String> {
+    let names = names.split(|c: char| c == ',' || c.is_whitespace());
+    let names: Vec<_> = names.filter(|name| !name.is_empty()).collect();
+    if names.is_empty() {
+        bail!("which model?");
+    }
+    Ok(names.join(","))
 }
 
 fn setting(name: &str, default: &str) -> String {
@@ -326,6 +346,9 @@ fn show(event: Event<'_>) {
         }
         Event::Retry { reason, wait } => {
             eprintln!("\n[{reason}; trying again in {} s]", wait.as_secs())
+        }
+        Event::Switch { reason, from, to } => {
+            eprintln!("\n[{from} does not work: {reason}. {to} goes on.]")
         }
     }
 }

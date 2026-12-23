@@ -187,6 +187,62 @@ async fn waits_when_the_plan_is_used_up() {
 }
 
 #[tokio::test]
+async fn another_model_goes_on() {
+    let place = Place::new().await;
+    let limit = json!({"error": {"type": "usage_limit_reached", "resets_in_seconds": 3600}});
+    let blocked = json!({"error": {"message": "blocked"}});
+    let fake = serve(vec![
+        shell("1", "echo ran"),
+        error("429 Too Many Requests", "", limit.clone()),
+        error("403 Forbidden", "", blocked),
+        error("429 Too Many Requests", "retry-after: 3600\r\n", json!({})),
+        answer("ok"),
+        // Only one is left, and it waits.
+        error("429 Too Many Requests", "", limit),
+        answer("chosen"),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.instructions = "You are {model}.".into();
+    let history = &agent.history;
+    let list = "one,two,three,four";
+    assert!(
+        history
+            .change_models(&task, "gpt-test", list)
+            .await
+            .unwrap()
+    );
+    let switches = Mutex::new(Vec::new());
+    let on = |event: Event<'_>| {
+        if let Event::Switch { from, to, .. } = event {
+            switches.lock().unwrap().push(format!("{from}>{to}"));
+        }
+    };
+    assert_eq!(agent.run(&task, Some("go"), &on).await.unwrap(), "ok");
+    let models: Vec<Value> = (0..5).map(|n| fake.body(n)["model"].clone()).collect();
+    assert_eq!(models, ["one", "one", "two", "three", "four"]);
+    assert_eq!(
+        *switches.lock().unwrap(),
+        ["one>two", "two>three", "three>four"]
+    );
+    // The new model gets the whole conversation.
+    assert_eq!(fake.body(4)["input"], fake.body(1)["input"]);
+    assert_eq!(fake.body(4)["instructions"], "You are four.");
+
+    // The user chooses another one while the last one waits.
+    let user = History::open(&place.database("zosima"), "").await.unwrap();
+    let choose = async {
+        wait_for(|| fake.count() == 6).await;
+        assert!(!user.change_models(&task, "old", "new").await.unwrap());
+        assert!(user.change_models(&task, "four", "five").await.unwrap());
+    };
+    let (answer, ()) = tokio::join!(agent.run(&task, Some("more"), &on), choose);
+    assert_eq!(answer.unwrap(), "chosen");
+    assert_eq!(fake.body(5)["model"], "four");
+    assert_eq!(fake.body(6)["model"], "five");
+}
+
+#[tokio::test]
 async fn does_not_repeat_hopeless_requests() {
     let place = Place::new().await;
     for (response, expected) in [
@@ -498,6 +554,20 @@ async fn a_start_does_not_disturb_other_tasks() {
     };
     let (held, ()) = tokio::join!(holder, start);
     held.unwrap();
+}
+
+#[tokio::test]
+async fn a_helper_uses_the_models_of_its_task() {
+    let place = Place::new().await;
+    let start = shell("1", "zosima run 'the part'");
+    let fake = serve(vec![start, answer("part"), answer("done")]).await;
+    let run = place.program(&fake, &["run", "--model", "one, two", "whole"]);
+    let run = tokio::process::Command::from(run).output().await.unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(fake.body(1)["model"], "one");
+    let models = "select model from tasks order by id";
+    let models = place.sql("zosima", models).await.unwrap();
+    assert_eq!(models, ["one,two", "one,two"]);
 }
 
 #[tokio::test]
