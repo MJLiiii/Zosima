@@ -24,7 +24,8 @@ databases, or messages already sent. Most of the risks come from that gap.
 1. [decisions.md](decisions.md): what we decided and why
 2. [architecture.md](architecture.md): the parts of the program
 3. [nixos.md](nixos.md): how Zosima changes the system, and itself
-4. `risks.md`: what can go wrong, worst first (only on `ms02`, not in Git)
-5. [backup.md](backup.md): nightly backup on `ms02`, needed first
-6. [detailed-design.md](detailed-design.md): how Zosima behaves, topic by topic
-7. [plan.md](plan.md): build order, and how we know each step works
+4. [changing.md](changing.md): the exact steps for this, which the model reads before each change
+5. `risks.md`: what can go wrong, worst first (only on `ms02`, not in Git)
+6. [backup.md](backup.md): nightly backup on `ms02`, needed first
+7. [detailed-design.md](detailed-design.md): how Zosima behaves, topic by topic
+8. [plan.md](plan.md): build order, and how we know each step works

@@ -3,7 +3,8 @@
 ## One path for every change
 
 A new package, a new service and a new Zosima version all follow these steps. The model does
-all of them except the trial, which is code.
+all of them except the trial, which is code. The exact commands are in [changing.md](changing.md). The
+model reads that file before each change, because its normal instructions only have the main rules.
 
 1. **Check your checkout.** If `~/Nixdotfiles` has uncommitted or unpushed work, stop
    and tell you. Otherwise the switch could remove changes you are still testing.
@@ -93,7 +94,7 @@ when a reboot is needed, and asks before it reboots.
 ## Zosima changing itself
 
 It is a system change like any other, with the same guard. The only new thing is where the change
-comes from. So the program needed no new code, only a few new lines in the model's instructions.
+comes from. So the program needed no new code, only a few new steps in [changing.md](changing.md).
 
 1. Work in its own copy (worktree) of `~/Projects/Zosima`, so your files there are not touched.
 2. Change the code, the tests and the docs. Commit, but do not push. Run all tests with

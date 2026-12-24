@@ -67,7 +67,8 @@ nix develop -c cargo test
 - `tools.rs`: the tools
 - `serve.rs` and `telegram.rs`: the service and the requests to Telegram
 - `switch.rs`: trying a new system, and going back
-- `*.md`: the instructions to the model
+- `prompts/*.md`: the instructions to the model. The steps for changing the system are in
+  `docs/changing.md`, which it reads only when it needs them.
 
 `zosima switch` is tested in virtual machines, for example
 `nix build .#checks.x86_64-linux.keep -L`. The tests are in `nix/vm/`.
