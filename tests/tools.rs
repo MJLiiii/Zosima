@@ -389,6 +389,11 @@ async fn sandbox_commands_are_separate_from_the_machine() {
     let user = rustix::process::getuid().as_raw();
     assert!(run("id -u".into()).await.contains(&format!("\n{user}")));
     assert!(run("exit 7".into()).await.contains("exit status: 7"));
+    // Chromium crashes without the fonts.
+    if Path::new("/etc/fonts/fonts.conf").exists() {
+        let fonts = run("cat /etc/fonts/fonts.conf".into()).await;
+        assert!(fonts.contains("<fontconfig>"), "{fonts}");
+    }
 
     // It can read its own long output.
     let long = run("seq 1 50000".into()).await;

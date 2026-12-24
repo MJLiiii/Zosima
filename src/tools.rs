@@ -33,7 +33,7 @@ const SANDBOX_PROGRAM: &str = "/run/zosima";
 const NAMES: &str = "169.254.1.1";
 /// What the sandbox may read outside its folder. No files of the user, and no
 /// sockets of services.
-const SANDBOX_READS: [&str; 15] = [
+const SANDBOX_READS: [&str; 16] = [
     "/nix/store",
     "/run/current-system",
     "/bin",
@@ -42,6 +42,7 @@ const SANDBOX_READS: [&str; 15] = [
     "/etc/static",
     "/etc/profiles",
     "/etc/ssl",
+    "/etc/fonts", // Chromium crashes without it.
     "/etc/nsswitch.conf",
     "/etc/hosts",
     "/etc/services",
@@ -350,6 +351,8 @@ impl Tools {
                 "--quiet",
                 "--config-net",
                 "--no-map-gw",
+                // An IPv6 address that is ready late interrupts Chromium.
+                "--ipv4-only",
                 "--dns-forward",
                 NAMES,
             ]);

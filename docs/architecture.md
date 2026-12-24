@@ -54,7 +54,7 @@ Everything else comes through `shell`:
 - A missing program: `nix shell nixpkgs#ffmpeg -c ffmpeg ...`. On `ms02` this already
   uses the same nixpkgs version as the system.
 - A project with its own tools: `nix develop`.
-- Web pages: `curl` or a browser from nixpkgs.
+- Web pages: `curl`, or the browser `agent-browser` with Chromium.
 
 Each command runs in its own systemd unit, a scope of your user. So a heavy command cannot take
 Zosima down with it, `/stop` ends all of its child processes, and a long job survives a restart of

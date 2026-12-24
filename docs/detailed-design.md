@@ -115,8 +115,11 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
   turn with a question.
 - `shell` starts a new shell for each command. When the model wants a terminal that stays open, it
   uses `tmux`.
-- The model chooses how to search the web, read pages or use a browser. Any program in nixpkgs is
-  available to it.
+- The model chooses how to search the web and read pages. Any program in nixpkgs is available to it.
+- The browser is `agent-browser`, a program that controls Chromium. It gives the model a short list
+  of the links, buttons and fields on a page. It is installed on the system, because the sandbox
+  cannot fetch programs. Each task has its own browser, which stays open between commands until the
+  model closes it, `/stop`, or an hour without use. No sign-ins are kept.
 - `read` gives images (up to 10 MB), audio, video and PDF files (up to 20 MB) to the model as they
   are. The first bytes of a file decide what it is, not its name. The chosen model must support that
   kind of file. For other formats, the model makes a copy that it can read, for example with `ffmpeg`.
@@ -262,9 +265,10 @@ Tested on `ms02`:
 | Reach PostgreSQL, the model gateway and other local services | Yes | No |
 | Write in the home folder | Yes | No. It sees an empty one, which is gone after each command. |
 | Write in its work folder | Yes | Yes |
-| Use the internet | Yes | Yes |
+| Use the internet | Yes | Yes, only IPv4. Setting up IPv6 interrupted the browser. |
 | Reach other devices in the home network | Yes | **Yes** |
 | Run `nix` | Yes | No. Programs must be fetched before it starts. |
+| Use the browser | Yes | Yes, but it closes after each command. |
 
 Limits:
 
