@@ -23,7 +23,7 @@ For the last two, push your projects to GitHub. That covers the most important w
 | --- | --- |
 | Program | `restic`, using the NixOS `services.restic.backups` options |
 | Place | `/var/backup/restic`, open to root only |
-| When | Every night, between 03:00 and 03:30 UTC |
+| When | Every night, between 03:00 and 03:30 in the time of the machine |
 | Keep | 7 daily, 4 weekly and 12 monthly backups, plus the oldest one |
 | Size | The first backup read 17 GB and stored 2.5 GB, in 52 seconds. Later backups only add what changed. |
 

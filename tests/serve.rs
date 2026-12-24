@@ -448,6 +448,37 @@ async fn looks_once_a_day() {
 }
 
 #[tokio::test]
+async fn times_are_those_of_the_machine() {
+    let mut world = World::new().await;
+    world.telegram.user("zero");
+    world.telegram.gets("HEARD zero").await;
+    // PostgreSQL has another time zone than at least one of them.
+    for (zone, short) in [("Asia/Tokyo", "JST"), ("Asia/Kolkata", "IST")] {
+        world.stop_service();
+        let mut command = world.command(&["serve"]);
+        command.env("ZOSIMA_DAILY", "09:00").env("TZ", zone);
+        world.service = Some(command.spawn().unwrap());
+        // The look that was planned in the other zone moves.
+        let sql = format!(
+            "select to_char(due_at at time zone '{zone}', 'HH24:MI') from messages
+             where text = 'Daily look' and task_id is null"
+        );
+        let start = Instant::now();
+        while world.place.sql("zosima", &sql).await.unwrap() != ["09:00"] {
+            assert!(start.elapsed().as_secs() < 20, "{zone}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut command = world.command(&["wake", "2099-01-01 09:00", "later"]);
+        let output = command.env("TZ", zone).output().unwrap();
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.contains(&format!("2099-01-01 09:00 {short}")),
+            "{output}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_user_chooses_the_model() {
     let world = World::new().await;
     let t = &world.telegram;

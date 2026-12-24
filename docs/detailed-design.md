@@ -223,8 +223,9 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 - **Repeated work** needs no extra code: the task first plans its next wake-up, and then works. The
   notes list the repeated work, so a missing one is noticed.
 - **The daily look:** once a day, code plans a wake-up. Then the model looks at the machine, your
-  projects and its notes. Finding nothing is the normal result. It comes at 09:00 in the time of the
-  machine, which is UTC on `ms02`. The setting `ZOSIMA_DAILY` changes the time, or stops it with `no`.
+  projects and its notes. Finding nothing is the normal result. It comes at 09:00 in the time zone
+  of the machine. The setting `ZOSIMA_DAILY` changes the time, or stops it with `no`.
+- **All times are in the time zone of the machine,** not in that of PostgreSQL.
 - It notes what it has told you, so that it does not repeat it every day.
 - Rules in code: your tasks go first, and only one task of this kind runs at a time.
 - **It is silent.** The answer of such a task is not sent to you. When it found something that you

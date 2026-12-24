@@ -114,7 +114,23 @@ impl History {
             }
             db.batch_execute("commit").await?;
         }
-        Ok(Self { db })
+        let history = Self { db };
+        history.use_time_zone().await;
+        Ok(history)
+    }
+
+    /// PostgreSQL has its own time zone, but "09:00" means the time of this machine.
+    async fn use_time_zone(&self) {
+        let zone = std::env::var("TZ").ok().or_else(|| {
+            let file = std::fs::read_link("/etc/localtime").ok()?;
+            Some(file.to_str()?.split_once("zoneinfo/")?.1.to_string())
+        });
+        // One that PostgreSQL does not know changes nothing. Planned times show their zone.
+        let sql = "select set_config('TimeZone', $1, false)";
+        self.db
+            .execute(sql, &[&zone.unwrap_or_default()])
+            .await
+            .ok();
     }
 
     /// `parent` is the task that starts this one as a helper.
@@ -497,7 +513,8 @@ impl History {
         Ok(self.db.execute(sql, &[&id, &DAILY]).await? == 1)
     }
 
-    /// Plans the next daily look at this time, like "09:00", if there is none.
+    /// Plans the next daily look at this time, like "09:00". Moves it when the time or the
+    /// time zone has changed.
     pub async fn plan_daily(&self, time: Option<&str>) -> Result<()> {
         let Some(time) = time else {
             let sql =
@@ -505,20 +522,28 @@ impl History {
             self.db.execute(sql, &[&DAILY]).await?;
             return Ok(());
         };
-        self.db
-            .execute(
-                "insert into messages (from_user, text, due_at)
-                 select true, $1, min(due) from (
-                     select current_date + days + $2::text::time as due from generate_series(0, 1) days
-                 ) as times
-                 where due > now() and not exists (
-                     select 1 from messages
-                     where due_at is not null and task_id is null and text = $1)
-                 having min(due) is not null",
-                &[&DAILY, &time],
-            )
-            .await
-            .context("ZOSIMA_DAILY is not a time like 09:00")?;
+        self.use_time_zone().await;
+        let next = "select min(due)::timestamptz as due from (
+                        select current_date + days + $2::text::time as due
+                        from generate_series(0, 1) days
+                    ) as times where due > now()";
+        let remove = format!(
+            "delete from messages using ({next}) as next
+             where due_at > now() and due_at <> due and task_id is null and text = $1"
+        );
+        let add = format!(
+            "insert into messages (from_user, text, due_at)
+             select true, $1, due from ({next}) as next
+             where due is not null and not exists (
+                 select 1 from messages
+                 where due_at is not null and task_id is null and text = $1)"
+        );
+        for sql in [remove, add] {
+            self.db
+                .execute(&sql, &[&DAILY, &time])
+                .await
+                .context("ZOSIMA_DAILY is not a time like 09:00")?;
+        }
         Ok(())
     }
 

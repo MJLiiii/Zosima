@@ -118,7 +118,8 @@ Done when:
 
 The design is in [detailed-design.md](detailed-design.md), parts 6 and 9.
 
-**Tested on 2026-12-23** in virtual machines. It is not yet tried on `ms02`.
+**Tested on 2026-12-23** in virtual machines. It runs on `ms02` now, but these
+trials were not repeated there.
 
 - **Memory:** told once that the user is a vegetarian, it suggested such a dinner in a new task. When
   the user said that they eat fish now, it corrected the note.
