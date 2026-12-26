@@ -6,6 +6,8 @@ use crate::tools::{self, Output, Tools};
 use crate::{Event, OnEvent};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
+use tokio::task::JoinSet;
 
 /// Tell the model when the same call failed in the same way this many times.
 const SAME_FAILURES: u32 = 5;
@@ -112,7 +114,7 @@ impl Agent {
             // shows what was going on.
             let reply_items = self
                 .history
-                .add(task, reply.items, Some(&reply.usage))
+                .add(task, reply.items, Some((model, &reply.usage)))
                 .await?;
             items.extend(reply_items.iter().cloned());
 
@@ -139,14 +141,20 @@ impl Agent {
             // The next request also contains the reply.
             let size = reply.usage.input + reply.usage.output;
             let calls: Vec<&Value> = of_type("function_call").collect();
-            for call in &calls {
+            let mut read = VecDeque::new();
+            for (n, call) in calls.iter().enumerate() {
                 let name = call["name"].as_str().unwrap_or_default();
                 let arguments = call["arguments"].as_str().unwrap_or_default();
                 on(Event::ToolStart {
                     name,
                     detail: &tools::describe(arguments),
                 });
-                let mut output = if name != "context" {
+                if name == "read" && read.is_empty() {
+                    read = self.read_together(&calls[n..]).await;
+                }
+                let mut output = if let Some(output) = read.pop_front() {
+                    output
+                } else if name != "context" {
                     self.tools.run(name, arguments).await
                 } else if calls.len() > 1 {
                     Output::text(
@@ -203,6 +211,21 @@ impl Agent {
         }
     }
 
+    /// Runs the `read` calls that `calls` starts with, all at the same time. The
+    /// results are in the order of the calls.
+    async fn read_together(&self, calls: &[&Value]) -> VecDeque<Output> {
+        let mut work = JoinSet::new();
+        let reads = calls.iter().take_while(|call| call["name"] == "read");
+        for (n, call) in reads.enumerate() {
+            let tools = self.tools.clone();
+            let arguments = call["arguments"].as_str().unwrap_or_default().to_string();
+            work.spawn(async move { (n, tools.run("read", &arguments).await) });
+        }
+        let mut outputs = work.join_all().await;
+        outputs.sort_by_key(|(n, _)| *n);
+        outputs.into_iter().map(|(_, output)| output).collect()
+    }
+
     /// The context tool.
     async fn shorten(&self, task: &Task, arguments: &str) -> Result<Value> {
         let arguments: Value =
@@ -236,7 +259,8 @@ fn interrupted_calls(items: &[Value]) -> Vec<(Value, &'static str)> {
             .iter()
             .any(|i| i["type"] == "function_call_output" && i["call_id"] == call["call_id"])
     };
-    // Calls run in order, so only the first one can have started.
+    // Calls run in order, so only the first one can have started. Reads after it
+    // can have started too, but they have no effect.
     let texts = std::iter::once(
         "Interrupted. This step may have had an effect, and may even still be running. \
          Check before you do it again.",

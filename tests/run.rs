@@ -4,11 +4,16 @@ mod common;
 
 use common::*;
 use serde_json::{Value, json};
+use std::fs::File;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zosima::Event;
 use zosima::gateway::Usage;
 use zosima::history::History;
+use zosima::tools::Tools;
 
 #[tokio::test]
 async fn does_a_task_and_records_it() {
@@ -240,6 +245,204 @@ async fn another_model_goes_on() {
     assert_eq!(answer.unwrap(), "chosen");
     assert_eq!(fake.body(5)["model"], "four");
     assert_eq!(fake.body(6)["model"], "five");
+    // Only the models that answered used tokens.
+    let models = "select model from usage order by id";
+    let models = place.sql("zosima", models).await.unwrap();
+    assert_eq!(models, ["one", "four", "five"]);
+}
+
+#[tokio::test]
+async fn shows_the_tokens_of_each_model() {
+    let place = Place::new().await;
+    let fake = serve(vec![]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    let overview = agent.history.overview().await.unwrap();
+    assert!(
+        overview.ends_with("\n\nTokens today: 0k in (0k cached), 0k out"),
+        "{overview}"
+    );
+
+    // A database from before the column, with a row.
+    let old = "insert into usage (task_id, input_tokens, cached_tokens, output_tokens)
+               values (1, 3000, 2000, 1000)";
+    let before = "alter table usage drop column model; comment on table tasks is null";
+    place.sql("zosima", before).await.unwrap();
+    place.sql("zosima", old).await.unwrap();
+    History::open(&place.database("zosima"), "").await.unwrap();
+    // The old version still works after going back.
+    place.sql("zosima", old).await.unwrap();
+    for (model, input) in [("small", 1000), ("big", 50_000), ("small", 1000)] {
+        let usage = Usage {
+            input,
+            cached: 1000,
+            output: 2000,
+        };
+        let items = vec![says("one")];
+        let add = agent.history.add(&task, items, Some((model, &usage)));
+        add.await.unwrap();
+    }
+    let yesterday = "insert into usage
+        (task_id, model, input_tokens, cached_tokens, output_tokens, created_at)
+        values (1, 'gone', 9000, 0, 0, now() - interval '1 day')";
+    place.sql("zosima", yesterday).await.unwrap();
+
+    let overview = agent.history.overview().await.unwrap();
+    let (_, tokens) = overview.split_once("\n\n").unwrap();
+    assert_eq!(
+        tokens,
+        "Tokens today: 58k in (7k cached), 8k out\n\
+         big: 50k in (1k cached), 2k out\n\
+         unknown model: 6k in (4k cached), 2k out\n\
+         small: 2k in (2k cached), 4k out"
+    );
+    // The numbers of a task include all models and all days.
+    assert_eq!(
+        agent.history.usage(&task).await.unwrap(),
+        Usage {
+            input: 67_000,
+            cached: 7000,
+            output: 8000
+        }
+    );
+}
+
+/// Opens a pipe for writing. Works only while somebody has it open for reading.
+fn open_pipe(path: &Path) -> Option<File> {
+    const O_NONBLOCK: i32 = 0o4000;
+    let mut options = File::options();
+    let options = options.write(true).custom_flags(O_NONBLOCK);
+    options.open(path).ok()
+}
+
+async fn reads_run_together(sandbox: bool) {
+    let place = Place::new().await;
+    let folder = place.folder.path().join("work");
+    std::fs::create_dir_all(folder.join("logs")).unwrap();
+    let (a, b) = (folder.join("a"), folder.join("b"));
+    // Reading a pipe waits until its other side is closed.
+    let made = Command::new("mkfifo").args([&a, &b]).status().unwrap();
+    assert!(made.success());
+    let read = |id: &str, path: &str| call(id, "read", json!({"path": path}));
+    let edit = json!({"path": "a", "old_text": "text", "new_text": "changed"});
+    let fake = serve(vec![
+        stream(&reply(&[
+            read("1", "a"),
+            read("2", "b"),
+            call("3", "edit", edit),
+            read("4", "a"),
+            call("5", "context", json!({"summary": "S"})),
+            read("6", "missing"),
+        ])),
+        answer("ok"),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.tools = Tools::new(folder.clone(), folder.join("logs"));
+    if sandbox {
+        agent.tools = agent.tools.in_sandbox(env!("CARGO_BIN_EXE_zosima").into());
+    }
+
+    let events = Mutex::new(Vec::new());
+    let on = |event: Event<'_>| match event {
+        Event::ToolStart { name, detail } => {
+            events.lock().unwrap().push(format!("{name} {detail}"));
+        }
+        Event::ToolEnd { ok, .. } => events.lock().unwrap().push(ok.to_string()),
+        _ => {}
+    };
+    let answer = async {
+        let mut pipes = (None, None);
+        for _ in 0..200 {
+            pipes.0 = pipes.0.or_else(|| open_pipe(&a));
+            pipes.1 = pipes.1.or_else(|| open_pipe(&b));
+            if pipes.0.is_some() && pipes.1.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let together = pipes.0.is_some() && pipes.1.is_some();
+        // `read` opens a file twice: first for its type, and then for its text.
+        for (path, text) in [(&a, "text of a"), (&b, "text of b")] {
+            std::fs::write(folder.join("new"), text).unwrap();
+            std::fs::rename(folder.join("new"), path).unwrap();
+        }
+        // The second one ends first.
+        drop(pipes.1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(pipes.0);
+        together
+    };
+    let (done, together) = tokio::join!(agent.run(&task, Some("go"), &on), answer);
+    assert_eq!(done.unwrap(), "ok");
+    assert!(together, "the reads did not run at the same time");
+
+    let seen = outputs(&fake.body(1));
+    let starts = [
+        "text of a\n",
+        "text of b\n",
+        "Changed ",
+        "changed of a\n",
+        "Error: use context alone",
+        "Error: cannot read",
+    ];
+    assert_eq!(seen.len(), starts.len());
+    for (output, start) in seen.iter().zip(starts) {
+        assert!(output.starts_with(start), "{start:?} in {seen:#?}");
+    }
+    let saved =
+        "select item->>'call_id' from steps where kind = 'function_call_output' order by id";
+    let saved = place.sql("zosima", saved).await.unwrap();
+    assert_eq!(saved, ["1", "2", "3", "4", "5", "6"]);
+    // The progress on Telegram marks the last call as failed, so each one ends before the next.
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            "read a",
+            "true",
+            "read b",
+            "true",
+            "edit a",
+            "true",
+            "read a",
+            "true",
+            "context S",
+            "false",
+            "read missing",
+            "false"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reads_run_at_the_same_time() {
+    reads_run_together(false).await;
+}
+
+#[tokio::test]
+async fn reads_in_the_sandbox_run_at_the_same_time() {
+    reads_run_together(true).await;
+}
+
+#[tokio::test]
+async fn reads_and_commands_keep_their_order() {
+    let place = Place::new().await;
+    let write = |id: &str, text: &str| {
+        let command = format!("sleep 0.2; echo {text} > f");
+        call(id, "shell", json!({"command": command}))
+    };
+    let read = |id: &str, path: &str| call(id, "read", json!({"path": path}));
+    let mut calls = vec![write("1", "one"), read("2", "f"), write("3", "two")];
+    calls.push(read("4", "f"));
+    // Failures of reads that run together count like others.
+    calls.extend((5..10).map(|n| read(&n.to_string(), "missing")));
+    let fake = serve(vec![stream(&reply(&calls)), answer("ok")]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.run(&task, Some("go"), &|_| {}).await.unwrap();
+    let seen = outputs(&fake.body(1));
+    assert!(seen[1].starts_with("one\n"), "{seen:#?}");
+    assert!(seen[3].starts_with("two\n"), "{seen:#?}");
+    assert!(!seen[7].contains("in a row"), "{seen:#?}");
+    assert!(seen[8].contains("failed 5 times in a row"), "{seen:#?}");
 }
 
 #[tokio::test]

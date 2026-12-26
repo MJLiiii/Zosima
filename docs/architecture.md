@@ -22,7 +22,8 @@ a program that is being restarted cannot check whether the restart worked.
 ## The loop
 
 1. Send the conversation and tool list to the model.
-2. If the model asks for tools, run them and add the results.
+2. If the model asks for tools, run them in order and add the results. Only `read` calls that
+   follow each other run at the same time.
 3. Repeat until the model gives a final answer.
 4. Save every step to PostgreSQL **before** and **after** it happens.
 
@@ -85,7 +86,7 @@ or its provider is broken:
 | Command | Action |
 | --- | --- |
 | `/new` | Start a new task |
-| `/tasks` | List tasks, also those Zosima started itself, and today's token use |
+| `/tasks` | List tasks, also those Zosima started itself, and today's token use, in total and for each model |
 | `/stop` | Stop a task and its commands |
 | `/model` | Show the models, choose one, or set their order. See [detailed-design.md](detailed-design.md) |
 | `/rollback` | Return to the system before the last change. See [nixos.md](nixos.md) |

@@ -705,22 +705,32 @@ impl History {
         if !planned.is_empty() {
             text += &format!("\nPlanned wake-ups:\n{planned}");
         }
+        // The total has no model and comes first, also when there is nothing to add up.
         let today = self
             .db
-            .query_one(
-                "select coalesce(sum(input_tokens), 0)::bigint, coalesce(sum(cached_tokens), 0)::bigint,
-                 coalesce(sum(output_tokens), 0)::bigint from usage where created_at >= current_date",
+            .query(
+                "select model, coalesce(sum(input_tokens), 0)::bigint,
+                     coalesce(sum(cached_tokens), 0)::bigint, coalesce(sum(output_tokens), 0)::bigint
+                 from usage where created_at >= current_date group by rollup (model)
+                 order by grouping(model) desc, sum(input_tokens + output_tokens) desc, model",
                 &[],
             )
             .await?;
-        let thousands = |n: usize| (today.get::<_, i64>(n) + 500) / 1000;
-        Ok(text
-            + &format!(
-                "\nTokens today: {}k in ({}k of them cached), {}k out",
-                thousands(0),
+        for row in &today {
+            let name = match row.get(0) {
+                None => "Tokens today",
+                Some("") => "unknown model",
+                Some(model) => model,
+            };
+            let thousands = |n: usize| (row.get::<_, i64>(n) + 500) / 1000;
+            text += &format!(
+                "\n{name}: {}k in ({}k cached), {}k out",
                 thousands(1),
-                thousands(2)
-            ))
+                thousands(2),
+                thousands(3)
+            );
+        }
+        Ok(text)
     }
 
     /// Fails when the task already has the most helpers it may have. The place is
@@ -787,12 +797,13 @@ impl History {
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
-    /// Saves all items or none. Returns them as they were saved.
+    /// Saves all items or none. Returns them as they were saved. `usage` comes with
+    /// the model that made the items.
     pub async fn add(
         &mut self,
         task: &Task,
         items: Vec<Value>,
-        usage: Option<&Usage>,
+        usage: Option<(&str, &Usage)>,
     ) -> Result<Vec<Value>> {
         let items: Vec<Value> = items.into_iter().map(clean_json).collect();
         let change = self.db.transaction().await?;
@@ -805,12 +816,12 @@ impl History {
                 )
                 .await?;
         }
-        if let Some(u) = usage {
+        if let Some((model, u)) = usage {
             change
                 .execute(
-                    "insert into usage (task_id, input_tokens, cached_tokens, output_tokens)
-                     values ($1, $2, $3, $4)",
-                    &[&task.id, &u.input, &u.cached, &u.output],
+                    "insert into usage (task_id, model, input_tokens, cached_tokens, output_tokens)
+                     values ($1, $2, $3, $4, $5)",
+                    &[&task.id, &model, &u.input, &u.cached, &u.output],
                 )
                 .await?;
         }

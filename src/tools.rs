@@ -52,6 +52,7 @@ const SANDBOX_READS: [&str; 16] = [
     "/etc/localtime",
 ];
 
+#[derive(Clone)]
 pub struct Tools {
     folder: PathBuf,
     logs: PathBuf,
@@ -232,7 +233,7 @@ impl Tools {
             Ok(args) if args.is_object() => match name {
                 "shell" => self.shell(&args).await,
                 "read" | "edit" if self.sandbox.is_some() => self.inside(name, arguments).await,
-                "read" => self.read(&args),
+                "read" => self.read(&args).await,
                 "edit" => self.edit(&args).map(|text| Output::text(true, text)),
                 other => Err(anyhow::anyhow!("there is no tool named '{other}'")),
             },
@@ -442,38 +443,11 @@ impl Tools {
         })
     }
 
-    fn read(&self, args: &Value) -> Result<Output> {
+    async fn read(&self, args: &Value) -> Result<Output> {
         let path = self.path(args)?;
         let first = whole_number(args, "first_line")?.unwrap_or(1).max(1);
-        if let Some(kind) = media_type(&path)? {
-            return read_media(&path, kind);
-        }
-
-        let content = read_text(&path)?;
-        let total = content.lines().count() as u64;
-        if first > total.max(1) {
-            bail!("the file has only {total} lines");
-        }
-        let mut result = String::new();
-        let lines = content.split_inclusive('\n').skip(first as usize - 1);
-        for (line_number, line) in (first..).zip(lines) {
-            if result.len() + line.len() > MAX_OUTPUT {
-                if result.is_empty() {
-                    bail!(
-                        "line {line_number} is too long to show; use shell, for example `cut -c`"
-                    );
-                }
-                result += &format!(
-                    "[shortened: {total} lines in total, continue with first_line {line_number}]"
-                );
-                break;
-            }
-            result += line;
-        }
-        if result.is_empty() {
-            result = "[the file is empty]".into();
-        }
-        Ok(Output::text(true, result))
+        // On its own thread, so that several can read at the same time.
+        tokio::task::spawn_blocking(move || read_file(&path, first)).await?
     }
 
     fn edit(&self, args: &Value) -> Result<String> {
@@ -597,6 +571,37 @@ pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
         [b'%', b'P', b'D', b'F', b'-', ..] => Some("application/pdf"),
         _ => None,
     })
+}
+
+/// A text from line `first`, or the file itself if it is an image or similar.
+fn read_file(path: &Path, first: u64) -> Result<Output> {
+    if let Some(kind) = media_type(path)? {
+        return read_media(path, kind);
+    }
+
+    let content = read_text(path)?;
+    let total = content.lines().count() as u64;
+    if first > total.max(1) {
+        bail!("the file has only {total} lines");
+    }
+    let mut result = String::new();
+    let lines = content.split_inclusive('\n').skip(first as usize - 1);
+    for (line_number, line) in (first..).zip(lines) {
+        if result.len() + line.len() > MAX_OUTPUT {
+            if result.is_empty() {
+                bail!("line {line_number} is too long to show; use shell, for example `cut -c`");
+            }
+            result += &format!(
+                "[shortened: {total} lines in total, continue with first_line {line_number}]"
+            );
+            break;
+        }
+        result += line;
+    }
+    if result.is_empty() {
+        result = "[the file is empty]".into();
+    }
+    Ok(Output::text(true, result))
 }
 
 /// The file itself, for the model.

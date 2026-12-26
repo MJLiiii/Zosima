@@ -39,6 +39,9 @@ create table if not exists usage (
     created_at timestamptz not null default now()
 );
 
+-- Added later. Empty in rows from before, and in rows of an older version.
+alter table usage add column if not exists model text not null default '';
+
 -- The chat with the user on Telegram. A message to the user waits here until the
 -- service sends it, and a message from the user until the model gets it.
 create table if not exists messages (

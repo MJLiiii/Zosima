@@ -123,6 +123,9 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 - `read` gives images (up to 10 MB), audio, video and PDF files (up to 20 MB) to the model as they
   are. The first bytes of a file decide what it is, not its name. The chosen model must support that
   kind of file. For other formats, the model makes a copy that it can read, for example with `ffmpeg`.
+- Several calls in one reply run one after another, because a later one may need the effect of an
+  earlier one. Only `read` calls that follow each other run at the same time. Their results keep the
+  order of the calls.
 - When the model keeps such a result with `context`, it keeps the file too.
 - The model chooses time limits, and what runs in the background: it ends the command with `&`.
 
@@ -139,6 +142,9 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
   conversation. After other errors, Zosima first tries again for about a minute.
   - The task stays with the new model. The next new task starts with the first one again.
   - You get a message when this happens, and each answer shows its model.
+  - The table `usage` has the model and the tokens of each reply. `/tasks` adds them up for today,
+    in total and for each model. Rows from before 2026-12-26 have no model, and count as
+    "unknown model".
   - The order can end with a paid key, if you put one there. (Before 2026-12-23, Zosima never
     switched to a paid key by itself.)
 - When only one model is left and its limit is reached, the task pauses. Zosima tells you, with the

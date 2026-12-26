@@ -354,6 +354,7 @@ async fn messages_reach_the_right_task() {
         "{list}"
     );
     assert!(list.contains("3 (finished"), "{list}");
+    assert!(list.contains("\ndeepseek-flash: "), "{list}");
     assert!(!world.path("stolen").exists());
     let log = std::fs::read_to_string(world.path("service.log")).unwrap();
     assert!(log.contains("ignored a message from the Telegram account 666"));
