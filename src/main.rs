@@ -81,17 +81,26 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut model = None;
     let mut old_task = None;
     let mut sandbox = false;
-    while let Some(option) = args.next_if(|arg| arg.starts_with("--")) {
-        if option == "--sandbox" {
-            sandbox = true;
-            continue;
-        }
-        let value = args
-            .next()
-            .with_context(|| format!("{option} needs a value"))?;
+    while let Some(option) = args.next_if(|arg| arg.starts_with('-')) {
         match option.as_str() {
-            "--model" => model = Some(model_list(&value)?),
-            "--continue" => old_task = Some(value.parse().context("the task ID is a number")?),
+            "--" => break,
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--sandbox" => sandbox = true,
+            "--model" => {
+                let value = args
+                    .next()
+                    .with_context(|| format!("{option} needs a value"))?;
+                model = Some(model_list(&value)?);
+            }
+            "--continue" => {
+                let value = args
+                    .next()
+                    .with_context(|| format!("{option} needs a value"))?;
+                old_task = Some(value.parse().context("the task ID is a number")?);
+            }
             other => bail!("unknown option {other}\n\n{HELP}"),
         }
     }
@@ -132,8 +141,18 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             };
             let title: String = text.chars().take(100).collect();
             let folder = std::env::current_dir()?;
-            if sandbox && setup.home.starts_with(&folder) {
-                bail!("the sandbox can write in this folder; start it in a folder below your home");
+            if sandbox {
+                let real_folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+                let real_home = setup
+                    .home
+                    .canonicalize()
+                    .unwrap_or_else(|_| setup.home.clone());
+                if real_home.starts_with(&real_folder) || is_protected_dir(&real_folder) {
+                    bail!(
+                        "the sandbox can write in this folder; start it in a dedicated folder \
+                         below your home (not home, /tmp, or a system directory)"
+                    );
+                }
             }
             let folder = folder.display().to_string();
             history
@@ -155,22 +174,31 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let watcher = setup.history().await?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
+    let mut stopped = false;
     let result = tokio::select! {
         result = agent.run(&task, message, &show) => result,
-        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("stopped")),
-        _ = terminate.recv() => Err(anyhow::anyhow!("stopped")),
-        _ = hangup.recv() => Err(anyhow::anyhow!("stopped")),
-        _ = watcher.stop_requested(task.id) => Err(anyhow::anyhow!("stopped")),
+        _ = tokio::signal::ctrl_c() => { stopped = true; Err(anyhow::anyhow!("stopped")) }
+        _ = terminate.recv() => { stopped = true; Err(anyhow::anyhow!("stopped")) }
+        _ = hangup.recv() => { stopped = true; Err(anyhow::anyhow!("stopped")) }
+        _ = watcher.stop_requested(task.id) => { stopped = true; Err(anyhow::anyhow!("stopped")) }
     };
     match &result {
-        Ok(answer) => println!("{answer}"),
-        Err(_) => {
-            tools::stop_all(task.id);
-            if let Err(error) = agent.history.set_state(&task, "waiting").await {
-                eprintln!("task {}: {error:#}", task.id);
+        Ok(answer) => {
+            if parent.is_some() {
+                // Helpers return only their final answer; clean up anything they left running.
+                tools::stop_all(task.id);
             }
-            if let Err(error) = agent.history.stop_helpers(task.id).await {
-                eprintln!("task {}: {error:#}", task.id);
+            println!("{answer}");
+        }
+        Err(_) => {
+            if stopped || agent.history.is_running(&task).await.unwrap_or(true) {
+                tools::stop_all(task.id);
+                if let Err(error) = agent.history.set_state(&task, "waiting").await {
+                    eprintln!("task {}: {error:#}", task.id);
+                }
+                if let Err(error) = agent.history.stop_helpers(task.id).await {
+                    eprintln!("task {}: {error:#}", task.id);
+                }
             }
         }
     }
@@ -180,6 +208,11 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
              [continue with: zosima run --continue {} \"...\"]",
             task.id, u.input, u.cached, u.output, task.id
         );
+    }
+    if stopped {
+        // Exit right away so a stuck blocking read (such as a pipe) cannot hang shutdown.
+        eprintln!("Error: task {}: stopped", task.id);
+        std::process::exit(1);
     }
     result
         .map(|_| ())
@@ -333,35 +366,61 @@ fn notes(home: &Path) -> String {
     }
 }
 
+fn is_protected_dir(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some(
+            "/" | "/tmp"
+                | "/etc"
+                | "/var"
+                | "/run"
+                | "/nix"
+                | "/usr"
+                | "/bin"
+                | "/sbin"
+                | "/lib"
+                | "/lib64"
+                | "/dev"
+                | "/proc"
+                | "/sys"
+                | "/boot"
+                | "/root"
+                | "/home"
+        )
+    )
+}
+
 fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
     let program = std::env::current_exe()?;
     let mut logs = home.join(".local/state/zosima");
-    if task.sandbox {
+    let mut tools = if task.sandbox {
         // It may read its own logs, but no others.
         logs.push(format!("sandbox-{}", task.id));
         std::fs::create_dir_all(&logs)?;
-        return Ok(Tools::new(task.folder.clone().into(), logs)
+        Tools::new(task.folder.clone().into(), logs)
             .for_task(task.id)
-            .in_sandbox(program));
-    }
-    let value = if is_helper {
-        NO_HELPERS.to_string()
+            .in_sandbox(program)
     } else {
-        task.id.to_string()
+        let value = if is_helper {
+            NO_HELPERS.to_string()
+        } else {
+            task.id.to_string()
+        };
+        let mut tools = Tools::new(task.folder.clone().into(), logs)
+            .for_task(task.id)
+            .with_env(PARENT, value);
+        // So that the model can use `zosima`, in this version and not another one.
+        if let Some(folder) = program.parent() {
+            let mut path = folder.as_os_str().to_owned();
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            tools = tools.with_env("PATH", path.to_string_lossy().into_owned());
+        }
+        tools
     };
-    let mut tools = Tools::new(task.folder.clone().into(), logs)
-        .for_task(task.id)
-        .with_env(PARENT, value);
     if is_helper {
         // Shorter than the time its own parent gives it.
         tools = tools.with_grace(Duration::from_secs(2));
-    }
-    // So that the model can use `zosima`, in this version and not another one.
-    if let Some(folder) = program.parent() {
-        let mut path = folder.as_os_str().to_owned();
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-        tools = tools.with_env("PATH", path.to_string_lossy().into_owned());
     }
     Ok(tools)
 }
@@ -376,11 +435,19 @@ async fn instructions(task: &Task, gateway: &Gateway, home: &Path, is_helper: bo
         text += include_str!("prompts/helper.md");
     }
     // Without an answer, the first request to the model reports the problem.
-    let models = gateway.models().await.unwrap_or_default().join(", ");
-    text.replace("{folder}", &task.folder)
+    let models = if !task.sandbox && !is_helper && text.contains("{models}") {
+        gateway.models().await.unwrap_or_default().join(", ")
+    } else {
+        String::new()
+    };
+    let mut out = text
+        .replace("{folder}", &task.folder)
         .replace("{task}", &task.id.to_string())
-        .replace("{models}", &models)
-        .replace("{notes}", &notes(home))
+        .replace("{models}", &models);
+    if out.contains("{notes}") {
+        out = out.replace("{notes}", &notes(home));
+    }
+    out
 }
 
 /// Runs one tool here. This is how `read` and `edit` work in the sandbox.

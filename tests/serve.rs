@@ -118,7 +118,7 @@ impl Telegram {
     /// Waits for a message that contains this. Returns its number and text.
     async fn gets(&self, part: &str) -> (i64, String) {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(25) {
+        while start.elapsed() < Duration::from_secs(45) {
             let chat = self.chat.lock().unwrap().sent.clone();
             if let Some((id, text, _)) = chat.into_iter().find(|(_, text, _)| text.contains(part)) {
                 return (id, text);

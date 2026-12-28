@@ -37,7 +37,7 @@ pub struct Usage {
 pub struct Request<'a> {
     pub model: &'a str,
     pub instructions: &'a str,
-    pub items: &'a [Value],
+    pub items: &'a [&'a Value],
     pub tools: &'a Value,
     /// The same for all requests of a conversation, so that the provider finds
     /// its cached start.
@@ -90,23 +90,18 @@ impl Gateway {
     /// Asks the model. Repeats the request when that can help, and waits when
     /// the plan's limit is reached.
     pub async fn ask(&self, request: &Request<'_>, on: OnEvent<'_>) -> Result<Reply> {
-        let body = json!({
-            "model": request.model,
-            "instructions": request.instructions,
-            "input": request.items,
-            "tools": request.tools,
-            "prompt_cache_key": request.conversation,
-            "stream": true,
-            // The conversation is kept here and not at the provider. Its
-            // reasoning comes back to us encrypted, and we send it again.
-            "store": false,
-            "include": ["reasoning.encrypted_content"],
-        })
-        .to_string();
+        // Built once so retries share the serialized bytes without copying.
+        let base = self
+            .http
+            .post(&self.url)
+            .bearer_auth(&self.key)
+            .header("content-type", "application/json")
+            .body(encode_request(request)?);
 
         let mut failed = 0;
         loop {
-            let (reason, wait) = match self.attempt(&body).await {
+            let attempt_req = base.try_clone().context("request is not reusable")?;
+            let (reason, wait) = match self.attempt(attempt_req).await {
                 Ok(reply) => return Ok(reply),
                 Err(Failure::ContextTooLong(reason)) => return Err(ContextTooLong(reason).into()),
                 Err(Failure::Final(reason)) => bail!("the model request failed: {reason}"),
@@ -117,6 +112,14 @@ impl Gateway {
                     "the usage limit is reached".to_string(),
                     reset.unwrap_or(UNKNOWN_LIMIT),
                 ),
+                Err(Failure::Timeout(reason)) if request.replaceable => bail!("{reason}"),
+                Err(Failure::Timeout(reason)) => {
+                    failed += 1;
+                    if failed == ATTEMPTS {
+                        bail!("the model request failed {ATTEMPTS} times: {reason}");
+                    }
+                    (reason, self.first_wait * 2u32.pow(failed - 1))
+                }
                 Err(Failure::Temporary(reason, wait)) => {
                     failed += 1;
                     if failed == ATTEMPTS {
@@ -139,15 +142,8 @@ impl Gateway {
         }
     }
 
-    async fn attempt(&self, body: &str) -> Result<Reply, Failure> {
-        let mut response = self
-            .http
-            .post(&self.url)
-            .bearer_auth(&self.key)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await?;
+    async fn attempt(&self, request: reqwest::RequestBuilder) -> Result<Reply, Failure> {
+        let mut response = request.send().await?;
         let status = response.status().as_u16();
         if status != 200 {
             let wait = response
@@ -178,6 +174,33 @@ impl Gateway {
         }
         Err(Failure::Temporary("the reply was cut off".into(), None))
     }
+}
+
+/// Serializes the request body directly without cloning `request.items` into an
+/// intermediate JSON tree.
+fn encode_request(request: &Request<'_>) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(b"{\"model\":");
+    serde_json::to_writer(&mut out, request.model)?;
+    out.extend_from_slice(b",\"instructions\":");
+    serde_json::to_writer(&mut out, request.instructions)?;
+    out.extend_from_slice(b",\"input\":[");
+    for (i, item) in request.items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, item)?;
+    }
+    out.extend_from_slice(b"],\"tools\":");
+    serde_json::to_writer(&mut out, request.tools)?;
+    out.extend_from_slice(b",\"prompt_cache_key\":");
+    serde_json::to_writer(&mut out, request.conversation)?;
+    // The conversation is kept here and not at the provider. Its reasoning comes
+    // back to us encrypted, and we send it again.
+    out.extend_from_slice(
+        b",\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]}",
+    );
+    Ok(out)
 }
 
 fn handle_sse_line(line: &[u8], items: &mut Vec<Value>) -> Option<Result<Reply, Failure>> {
@@ -252,6 +275,8 @@ pub fn is_context_too_long(error: &anyhow::Error) -> bool {
 enum Failure {
     /// The same request may work a little later.
     Temporary(String, Option<Duration>),
+    /// The model timed out while responding.
+    Timeout(String),
     /// The plan is used up, and works again after this time.
     Limit(Option<Duration>),
     /// The conversation exceeded the model's context limit.
@@ -264,7 +289,12 @@ impl From<reqwest::Error> for Failure {
         if error.is_connect() {
             return Self::Temporary("cannot connect to the model gateway".into(), None);
         }
-        Self::Temporary(format!("{:#}", anyhow::Error::from(error)), None)
+        let is_timeout = error.is_timeout();
+        let text = format!("{:#}", anyhow::Error::from(error));
+        if is_timeout || text.to_ascii_lowercase().contains("timed out") {
+            return Self::Timeout(text);
+        }
+        Self::Temporary(text, None)
     }
 }
 
@@ -339,11 +369,16 @@ impl Failure {
     }
 }
 
-/// A message from the user, with its step number.
-pub fn message(text: &str, step: i64) -> Value {
+/// A message from the user, with its step number and local timestamp.
+pub fn message(text: &str, step: i64, time: &str) -> Value {
+    let tag = if time.is_empty() {
+        format!("[step {step}]")
+    } else {
+        format!("[step {step}; {time}]")
+    };
     json!({ "type": "message", "role": "user", "content": [
         { "type": "input_text", "text": text },
-        { "type": "input_text", "text": format!("[step {step}]") }
+        { "type": "input_text", "text": tag }
     ] })
 }
 
@@ -381,4 +416,40 @@ pub fn read_key(path: &std::path::Path) -> Result<String> {
     let key = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read the gateway key in {}", path.display()))?;
     Ok(key.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_request_matches_expected_json() {
+        let a = json!({"type": "message", "role": "user", "content": "hi \"there\"\n"});
+        let b = json!({"type": "function_call", "name": "shell"});
+        let items = [&a, &b];
+        let tools = json!([{"type": "function", "name": "shell"}]);
+        let req = Request {
+            model: "test-model",
+            instructions: "Be concise.",
+            items: &items,
+            tools: &tools,
+            conversation: "zosima-1",
+            replaceable: true,
+        };
+        let encoded = encode_request(&req).unwrap();
+        let parsed: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "model": "test-model",
+                "instructions": "Be concise.",
+                "input": [a, b],
+                "tools": tools,
+                "prompt_cache_key": "zosima-1",
+                "stream": true,
+                "store": false,
+                "include": ["reasoning.encrypted_content"],
+            })
+        );
+    }
 }

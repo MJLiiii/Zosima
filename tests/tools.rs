@@ -580,6 +580,94 @@ async fn failed_command_reports_background_process_and_keeps_log() {
 }
 
 #[tokio::test]
+async fn read_identifies_media_longer_than_12_bytes() {
+    let folder = tempfile::tempdir().unwrap();
+    let pad = [0u8; 64];
+    for (name, header, expected_type, expected_mime) in [
+        (
+            "pic.webp",
+            &b"RIFF\x24\x00\x00\x00WEBP"[..],
+            "input_image",
+            "image/webp",
+        ),
+        (
+            "snd.wav",
+            &b"RIFF\x24\x00\x00\x00WAVE"[..],
+            "input_file",
+            "audio/wav",
+        ),
+        (
+            "aud.m4a",
+            &b"\x00\x00\x00\x18ftypM4A "[..],
+            "input_file",
+            "audio/mp4",
+        ),
+        (
+            "vid.mov",
+            &b"\x00\x00\x00\x18ftypqt  "[..],
+            "input_file",
+            "video/quicktime",
+        ),
+    ] {
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&pad);
+        std::fs::write(folder.path().join(name), &bytes).unwrap();
+        let out = run(folder.path(), "read", json!({"path": name})).await;
+        assert!(out.ok, "{name}: {}", out.text);
+        let media = out.media.expect(name);
+        assert_eq!(media["type"], expected_type, "{name}: {media}");
+        let url_or_data = media["image_url"]
+            .as_str()
+            .or_else(|| media["file_data"].as_str())
+            .unwrap();
+        assert!(
+            url_or_data.starts_with(&format!("data:{expected_mime};base64,")),
+            "{name}: {url_or_data}"
+        );
+    }
+    // HEIC > 12 bytes must NOT be misclassified as video/mp4.
+    let mut heic = b"\x00\x00\x00\x18ftypheic".to_vec();
+    heic.extend_from_slice(&[0xffu8; 64]);
+    std::fs::write(folder.path().join("pic.heic"), &heic).unwrap();
+    let out = run(folder.path(), "read", json!({"path": "pic.heic"})).await;
+    assert!(
+        !out.ok && out.text.contains("not a text file"),
+        "heic: {}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn setsid_background_process_is_reported() {
+    if !std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
+    {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let out = shell(
+        folder.path(),
+        "setsid sleep 30 >/dev/null 2>&1 </dev/null & echo started",
+    )
+    .await;
+    assert!(out.ok, "{}", out.text);
+    assert!(
+        out.text.contains("still running in the background"),
+        "{}",
+        out.text
+    );
+    let stop = out
+        .text
+        .split("stop it with: ")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    let _ = shell(folder.path(), stop).await;
+}
+
+#[tokio::test]
 async fn sandbox_time_limit_stops_everything() {
     if !has_network_device() {
         return;

@@ -26,6 +26,7 @@ create table if not exists steps (
 -- Added later. A helper has a parent, the task that started it.
 alter table tasks add column if not exists parent bigint references tasks;
 alter table tasks add column if not exists sandbox boolean not null default false;
+create index if not exists tasks_parent on tasks (parent) where parent is not null;
 
 -- Added later. The model that made this item, empty for others and older rows.
 alter table steps add column if not exists model text not null default '';
@@ -44,6 +45,8 @@ create table if not exists usage (
 
 -- Added later. Empty in rows from before, and in rows of an older version.
 alter table usage add column if not exists model text not null default '';
+create index if not exists usage_task on usage (task_id);
+create index if not exists usage_created on usage (created_at);
 
 -- The chat with the user on Telegram. A message to the user waits here until the
 -- service sends it, and a message from the user until the model gets it.
@@ -61,6 +64,7 @@ create table if not exists messages (
 
 create index if not exists messages_task on messages (task_id, id);
 create index if not exists messages_unsent on messages (id) where not from_user and not done;
+create index if not exists messages_telegram on messages (telegram_id) where telegram_id is not null;
 
 -- Added later. A wake-up is a message from Zosima to itself, with from_user, and
 -- the time when it becomes a task. Until then it has no task.

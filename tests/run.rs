@@ -656,9 +656,13 @@ async fn shortens_the_conversation() {
         "Done."
     );
 
-    // The model sees the numbers and the size.
+    // The model sees the numbers, timestamp and the size.
     let first = fake.body(1);
-    assert_eq!(first["input"][0]["content"][1]["text"], "[step 1]");
+    let step_tag = first["input"][0]["content"][1]["text"].as_str().unwrap();
+    assert!(
+        step_tag.starts_with("[step 1; ") && step_tag.ends_with(']'),
+        "{step_tag}"
+    );
     assert!(
         outputs(&first)[0].ends_with("[step 3; conversation: 105 tokens]"),
         "{first}"
@@ -1323,4 +1327,133 @@ async fn overflow_compaction_names_dropped_messages_and_keeps_long_context() {
         compacted.contains("[User messages not kept: steps "),
         "{compacted}"
     );
+}
+
+#[tokio::test]
+async fn continue_finished_without_message_keeps_finished_state() {
+    let place = Place::new().await;
+    let fake = serve(vec![answer("Done.")]).await;
+    let first = tokio::process::Command::from(place.program(&fake, &["run", "first"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success());
+
+    let out = tokio::process::Command::from(place.program(&fake, &["run", "--continue", "1"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is finished"));
+    let state = place
+        .sql("zosima", "select state from tasks where id = 1")
+        .await
+        .unwrap();
+    assert_eq!(state, ["finished"]);
+}
+
+#[tokio::test]
+async fn notes_with_model_placeholder_are_not_corrupted() {
+    let place = Place::new().await;
+    let notes = place.folder.path().join("Notes");
+    std::fs::create_dir(&notes).unwrap();
+    std::fs::write(notes.join("index.md"), "Literal placeholder: {model}").unwrap();
+    let fake = serve(vec![answer("ok")]).await;
+    let out = tokio::process::Command::from(place.program(&fake, &["run", "hi"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let instructions = fake.body(0)["instructions"].as_str().unwrap().to_string();
+    assert!(
+        instructions.contains("You are deepseek-flash.")
+            && instructions.contains("Literal placeholder: {model}"),
+        "{instructions}"
+    );
+}
+
+#[tokio::test]
+async fn run_cli_options_and_sandbox_tmp_rejection() {
+    let place = Place::new().await;
+    let fake = serve(vec![answer("ok")]).await;
+
+    // --help prints usage and exits 0 without consuming a value.
+    let help = tokio::process::Command::from(place.program(&fake, &["run", "--help"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+
+    // Unknown option fails immediately without requiring a following value.
+    let bogus = tokio::process::Command::from(place.program(&fake, &["run", "--bogus"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(!bogus.status.success());
+    assert!(String::from_utf8_lossy(&bogus.stderr).contains("unknown option --bogus"));
+
+    // `--` lets a task start with `-`.
+    let dash = tokio::process::Command::from(place.program(&fake, &["run", "--", "--flag-task"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        dash.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dash.stderr)
+    );
+    assert_eq!(
+        fake.body(0)["input"][0]["content"][0]["text"],
+        "--flag-task"
+    );
+
+    // `--sandbox` rejects /tmp so host /tmp is never bind-mounted into the sandbox.
+    let mut cmd = place.program(&fake, &["run", "--sandbox", "test"]);
+    cmd.current_dir("/tmp");
+    let tmp = tokio::process::Command::from(cmd).output().await.unwrap();
+    assert!(!tmp.status.success());
+    assert!(
+        String::from_utf8_lossy(&tmp.stderr).contains("/tmp"),
+        "{}",
+        String::from_utf8_lossy(&tmp.stderr)
+    );
+}
+
+#[tokio::test]
+async fn single_item_overflow_compaction_strictly_shrinks() {
+    let place = Place::new().await;
+    let overflow = error(
+        "400 Bad Request",
+        "",
+        json!({"error": {"message": "prompt is too long"}}),
+    );
+    let fake = serve(vec![overflow, answer("shrunk")]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    let huge = "a".repeat(12_000);
+    assert_eq!(
+        agent.run(&task, Some(&huge), &|_| {}).await.unwrap(),
+        "shrunk"
+    );
+    let after = fake.body(1)["input"].to_string();
+    assert!(
+        after.len() < 10_000 && after.contains("[truncated]"),
+        "len={}",
+        after.len()
+    );
+}
+
+#[tokio::test]
+async fn crash_recovery_joins_multiple_assistant_messages() {
+    let place = Place::new().await;
+    let fake = serve(vec![]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.history.set_state(&task, "running").await.unwrap();
+    agent
+        .history
+        .add(&task, vec![says("Part one."), says("Part two.")], None)
+        .await
+        .unwrap();
+    let answer = agent.run(&task, None, &|_| {}).await.unwrap();
+    assert_eq!(answer, "Part one.\n\nPart two.");
 }

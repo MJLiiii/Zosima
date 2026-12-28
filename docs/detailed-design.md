@@ -274,7 +274,7 @@ Tested on `ms02`:
 | --- | --- | --- |
 | See the SSH keys and `~/Nixdotfiles` | Yes | No |
 | Use `sudo`, Docker or the user's systemd | Yes | No |
-| Reach PostgreSQL, the model gateway and other local services | Yes | No |
+| Reach PostgreSQL, the model gateway and other loopback services | Yes | No (services bound to `0.0.0.0` can still be reached via host bridge/LAN addresses) |
 | Write in the home folder | Yes | No. It sees an empty one, which is gone after each command. |
 | Write in its work folder | Yes | Yes |
 | Use the internet | Yes | Yes, only IPv4. Setting up IPv6 interrupted the browser. |

@@ -3,9 +3,8 @@
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use rustix::process::{
-    Pid, Signal, WaitOptions, getgid, getuid, kill_process_group, test_kill_process_group, waitpid,
-};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, getgid, getuid, kill_process_group, test_kill_process_group};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileTypeExt;
@@ -15,7 +14,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// Longest text result given to the model, in bytes.
 const MAX_OUTPUT: usize = 30_000;
@@ -26,6 +25,8 @@ const MAX_FILE: u64 = 20_000_000;
 const MAX_EDIT: u64 = 20_000_000;
 /// Largest text file for which `read` counts all remaining lines after shortening.
 const MAX_LINE_COUNT_BYTES: u64 = 10_000_000;
+/// Time limit for `read`, so that a pipe with no writer cannot hang the task.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT: u64 = 120;
 /// Counts the commands of this process, for their names.
 static COMMANDS: AtomicU32 = AtomicU32::new(0);
@@ -265,7 +266,7 @@ impl Tools {
             .with_context(|| format!("cannot create {}", path.display()))?;
 
         let unit = has_units().then_some(name);
-        let mut child = self
+        let child = self
             .command("bash", true, unit.as_deref())
             .arg("-c")
             .arg(command)
@@ -286,13 +287,18 @@ impl Tools {
         let pid = child.id().and_then(|id| Pid::from_raw(id as i32));
         let pid = pid.context("bash has no process number")?;
 
-        let mut group = Group(Some(pid), self.grace, unit.clone());
-        let status = tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await;
+        let mut group = Group {
+            child: Some(child),
+            pid: Some(pid),
+            grace: self.grace,
+            unit: unit.clone(),
+        };
+        let status = tokio::time::timeout(Duration::from_secs(timeout), group.wait()).await;
         let finished = status.is_ok();
         let (ok, mut head) = match status {
             Ok(status) => {
                 let status = status?;
-                group.0 = None; // Finished: leave what it started on purpose.
+                group.disarm(); // Finished: leave what it started on purpose.
                 let mut head = format!("[{status}]");
                 if unit.is_some() && matches!(status.signal(), Some(9 | 15)) {
                     head += "\n[something stopped it; maybe it needed more memory than its limit]";
@@ -300,12 +306,18 @@ impl Tools {
                 (status.success(), head)
             }
             Err(_) => {
-                drop(group);
+                // Stop the process group off the async worker threads.
+                let _ = tokio::task::spawn_blocking(move || drop(group)).await;
                 (false, format!("[stopped after {timeout} s: time limit]"))
             }
         };
         let (output, shortened) = shorten(&path)?;
-        if finished && test_kill_process_group(pid).is_ok() {
+        let still_running = finished
+            && match &unit {
+                Some(unit) => unit_has_processes(&format!("{unit}.scope")),
+                None => !matches!(test_kill_process_group(pid), Err(Errno::SRCH)),
+            };
+        if still_running {
             let stop = match &unit {
                 Some(unit) => format!("systemctl --user stop {unit}.scope"),
                 None => format!("kill -- -{}", pid.as_raw_nonzero()),
@@ -455,8 +467,19 @@ impl Tools {
     async fn read(&self, args: &Value) -> Result<Output> {
         let path = self.path(args)?;
         let first = whole_number(args, "first_line")?.unwrap_or(1).max(1);
+        let display = path.display().to_string();
         // On its own thread, so that several can read at the same time.
-        tokio::task::spawn_blocking(move || read_file(&path, first)).await?
+        tokio::time::timeout(
+            READ_TIMEOUT,
+            tokio::task::spawn_blocking(move || read_file(&path, first)),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "reading {display} timed out after {} s",
+                READ_TIMEOUT.as_secs()
+            )
+        })??
     }
 
     fn edit(&self, args: &Value) -> Result<String> {
@@ -504,8 +527,12 @@ impl Tools {
             0 => bail!("old_text is not in the file"),
             n => bail!("old_text is in the file {n} times; include more text around it"),
         }
-        std::fs::write(&real, content.replacen(old, new, 1))
-            .with_context(|| format!("cannot write {}", real.display()))?;
+        write_atomic(
+            &real,
+            content.replacen(old, new, 1).as_bytes(),
+            meta.permissions(),
+        )
+        .with_context(|| format!("cannot write {}", real.display()))?;
         Ok(format!("Changed {}", path.display()))
     }
 
@@ -518,28 +545,86 @@ impl Tools {
     }
 }
 
+/// Writes `content` to a sibling temporary file and renames it into place so a
+/// failed write does not truncate the original file.
+fn write_atomic(
+    path: &Path,
+    content: &[u8],
+    permissions: std::fs::Permissions,
+) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return std::fs::write(path, content);
+    };
+    let n = COMMANDS.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".zosima-edit-{}-{n}", std::process::id()));
+    let mut file = match std::fs::File::create_new(&tmp) {
+        Ok(file) => file,
+        // Writable file in a directory we cannot create files in.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return std::fs::write(path, content);
+        }
+        Err(error) => return Err(error),
+    };
+    let result = (|| {
+        file.set_permissions(permissions)?;
+        file.write_all(content)?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Stops the process group when dropped, also when the work is cancelled. First
 /// it asks, so that a helper can stop its own commands too.
-struct Group(Option<Pid>, Duration, Option<String>);
+struct Group {
+    child: Option<Child>,
+    pid: Option<Pid>,
+    grace: Duration,
+    unit: Option<String>,
+}
+
+impl Group {
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child
+            .as_mut()
+            .expect("child present while waiting")
+            .wait()
+            .await
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+        self.child = None;
+    }
+}
 
 impl Drop for Group {
     fn drop(&mut self) {
-        let Some(pid) = self.0 else { return };
-        if let Some(unit) = &self.2 {
+        let Some(pid) = self.pid.take() else { return };
+        if let Some(unit) = &self.unit {
             // Also stops processes that left the group.
             stop_units(&format!("{unit}.scope"));
         }
         let _ = kill_process_group(pid, Signal::TERM);
         let start = Instant::now();
-        while start.elapsed() < self.1 {
-            // The group exists until its first process is collected.
-            let _ = waitpid(Some(pid), WaitOptions::NOHANG);
-            if test_kill_process_group(pid).is_err() {
+        while start.elapsed() < self.grace {
+            // Reap through Child so Tokio does not later reap a reused PID.
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.try_wait();
+            }
+            if matches!(test_kill_process_group(pid), Err(Errno::SRCH)) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = kill_process_group(pid, Signal::KILL);
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.try_wait();
+        }
     }
 }
 
@@ -566,6 +651,8 @@ pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
 }
 
 fn media_type_bytes(start: &[u8], path: &Path) -> Option<&'static str> {
+    // Magic checks below expect at most 12 bytes so 4-byte kind/brand slices match.
+    let start = &start[..start.len().min(12)];
     match start {
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
@@ -872,6 +959,27 @@ pub fn stop_all(task: i64) {
 fn has_units() -> bool {
     std::env::var_os("XDG_RUNTIME_DIR")
         .is_some_and(|folder| Path::new(&folder).join("systemd/private").exists())
+}
+
+/// Whether any process is still running in the given user scope unit.
+fn unit_has_processes(unit: &str) -> bool {
+    let uid = getuid().as_raw();
+    let slice = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/zosima.slice"
+    ));
+    if slice.is_dir() {
+        return std::fs::read_to_string(slice.join(unit).join("cgroup.procs"))
+            .is_ok_and(|procs| !procs.trim().is_empty());
+    }
+    std::process::Command::new("systemctl")
+        .args(["--user", "show", "-p", "TasksCurrent", "--value", unit])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .is_some_and(|tasks| tasks > 0)
 }
 
 /// Returns when all processes in the units have ended.

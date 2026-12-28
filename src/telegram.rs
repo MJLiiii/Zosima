@@ -231,7 +231,12 @@ impl Telegram {
 
     pub async fn edit(&self, message: i64, text: &str) -> Result<()> {
         let text = split(text).swap_remove(0);
-        let arguments = json!({ "chat_id": self.user()?, "message_id": message, "text": text });
+        let arguments = json!({
+            "chat_id": self.user()?,
+            "message_id": message,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
+        });
         self.call("editMessageText", arguments).await?;
         Ok(())
     }

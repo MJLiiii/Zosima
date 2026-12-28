@@ -341,9 +341,11 @@ impl History {
             if n + 1 == new.len() && !others.is_empty() {
                 text += &format!("\n\n[Other running tasks: {}]", others.join("; "));
             }
-            let next = "select nextval(pg_get_serial_sequence('steps', 'id'))";
-            let step: i64 = change.query_one(next, &[]).await?.get(0);
-            let item = gateway::message(&text, step);
+            let next = "select nextval(pg_get_serial_sequence('steps', 'id')), \
+                        to_char(now(), 'YYYY-MM-DD HH24:MI TZ')";
+            let step_row = change.query_one(next, &[]).await?;
+            let (step, when): (i64, String) = (step_row.get(0), step_row.get(1));
+            let item = gateway::message(&text, step, &when);
             change
                 .execute(
                     "insert into steps (id, task_id, kind, text, item) overriding system value
@@ -904,6 +906,23 @@ impl History {
         Ok(items)
     }
 
+    /// Saves one user message with its step number and local timestamp.
+    pub async fn add_message(&self, task: &Task, text: &str) -> Result<Value> {
+        let next = "select nextval(pg_get_serial_sequence('steps', 'id')), \
+                    to_char(now(), 'YYYY-MM-DD HH24:MI TZ')";
+        let row = self.db.query_one(next, &[]).await?;
+        let (id, when): (i64, String) = (row.get(0), row.get(1));
+        let item = clean_json(gateway::message(text, id, &when));
+        self.db
+            .execute(
+                "insert into steps (id, task_id, kind, text, item) overriding system value
+                 values ($1, $2, 'message', $3, $4)",
+                &[&id, &task.id, &item_text(&item), &item],
+            )
+            .await?;
+        Ok(item)
+    }
+
     /// Saves one item that contains its own step number.
     pub async fn add_numbered(
         &self,
@@ -1051,8 +1070,15 @@ impl History {
         let mut content = vec![text_part(intro)];
 
         for (index, (_, msg)) in selected.iter().enumerate() {
-            // The first item may be a previous `context` summary with kept instructions.
-            let limit = if index == 0 { 16_000 } else { 4_000 };
+            // The first item may be a previous `context` summary with kept instructions,
+            // unless it is the only item and must itself shrink below the compaction trigger.
+            let limit = if index == 0 && items.len() > 1 {
+                16_000
+            } else if index == 0 {
+                8_000
+            } else {
+                4_000
+            };
             let text = truncate_chars(&item_text(msg), limit);
             if !text.is_empty() {
                 content.push(text_part(format!("[User message]\n{text}")));

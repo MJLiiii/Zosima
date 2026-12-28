@@ -111,10 +111,8 @@ impl Agent {
             .filter(|last| last.value["role"] != "assistant");
         if interrupted.is_empty() && message.is_none() && new.is_empty() && last.is_none() {
             // It stopped between the answer and the end of the task.
-            if let Some(answer) = items.last()
-                && self.history.is_running(task).await?
-            {
-                let answer = item_text(&answer.value);
+            if !items.is_empty() && self.history.is_running(task).await? {
+                let answer = trailing_answer(&items);
                 if self
                     .history
                     .finish(task, &answer, self.report.as_ref())
@@ -139,10 +137,7 @@ impl Agent {
             ));
         }
         if let Some(text) = message {
-            let item = |step| gateway::message(text, step);
-            items.push(Item::plain(
-                self.history.add_numbered(task, "message", item).await?,
-            ));
+            items.push(Item::plain(self.history.add_message(task, text).await?));
         }
         items.extend(new.into_iter().map(Item::plain));
 
@@ -163,7 +158,7 @@ impl Agent {
                 Some((model, others)) => (model, Some(others)),
                 None => (models.as_str(), None),
             };
-            let instructions = self.instructions.replace("{model}", model);
+            let instructions = self.instructions.replacen("{model}", model, 1);
             let sent_items = items_for_model(&items, model);
             let request = Request {
                 model,
@@ -360,15 +355,32 @@ fn result(call: &Value, output: Value) -> Value {
     json!({ "type": "function_call_output", "call_id": call["call_id"], "output": output })
 }
 
+/// Collects all assistant messages from the trailing reply, matching how normal
+/// completion joins multiple message items.
+fn trailing_answer(items: &[Item]) -> String {
+    let mut parts: Vec<String> = items
+        .iter()
+        .rev()
+        .take_while(|item| {
+            item.value["type"] == "reasoning"
+                || (item.value["type"] == "message" && item.value["role"] == "assistant")
+        })
+        .filter(|item| item.value["type"] == "message")
+        .map(|item| item_text(&item.value))
+        .collect();
+    parts.reverse();
+    parts.join("\n\n")
+}
+
 /// Reasoning items are encrypted or formatted for the model that made them.
 /// Another model cannot use them and may reject the request, so drop foreign ones.
-fn items_for_model(items: &[Item], model: &str) -> Vec<Value> {
+fn items_for_model<'a>(items: &'a [Item], model: &str) -> Vec<&'a Value> {
     items
         .iter()
         .filter(|item| {
             item.value["type"] != "reasoning" || item.model.is_empty() || item.model == model
         })
-        .map(|item| item.value.clone())
+        .map(|item| &item.value)
         .collect()
 }
 
