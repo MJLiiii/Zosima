@@ -18,7 +18,11 @@ struct Chat {
     sent: Vec<(i64, String, String)>,
     confirmed: i64,
     broken: bool,
+    fail_commands: bool,
     fail_rich: u32,
+    fail_edit: u32,
+    delay_edit: Duration,
+    editing: bool,
     last: i64,
 }
 
@@ -157,7 +161,25 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             ok(json!({"message_id": id}))
         }
         "editMessageText" => {
+            let delay = {
+                let mut chat = chat.lock().unwrap();
+                if chat.delay_edit > Duration::ZERO {
+                    chat.editing = true;
+                }
+                chat.delay_edit
+            };
+            if delay > Duration::ZERO {
+                tokio::time::sleep(delay).await;
+            }
             let mut chat = chat.lock().unwrap();
+            chat.editing = false;
+            if chat.fail_edit > 0 {
+                chat.fail_edit -= 1;
+                return (
+                    "502 Bad Gateway",
+                    json!({"ok": false, "description": "temporary edit glitch"}),
+                );
+            }
             let id = json["message_id"].as_i64().unwrap();
             let message = chat.sent.iter_mut().find(|m| m.0 == id).unwrap();
             message.1 = json["text"].as_str().unwrap().into();
@@ -186,7 +208,17 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             ok(json!({"message_id": id}))
         }
         "getFile" => ok(json!({"file_path": "docs/notes.txt"})),
-        "sendChatAction" | "setMyCommands" => ok(true.into()),
+        "setMyCommands" => {
+            if chat.lock().unwrap().fail_commands {
+                (
+                    "400 Bad Request",
+                    json!({"ok": false, "description": "Bad Request: commands refused"}),
+                )
+            } else {
+                ok(true.into())
+            }
+        }
+        "sendChatAction" => ok(true.into()),
         other => panic!("unknown method {other}"),
     }
 }
@@ -209,7 +241,11 @@ fn model(request: &Value) -> String {
     };
     let last = items.last().unwrap();
     if last["type"] == "function_call_output" {
-        return answer(&format!("RESULT {}", last["output"].as_str().unwrap()));
+        let out = last["output"].as_str().unwrap();
+        if let Some(next) = out.lines().find_map(|line| line.strip_prefix("NEXT: ")) {
+            return shell("step-2", next);
+        }
+        return answer(&format!("RESULT {out}"));
     }
     let said: Vec<String> = items
         .iter()
@@ -673,6 +709,13 @@ async fn three_tasks_run_at_once() {
     );
     t.user("/new later");
     t.gets("Task 5 waits").await;
+    // Queued tasks (without a running lock) show as waiting in /tasks, not running.
+    t.user("/tasks");
+    let (_, list) = t.gets("4 (waiting").await;
+    assert!(list.contains("1 (running"), "{list}");
+    assert!(list.contains("2 (running"), "{list}");
+    assert!(list.contains("3 (running"), "{list}");
+    assert!(list.contains("5 (waiting"), "{list}");
     t.user("/stop 5");
     t.gets("Task 5 is stopped. It had not started yet.").await;
     assert!(!world.path("s4").exists());
@@ -870,4 +913,124 @@ async fn an_answer_is_not_lost_when_telegram_is_down() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let answers = world.telegram.texts();
     assert_eq!(answers.iter().filter(|t| t.contains("RESULT")).count(), 1);
+}
+
+#[tokio::test]
+async fn message_after_stop_while_stopping_is_not_lost() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    // Ignores SIGTERM so stopping takes the full grace period (~5 s).
+    t.user("run: trap '' TERM; touch started; sleep 60");
+    wait_for(|| world.path("started").exists()).await;
+    t.user("/stop");
+    t.gets("Stopping task 1").await;
+    // Send a follow-up right after /stop, while the task is still stopping.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.user("do this next");
+    t.gets("Task 1 is stopped.").await;
+    let (_, reply) = t.gets("HEARD").await;
+    assert!(reply.contains("| do this next"), "{reply}");
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_for_slow_progress_edit_and_retries_final_edit() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    // Step 1 waits for progress message to be sent, then triggers step 2 so show() enters editMessageText.
+    t.user("run: while [ ! -e step2 ]; do sleep 0.1; done; echo 'NEXT: sleep 60 & echo $! > bg; echo $$ > main; sleep 60'");
+    t.gets("Task 1, step 1").await;
+    // Delay editMessageText by 8 s and fail both the in-flight edit and the first final edit.
+    {
+        let mut chat = t.chat.lock().unwrap();
+        chat.delay_edit = Duration::from_secs(8);
+        chat.fail_edit = 2;
+    }
+    std::fs::write(world.path("step2"), "").unwrap();
+    wait_for(|| world.path("bg").exists() && world.path("main").exists()).await;
+    // Wait until show() is actually blocked inside editMessageText.
+    wait_for(|| t.chat.lock().unwrap().editing).await;
+
+    let started = Instant::now();
+    t.user("/stop");
+    t.gets("Task 1 is stopped.").await;
+    world.is_state(1, "waiting").await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stop waited for progress edit: {:?}",
+        started.elapsed()
+    );
+    assert!(!is_alive(&world.path("bg")));
+    // Let subsequent edits run fast and verify the final progress edit retries past the 502.
+    t.chat.lock().unwrap().delay_edit = Duration::ZERO;
+    t.gets("Stopped. Task 1: 2 steps").await;
+}
+
+#[tokio::test]
+async fn dead_terminal_tasks_do_not_stay_running() {
+    let world = World::new().await;
+    let t = &world.telegram;
+
+    // 1. SIGHUP cleanly marks a terminal run as waiting.
+    let mut hup = world
+        .command(&["run", "run: touch h1; sleep 60"])
+        .spawn()
+        .unwrap();
+    wait_for(|| world.path("h1").exists()).await;
+    let pid = hup.id().to_string();
+    std::process::Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .unwrap();
+    assert!(!hup.wait().unwrap().success());
+    world.is_state(1, "waiting").await;
+
+    // 2. SIGKILL leaves state = 'running' in DB, but advisory lock is gone.
+    let mut killed = world
+        .command(&["run", "run: touch k2; sleep 60"])
+        .spawn()
+        .unwrap();
+    wait_for(|| world.path("k2").exists()).await;
+    killed.kill().unwrap();
+    let _ = killed.wait();
+    assert_eq!(world.state(2).await, "running");
+
+    // /tasks shows task 2 as waiting, not running.
+    t.user("/tasks");
+    let (_, list) = t.gets("2 (waiting").await;
+    assert!(!list.contains("2 (running"), "{list}");
+
+    // New Telegram task is not told that dead task 2 is running.
+    t.user("hello");
+    t.gets("HEARD hello").await;
+    let last = world.model.count() - 1;
+    let body = world.model.body(last).to_string();
+    assert!(!body.contains("[Other running tasks:"), "{body}");
+}
+
+#[tokio::test]
+async fn invalid_daily_and_failed_set_commands_do_not_halt_service() {
+    let mut world = World::new().await;
+    world.telegram.user("zero");
+    world.telegram.gets("HEARD zero").await;
+    world.stop_service();
+    world.telegram.chat.lock().unwrap().fail_commands = true;
+    let mut command = world.command(&["serve"]);
+    let log = world.path("service.log");
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    command.env("ZOSIMA_DAILY", "25:99").stderr(log);
+    world.service = Some(command.spawn().unwrap());
+
+    world.telegram.user("still alive");
+    world.telegram.gets("HEARD zero | still alive").await;
+    let texts = world.telegram.texts();
+    assert!(
+        !texts.iter().any(|t| t.contains("PostgreSQL does not work")),
+        "{texts:#?}"
+    );
+    let log = std::fs::read_to_string(world.path("service.log")).unwrap();
+    assert!(log.contains("ZOSIMA_DAILY"), "{log}");
 }

@@ -313,13 +313,14 @@ impl History {
         if new.is_empty() {
             return Ok(Vec::new());
         }
-        let others = change
-            .query(
-                "select id, title, folder from tasks
-                 where state = 'running' and parent is null and id <> $1 order by id",
-                &[&task.id],
-            )
-            .await?;
+        let others_sql = format!(
+            "select t.id, t.title, t.folder from tasks t
+             where t.state = 'running' and t.parent is null and t.id <> $1
+                 and {}
+             order by t.id",
+            is_locked("t")
+        );
+        let others = change.query(&others_sql, &[&task.id]).await?;
         let others: Vec<String> = others
             .iter()
             .map(|row| {
@@ -458,29 +459,22 @@ impl History {
     /// were interrupted, or have a new message. A message from before a task
     /// was stopped does not start it again.
     pub async fn ready_tasks(&self) -> Result<Vec<Ready>> {
-        let rows = self
-            .db
-            .query(
-                "select t.id, t.title, t.updated_at < now() - interval '6 hours', not exists (
+        let sql = format!(
+            "select t.id, t.title, t.updated_at < now() - interval '6 hours', not exists (
+                 select 1 from messages m
+                 where m.task_id = t.id and m.from_user and m.due_at is null) as silent
+             from tasks t
+             where t.parent is null
+                 and exists (select 1 from messages m where m.task_id = t.id and m.from_user)
+                 and (t.state = 'running' or exists (
                      select 1 from messages m
-                     where m.task_id = t.id and m.from_user and m.due_at is null) as silent
-                 from tasks t
-                 where t.parent is null
-                     and exists (select 1 from messages m where m.task_id = t.id and m.from_user)
-                     and (t.state = 'running' or exists (
-                         select 1 from messages m
-                         where m.task_id = t.id and m.from_user and not m.done
-                             and (t.state = 'finished' or m.created_at > t.updated_at)))
-                     and not exists (
-                         select 1 from pg_locks l
-                         where l.locktype = 'advisory' and l.objsubid = 1 and l.granted
-                             and (l.classid::bigint << 32) | l.objid::bigint = t.id
-                             and l.database = (select oid from pg_database
-                                 where datname = current_database()))
-                 order by silent, t.id",
-                &[],
-            )
-            .await?;
+                     where m.task_id = t.id and m.from_user and not m.done
+                         and (t.state = 'finished' or m.created_at > t.updated_at)))
+                 and not {}
+             order by silent, t.id",
+            is_locked("t")
+        );
+        let rows = self.db.query(&sql, &[]).await?;
         Ok(rows
             .iter()
             .map(|row| Ready {
@@ -705,19 +699,27 @@ impl History {
 
     /// The overview for the user: running tasks, and the last ones that are not.
     pub async fn overview(&self) -> Result<String> {
-        let rows = self
-            .db
-            .query(
-                "select t.id, t.state, t.title, (
-                     select count(*) from tasks h where h.parent = t.id and h.state = 'running'),
-                     extract(epoch from now() - t.updated_at)::bigint
-                 from tasks t where t.parent is null and (t.state = 'running' or t.id in (
-                     select id from tasks where parent is null and state <> 'running'
-                     order by updated_at desc limit 8))
-                 order by t.state = 'running' desc, t.updated_at desc",
-                &[],
-            )
-            .await?;
+        let locked_t = is_locked("t");
+        let locked_h = is_locked("h");
+        let sql = format!(
+            "with shown as (
+                 select t.id,
+                     case when t.state = 'running' and not {locked_t}
+                         then 'waiting' else t.state end as state,
+                     t.title,
+                     (select count(*) from tasks h
+                         where h.parent = t.id and h.state = 'running' and {locked_h}) as helpers,
+                     extract(epoch from now() - t.updated_at)::bigint as age,
+                     t.updated_at
+                 from tasks t where t.parent is null
+             )
+             select id, state, title, helpers, age from shown
+             where state = 'running' or id in (
+                 select id from shown where state <> 'running'
+                 order by updated_at desc limit 8)
+             order by state = 'running' desc, updated_at desc"
+        );
+        let rows = self.db.query(&sql, &[]).await?;
         let mut text = String::new();
         for row in &rows {
             let (id, state, title): (i64, &str, &str) = (row.get(0), row.get(1), row.get(2));
@@ -1048,6 +1050,18 @@ impl History {
             output: row.get(2),
         })
     }
+}
+
+/// SQL predicate: a program currently holds the advisory lock of `alias.id`.
+fn is_locked(alias: &str) -> String {
+    format!(
+        "exists (
+             select 1 from pg_locks l
+             where l.locktype = 'advisory' and l.objsubid = 1 and l.granted
+                 and (l.classid::bigint << 32) | l.objid::bigint = {alias}.id
+                 and l.database = (select oid from pg_database
+                     where datname = current_database()))"
+    )
 }
 
 /// The newest task of the user, unless "/new" came after it.

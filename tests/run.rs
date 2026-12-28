@@ -1138,3 +1138,113 @@ async fn handles_sse_completed_without_trailing_newline() {
     );
     assert_eq!(fake.count(), 1);
 }
+
+#[tokio::test]
+async fn continue_rejects_sandbox_and_model() {
+    let place = Place::new().await;
+    let fake = serve(vec![answer("ok")]).await;
+    let first = tokio::process::Command::from(place.program(&fake, &["run", "first"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success());
+
+    let out = tokio::process::Command::from(
+        place.program(&fake, &["run", "--continue", "1", "--sandbox", "next"]),
+    )
+    .output()
+    .await
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--sandbox cannot be used with --continue")
+    );
+
+    let out = tokio::process::Command::from(place.program(
+        &fake,
+        &["run", "--continue", "1", "--model", "gpt-mini", "next"],
+    ))
+    .output()
+    .await
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--model cannot be used with --continue")
+    );
+}
+
+#[tokio::test]
+async fn stops_commands_when_postgres_dies_mid_run() {
+    let mut place = Place::new().await;
+    let fake = serve(vec![shell(
+        "1",
+        "sleep 60 & echo $! > bg; echo $$ > main; sleep 60",
+    )])
+    .await;
+    let mut run = place.program(&fake, &["run", "work"]).spawn().unwrap();
+    let bg = place.folder.path().join("bg");
+    let main = place.folder.path().join("main");
+    wait_for(|| bg.exists() && main.exists()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let bg_pid = std::fs::read_to_string(&bg).unwrap();
+    assert!(std::path::Path::new("/proc").join(bg_pid.trim()).exists());
+
+    // Kill PostgreSQL, then send SIGTERM to zosima run.
+    // Cleanup must still stop background commands even when DB updates fail.
+    place.stop_postgres();
+    let pid = run.id().to_string();
+    std::process::Command::new("kill")
+        .arg(&pid)
+        .status()
+        .unwrap();
+    let status = run.wait().unwrap();
+    assert!(!status.success());
+    assert!(
+        !std::path::Path::new("/proc").join(bg_pid.trim()).exists(),
+        "background process {bg_pid} survived"
+    );
+}
+
+#[tokio::test]
+async fn hanging_models_endpoint_does_not_stall_task() {
+    use tokio::io::AsyncWriteExt;
+    let place = Place::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (head, _) = receive(&mut socket).await;
+                if head.starts_with("GET") {
+                    // Accept /models and never answer.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                } else {
+                    let response = answer("Fast enough.");
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+    let fake = Fake {
+        url,
+        requests: Default::default(),
+    };
+    let start = std::time::Instant::now();
+    let out = tokio::process::Command::from(place.program(&fake, &["run", "hi"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Fast enough.\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "took {:?}",
+        start.elapsed()
+    );
+}

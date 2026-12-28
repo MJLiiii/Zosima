@@ -73,7 +73,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         running: Mutex::default(),
         inbox: Mutex::default(),
         shown: Mutex::default(),
-        daily: Some(setting("ZOSIMA_DAILY", "09:00")).filter(|time| time != "no"),
+        daily: parse_daily(&setting("ZOSIMA_DAILY", "09:00")),
         works: Mutex::default(),
     });
     let mut terminate = signal(SignalKind::terminate())?;
@@ -117,24 +117,33 @@ impl Service {
     /// Gets the messages. The commands work here at once, without PostgreSQL
     /// and without the model.
     async fn receive(self: &Arc<Self>) {
-        let mut failures = 0;
-        while let Err(error) = self.telegram.set_commands(&COMMANDS).await {
-            eprintln!("Telegram: {error:#}");
-            failures += 1;
-            sleep(wait_after(failures)).await;
-        }
-        self.report(|works| works.0 = true);
+        let mut commands_ok = match self.telegram.set_commands(&COMMANDS).await {
+            Ok(()) => {
+                self.report(|works| works.0 = true);
+                true
+            }
+            Err(error) => {
+                eprintln!("Telegram: {error:#}");
+                false
+            }
+        };
         let mut next = 0;
-        failures = 0;
+        let mut failures = 0;
         loop {
             // Telegram keeps the messages that are not in PostgreSQL yet.
             let unsaved = lock(&self.inbox).front().map(|(update, _)| *update);
             let first = unsaved.unwrap_or(next);
-            let wait = unsaved.is_none() && failures == 0;
+            let wait = unsaved.is_none() && failures == 0 && commands_ok;
             match self.telegram.updates(first, wait).await {
                 Ok(updates) => {
                     failures = 0;
                     self.report(|works| works.0 = true);
+                    if !commands_ok {
+                        commands_ok = true;
+                        if let Err(error) = self.telegram.set_commands(&COMMANDS).await {
+                            eprintln!("Telegram: {error:#}");
+                        }
+                    }
                     for incoming in updates {
                         if incoming.update < next {
                             continue;
@@ -548,7 +557,12 @@ impl Service {
 
         let folder = self.setup.home.display().to_string();
         history.start_due(&folder, &self.setup.model).await?;
-        history.plan_daily(self.daily.as_deref()).await?;
+        if let Err(error) = history.plan_daily(self.daily.as_deref()).await {
+            if is_database_down(&error) {
+                return Err(error);
+            }
+            eprintln!("daily look: {error:#}");
+        }
         // The tasks of the user come first.
         let ready = history.ready_tasks().await?;
         waiting.retain(|id| ready.iter().any(|task| task.id == *id));
@@ -590,31 +604,38 @@ impl Service {
             // In its own tokio task, so that a crash in one task stops only that one.
             let work = tokio::spawn(async move { worker.work(&task, &stop).await });
             if let Err(crash) = work.await {
-                service.pause(id, Some(&format!("{crash}"))).await;
+                service
+                    .pause(id, Some(&format!("{crash}")), Instant::now())
+                    .await;
             }
             lock(&service.running).remove(&id);
         });
     }
 
-    async fn work(&self, task: &Ready, stop: &Notify) {
+    async fn work(self: &Arc<Self>, task: &Ready, stop: &Notify) {
         let id = task.id;
-        let progress = Mutex::new(Progress::default());
+        let progress = Arc::new(Mutex::new(Progress::default()));
         let started = Instant::now();
-        let ended = Notify::new();
-        let run = async {
-            let result = tokio::select! {
-                result = self.run(task, &progress) => Some(result),
-                _ = stop.notified() => None,
-            };
-            ended.notify_one();
-            result
+        let ended = Arc::new(Notify::new());
+        let final_line = Arc::new(Mutex::new(None::<String>));
+        if !task.silent {
+            let service = self.clone();
+            let progress = progress.clone();
+            let ended = ended.clone();
+            let final_line = final_line.clone();
+            tokio::spawn(async move {
+                service.show(id, &progress, &ended, &final_line).await;
+            });
+        }
+        // Capture the stop timestamp inside the future so it is recorded before
+        // `select!` drops `self.run` (which may wait up to 5 s for a command ignoring TERM).
+        let (result, stopped_at) = tokio::select! {
+            result = self.run(task, &progress) => (Some(result), None),
+            at = async {
+                stop.notified().await;
+                Instant::now()
+            } => (None, Some(at)),
         };
-        let show = async {
-            if !task.silent {
-                self.show(id, &progress, &ended).await;
-            }
-        };
-        let (result, ()) = tokio::join!(run, show);
         let end = match result {
             Some(Ok(())) => "Done",
             Some(Err(error)) if is_database_down(&error) => {
@@ -623,27 +644,22 @@ impl Service {
             }
             Some(Err(error)) => {
                 eprintln!("task {id}: {error:#}");
-                self.pause(id, Some(&format!("{error:#}"))).await;
+                self.pause(id, Some(&format!("{error:#}")), Instant::now())
+                    .await;
                 "Stopped by a problem"
             }
             None => {
+                let at = stopped_at.unwrap_or_else(Instant::now);
                 stop_commands(id).await;
-                let text = format!("Task {id} is stopped.");
-                tokio::join!(self.pause(id, None), self.say(&text));
+                self.tell(format!("Task {id} is stopped."));
+                self.pause(id, None, at).await;
                 "Stopped"
             }
         };
-        let (message, steps) = {
-            let progress = lock(&progress);
-            (progress.message, progress.steps)
-        };
-        if let Some(message) = message {
-            let time = duration(started.elapsed());
-            let text = format!("{end}. Task {id}: {steps} steps, {time}");
-            if let Err(error) = self.telegram.edit(message, &text).await {
-                eprintln!("Telegram: {error:#}");
-            }
-        }
+        let steps = lock(&progress).steps;
+        let time = duration(started.elapsed());
+        *lock(&final_line) = Some(format!("{end}. Task {id}: {steps} steps, {time}"));
+        ended.notify_one();
     }
 
     async fn run(&self, ready: &Ready, progress: &Mutex<Progress>) -> Result<()> {
@@ -687,8 +703,7 @@ impl Service {
 
     /// Saves that the task does not run, however long PostgreSQL needs. Until
     /// then it counts as running, so that it does not start again.
-    async fn pause(&self, id: i64, problem: Option<&str>) {
-        let since = Instant::now();
+    async fn pause(&self, id: i64, problem: Option<&str>, since: Instant) {
         let save = async || {
             let history = self.setup.history().await?;
             history.mark(id, "waiting", since.elapsed()).await?;
@@ -708,10 +723,25 @@ impl Service {
         }
     }
 
-    /// Keeps one message per task up to date until the work has ended.
-    async fn show(&self, id: i64, progress: &Mutex<Progress>, ended: &Notify) {
+    /// Keeps one message per task up to date until the work has ended, then writes
+    /// the final line into it.
+    async fn show(
+        &self,
+        id: i64,
+        progress: &Mutex<Progress>,
+        ended: &Notify,
+        final_line: &Mutex<Option<String>>,
+    ) {
         let mut shown = String::new();
         loop {
+            let done = lock(final_line).clone();
+            if let Some(text) = done {
+                let message = lock(progress).message;
+                if let Some(message) = message {
+                    self.edit_final(message, &text).await;
+                }
+                return;
+            }
             let (message, text) = {
                 let progress = lock(progress);
                 (progress.message, progress.text(id))
@@ -737,9 +767,28 @@ impl Service {
             if let Err(error) = result {
                 eprintln!("Telegram: {error:#}");
             }
+            if lock(final_line).is_some() {
+                continue;
+            }
             tokio::select! {
                 _ = sleep(Duration::from_secs(3)) => {}
-                _ = ended.notified() => return,
+                _ = ended.notified() => {}
+            }
+        }
+    }
+
+    async fn edit_final(&self, message: i64, text: &str) {
+        for attempt in 1..=3 {
+            match self.telegram.edit(message, text).await {
+                Ok(()) => return,
+                Err(error) if error.is::<Refused>() => {
+                    eprintln!("Telegram: {error:#}");
+                    return;
+                }
+                Err(error) => eprintln!("Telegram: {error:#}"),
+            }
+            if attempt < 3 {
+                sleep(wait_after(attempt)).await;
             }
         }
     }
@@ -819,6 +868,34 @@ impl Service {
 async fn stop_commands(id: i64) {
     // It waits until they have ended.
     let _ = tokio::task::spawn_blocking(move || tools::stop_all(id)).await;
+}
+
+/// Validates `ZOSIMA_DAILY` (like "09:00", "09:00:00", or "no").
+/// Invalid values are logged and disable the daily look instead of halting tasks.
+fn parse_daily(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("no") || raw.is_empty() {
+        return None;
+    }
+    let valid = || -> Option<()> {
+        let mut parts = raw.split(':');
+        let hour: u8 = parts.next()?.parse().ok()?;
+        let minute: u8 = parts.next()?.parse().ok()?;
+        let second: u8 = match parts.next() {
+            Some(s) => s.parse().ok()?,
+            None => 0,
+        };
+        if parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        Some(())
+    };
+    if valid().is_some() {
+        Some(raw.to_string())
+    } else {
+        eprintln!("ZOSIMA_DAILY={raw:?} is not a time like 09:00; daily look is off");
+        None
+    }
 }
 
 /// "one,two" for people.

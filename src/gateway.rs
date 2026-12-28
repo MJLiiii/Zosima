@@ -72,7 +72,11 @@ impl Gateway {
     /// The names of all models that can be used.
     pub async fn models(&self) -> Result<Vec<String>> {
         let url = self.url.replace("/responses", "/models");
-        let request = self.http.get(url).bearer_auth(&self.key);
+        let request = self
+            .http
+            .get(url)
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_secs(5));
         let answer = request.send().await?.error_for_status()?.text().await?;
         let answer: Value = serde_json::from_str(&answer)?;
         let models = answer["data"].as_array().into_iter().flatten();

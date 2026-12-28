@@ -98,6 +98,13 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let message = args.collect::<Vec<_>>().join(" ");
     let message = Some(message.trim()).filter(|m| !m.is_empty());
 
+    if old_task.is_some() && sandbox {
+        bail!("--sandbox cannot be used with --continue; the task keeps its own sandbox setting");
+    }
+    if old_task.is_some() && model.is_some() {
+        bail!("--model cannot be used with --continue; the task keeps its own model");
+    }
+
     // Set by the shell tool. Then this is a helper.
     let parent = match std::env::var(PARENT) {
         Err(_) => None,
@@ -147,22 +154,27 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     // The agent uses its own connection all the time.
     let watcher = setup.history().await?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let result = tokio::select! {
         result = agent.run(&task, message, &show) => result,
         _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("stopped")),
         _ = terminate.recv() => Err(anyhow::anyhow!("stopped")),
+        _ = hangup.recv() => Err(anyhow::anyhow!("stopped")),
         _ = watcher.stop_requested(task.id) => Err(anyhow::anyhow!("stopped")),
     };
     match &result {
         Ok(answer) => println!("{answer}"),
         Err(_) => {
-            agent.history.set_state(&task, "waiting").await?;
-            agent.history.stop_helpers(task.id).await?;
             tools::stop_all(task.id);
+            if let Err(error) = agent.history.set_state(&task, "waiting").await {
+                eprintln!("task {}: {error:#}", task.id);
+            }
+            if let Err(error) = agent.history.stop_helpers(task.id).await {
+                eprintln!("task {}: {error:#}", task.id);
+            }
         }
     }
-    if watched {
-        let u = agent.history.usage(&task).await?;
+    if watched && let Ok(u) = agent.history.usage(&task).await {
         eprintln!(
             "\n[task {}; tokens: {} in, {} of them cached, {} out]\n\
              [continue with: zosima run --continue {} \"...\"]",
