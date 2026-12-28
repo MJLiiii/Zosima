@@ -18,6 +18,7 @@ struct Chat {
     sent: Vec<(i64, String, String)>,
     confirmed: i64,
     broken: bool,
+    fail_rich: u32,
     last: i64,
 }
 
@@ -125,6 +126,16 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
         "sendMessage" | "sendRichMessage" => {
             assert_eq!(json["chat_id"], USER);
             let rich = method == "sendRichMessage";
+            if rich {
+                let mut chat = chat.lock().unwrap();
+                if chat.fail_rich > 0 {
+                    chat.fail_rich -= 1;
+                    return (
+                        "502 Bad Gateway",
+                        json!({"ok": false, "description": "temporary glitch"}),
+                    );
+                }
+            }
             let text = if rich {
                 // What the user sees of it.
                 let text = json["rich_message"]["markdown"].as_str().unwrap();
@@ -156,6 +167,12 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
         | "sendAnimation" => {
             let field = method.strip_prefix("send").unwrap().to_lowercase();
             assert!(body.contains(&format!("name=\"{field}\"")), "{body}");
+            if method == "sendVoice" && body.contains("NO VOICE") {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "description": "Bad Request: VOICE_MESSAGES_FORBIDDEN"}),
+                );
+            }
             if method != "sendDocument" && body.contains("BAD MEDIA") || body.contains("BAD FILE") {
                 return (
                     "400 Bad Request",
@@ -713,10 +730,14 @@ async fn sends_files_and_long_answers() {
 async fn sends_media_as_what_it_is() {
     let world = World::new().await;
     let t = &world.telegram;
-    let files: [(&str, &[u8], &str); 8] = [
+    let files: [(&str, &[u8], &str); 10] = [
         ("a.png", b"\x89PNG\r\n\x1a\n", "(sendPhoto)"),
         ("a.gif", b"GIF89a", "(sendAnimation)"),
         ("a.ogg", b"OggS", "(sendVoice)"),
+        // Voice messages forbidden -> falls back to audio player.
+        ("novoice.ogg", b"OggS NO VOICE", "(sendAudio)"),
+        // Both voice and audio refused -> falls back to document.
+        ("badogg.ogg", b"OggS BAD MEDIA", "(sendDocument)"),
         ("a.mp3", b"ID3\x04", "(sendAudio)"),
         ("a.mp4", b"\0\0\0\x20ftypisom", "(sendVideo)"),
         ("a.pdf", b"%PDF-1.7", "(sendDocument)"),
@@ -730,10 +751,11 @@ async fn sends_media_as_what_it_is() {
     }
     let names = files.map(|file| file.0).join(" ");
     t.user(&format!(
-        "run: for f in {names}; do zosima send --file $f; done"
+        "run: for f in {names}; do zosima send --file $f; done; zosima send --file ."
     ));
     let (_, text) = t.gets("RESULT").await;
     assert_eq!(text.matches("not sent: Telegram refused it").count(), 1);
+    assert!(text.contains("is not a file"), "{text}");
     let chat = t.chat.lock().unwrap().sent.clone();
     let sent: Vec<_> = chat.iter().filter(|m| m.1.starts_with("(send")).collect();
     assert_eq!(sent.len(), files.len() - 1);
@@ -741,6 +763,30 @@ async fn sends_media_as_what_it_is() {
         assert_eq!(method, expected, "{name}");
         assert!(body.contains(&format!("filename=\"{name}\"")), "{body}");
     }
+}
+
+#[tokio::test]
+async fn file_is_not_uploaded_twice_when_text_fails() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.chat.lock().unwrap().fail_rich = 1;
+    t.user("run: echo PAYLOAD > once.txt; zosima send --file once.txt 'after glitch'");
+    t.gets("after glitch").await;
+    t.gets("RESULT").await;
+    let chat = t.chat.lock().unwrap().sent.clone();
+    let uploads: Vec<_> = chat.iter().filter(|m| m.1 == "(sendDocument)").collect();
+    assert_eq!(uploads.len(), 1, "{chat:#?}");
+    // Replying to the uploaded file message still reaches task 1.
+    let file_msg_id = uploads[0].0;
+    t.user("/new other");
+    t.gets("HEARD other").await;
+    t.write(
+        USER,
+        "about file",
+        json!({"reply_to_message": {"message_id": file_msg_id}}),
+    );
+    let (_, reply) = t.gets("about file").await;
+    assert!(reply.contains("[task 1 · "), "{reply}");
 }
 
 #[tokio::test]

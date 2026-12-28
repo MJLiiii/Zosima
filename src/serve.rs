@@ -48,7 +48,7 @@ struct Service {
     /// Messages of the user that are not in PostgreSQL yet, with their updates.
     inbox: Mutex<VecDeque<(i64, Received)>>,
     /// Messages that were sent directly: the task, and Telegram's number.
-    shown: Mutex<Vec<(i64, i64)>>,
+    shown: Mutex<VecDeque<(i64, i64)>>,
     /// The time of the daily look, like "09:00".
     daily: Option<String>,
     /// Whether Telegram and PostgreSQL work.
@@ -278,9 +278,15 @@ impl Service {
         for attempt in 1..=3 {
             match self.telegram.send(text, false).await {
                 Ok(_) => return,
+                Err(error) if error.is::<Refused>() => {
+                    eprintln!("Telegram: {error:#}");
+                    return;
+                }
                 Err(error) => eprintln!("Telegram: {error:#}"),
             }
-            sleep(wait_after(attempt)).await;
+            if attempt < 3 {
+                sleep(wait_after(attempt)).await;
+            }
         }
     }
 
@@ -348,8 +354,11 @@ impl Service {
         let all = self.all_models().await?;
         let mut found: Vec<&str> = Vec::new();
         for word in words.split(|c: char| c == ',' || c.is_whitespace()) {
-            // "neon" is in "x-neon" and in "x-neon-low", and means the first.
             let word = word.to_lowercase();
+            if word.is_empty() {
+                continue;
+            }
+            // "neon" is in "x-neon" and in "x-neon-low", and means the first.
             let names = all
                 .iter()
                 .filter(|name| name.to_lowercase().contains(&word));
@@ -359,7 +368,7 @@ impl Service {
                     all.join(", ")
                 );
             };
-            if !word.is_empty() && !found.contains(&name.as_str()) {
+            if !found.contains(&name.as_str()) {
                 found.push(name);
             }
         }
@@ -473,9 +482,12 @@ impl Service {
                 self.tell(format!("{task}new tasks: {}", order(models)));
             }
         }
-        let shown = std::mem::take(&mut *lock(&self.shown));
-        for (task, message) in shown {
+        loop {
+            let Some((task, message)) = lock(&self.shown).front().copied() else {
+                break;
+            };
             history.add_sent(task, message).await?;
+            lock(&self.shown).pop_front();
         }
 
         let running: Vec<i64> = lock(&self.running).keys().copied().collect();
@@ -666,7 +678,9 @@ impl Service {
                 }),
                 (Some(message), Some(text)) => {
                     let result = self.telegram.edit(message, &text).await;
-                    shown = text;
+                    if result.is_ok() || result.as_ref().is_err_and(|e| e.is::<Refused>()) {
+                        shown = text;
+                    }
                     result
                 }
                 (Some(_), None) => Ok(()),
@@ -709,24 +723,27 @@ impl Service {
             return Ok(());
         };
         for message in history.unsent().await? {
-            let result = match &message.file {
-                Some(file) => match self.telegram.send_file(Path::new(file)).await {
-                    Ok(number) if message.text.trim().is_empty() => Ok(vec![number]),
-                    // A text under a file cannot show Markdown.
-                    Ok(number) => self
-                        .telegram
-                        .send_markdown(&message.text)
-                        .await
-                        .map(|texts| {
-                            let mut numbers = vec![number];
-                            numbers.extend(texts);
-                            numbers
-                        }),
-                    Err(error) => Err(error),
-                },
-                None => self.telegram.send_markdown(&message.text).await,
-            };
-            match result {
+            if let Some(file) = &message.file {
+                match self.telegram.send_file(Path::new(file)).await {
+                    Ok(number) if message.text.trim().is_empty() => {
+                        history.sent(message.id, Ok(number)).await?;
+                        continue;
+                    }
+                    // Save the sent file before sending the text so a retry does not upload it twice.
+                    Ok(number) => {
+                        history.file_sent(message.id, message.task, number).await?;
+                    }
+                    Err(error) => match error.downcast_ref::<Refused>() {
+                        Some(refused) => {
+                            eprintln!("message {}: {refused}", message.id);
+                            history.sent(message.id, Err(refused.to_string())).await?;
+                            continue;
+                        }
+                        None => bail!(error),
+                    },
+                }
+            }
+            match self.telegram.send_markdown(&message.text).await {
                 Ok(numbers) => {
                     let (last, others) = numbers.split_last().context("nothing was sent")?;
                     history.sent(message.id, Ok(*last)).await?;

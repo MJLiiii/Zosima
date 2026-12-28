@@ -186,7 +186,7 @@ impl Telegram {
     /// Sends Markdown. If Telegram refuses it, the user gets it as it is written.
     pub async fn send_markdown(&self, text: &str) -> Result<Vec<i64>> {
         let markdown = markdown(text);
-        if markdown.chars().count() <= MAX_MARKDOWN {
+        if !markdown.is_empty() && markdown.encode_utf16().count() <= MAX_MARKDOWN {
             let arguments = json!({
                 "chat_id": self.user()?,
                 "rich_message": { "markdown": markdown },
@@ -226,29 +226,50 @@ impl Telegram {
     }
 
     /// Sends a file in the way that Telegram shows best. If Telegram refuses that,
-    /// the user gets it as a document.
+    /// tries simpler ways down to a normal document.
     pub async fn send_file(&self, path: &Path) -> Result<i64> {
-        let size = std::fs::metadata(path)
-            .map_err(|error| unreadable(path, error))?
-            .len();
+        let meta = std::fs::metadata(path).map_err(|error| unreadable(path, error))?;
+        if !meta.is_file() {
+            bail!(Refused(format!("{}: not a regular file", path.display())));
+        }
+        let size = meta.len();
         if size > MAX_FILE {
             bail!(Refused("the file is larger than 50 MB".into()));
         }
-        // The upload reports a file that cannot be read.
-        let (method, field) = upload_method(media_type(path).unwrap_or_default(), size);
-        match self.upload(path, method, field).await {
-            Err(error) if method != "sendDocument" && error.is::<Refused>() => {
-                eprintln!("sent as a document: {error:#}");
-                self.upload(path, "sendDocument", "document").await
+        let methods = upload_methods(media_type(path).unwrap_or_default(), size);
+        let content = std::fs::read(path).map_err(|error| unreadable(path, error))?;
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut iter = methods.iter().peekable();
+        while let Some(&(method, field)) = iter.next() {
+            let bytes = if iter.peek().is_some() {
+                content.clone()
+            } else {
+                return self.upload(&name, content, method, field).await;
+            };
+            match self.upload(&name, bytes, method, field).await {
+                Ok(id) => return Ok(id),
+                Err(error) if error.is::<Refused>() => {
+                    let next = iter.peek().map_or("sendDocument", |(m, _)| *m);
+                    eprintln!("{method} refused, trying {next}: {error:#}");
+                }
+                Err(error) => return Err(error),
             }
-            result => result,
         }
+        unreachable!("upload_methods is never empty")
     }
 
-    async fn upload(&self, path: &Path, method: &str, field: &'static str) -> Result<i64> {
-        let content = std::fs::read(path).map_err(|error| unreadable(path, error))?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let part = Part::bytes(content).file_name(name.into_owned());
+    async fn upload(
+        &self,
+        name: &str,
+        content: Vec<u8>,
+        method: &str,
+        field: &'static str,
+    ) -> Result<i64> {
+        let part = Part::bytes(content).file_name(name.to_string());
         let form = Form::new()
             .text("chat_id", self.user()?.to_string())
             .part(field, part);
@@ -279,15 +300,25 @@ fn unreadable(path: &Path, error: std::io::Error) -> Refused {
     Refused(format!("{}: {error}", path.display()))
 }
 
-/// The method that sends this type of file, and its field for the file.
-fn upload_method(kind: Option<&str>, size: u64) -> (&'static str, &'static str) {
+/// The methods to try for this type of file, from richest to plain document.
+fn upload_methods(kind: Option<&str>, size: u64) -> &'static [(&'static str, &'static str)] {
     match kind.unwrap_or_default() {
-        "image/gif" => ("sendAnimation", "animation"),
-        kind if kind.starts_with("image/") && size <= MAX_PHOTO => ("sendPhoto", "photo"),
-        "audio/ogg" => ("sendVoice", "voice"),
-        kind if kind.starts_with("audio/") => ("sendAudio", "audio"),
-        kind if kind.starts_with("video/") => ("sendVideo", "video"),
-        _ => ("sendDocument", "document"),
+        "image/gif" => &[("sendAnimation", "animation"), ("sendDocument", "document")],
+        kind if kind.starts_with("image/") && size <= MAX_PHOTO => {
+            &[("sendPhoto", "photo"), ("sendDocument", "document")]
+        }
+        "audio/ogg" => &[
+            ("sendVoice", "voice"),
+            ("sendAudio", "audio"),
+            ("sendDocument", "document"),
+        ],
+        kind if kind.starts_with("audio/") => {
+            &[("sendAudio", "audio"), ("sendDocument", "document")]
+        }
+        kind if kind.starts_with("video/") => {
+            &[("sendVideo", "video"), ("sendDocument", "document")]
+        }
+        _ => &[("sendDocument", "document")],
     }
 }
 
@@ -316,18 +347,25 @@ async fn answer(request: reqwest::RequestBuilder) -> Result<Value> {
 /// `$5 and $6` as a formula, and joins lines. It also refuses pictures from the web.
 fn markdown(text: &str) -> String {
     let mut out = String::new();
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(u8, usize)> = None;
     for line in text.trim().lines() {
         let start = line.trim();
-        let mark = &start[..start.len() - start.trim_start_matches(['`', '~']).len()];
-        if let Some(open) = fence {
+        let mark = fence_mark(start);
+        if let Some((ch, len)) = fence {
             out.push_str(line);
-            if start == mark && mark.starts_with(open) {
+            if let Some((mch, mlen)) = mark
+                && mch == ch
+                && mlen >= len
+                && start.len() == mlen
+            {
                 fence = None;
             }
-        } else if mark.len() >= 3 && !start[mark.len()..].contains('`') {
+        } else if let Some((ch, len)) = mark
+            && len >= 3
+            && (ch == b'~' || !start[len..].contains('`'))
+        {
             out.push_str(line);
-            fence = Some(mark);
+            fence = Some((ch, len));
         } else if !start.is_empty() {
             escape(line, &mut out);
             // Keeps the end of the line.
@@ -338,6 +376,16 @@ fn markdown(text: &str) -> String {
     out
 }
 
+/// A leading run of `` ` `` or `~` characters of a single kind.
+fn fence_mark(start: &str) -> Option<(u8, usize)> {
+    let first = *start.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = start.bytes().take_while(|&b| b == first).count();
+    Some((first, len))
+}
+
 /// Escapes one line, but not the code in it.
 fn escape(line: &str, out: &mut String) {
     let mut rest = line;
@@ -345,7 +393,7 @@ fn escape(line: &str, out: &mut String) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         let mut length = 1;
-        let escaped = out.ends_with('\\');
+        let escaped = out.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
         match rest.as_bytes()[0] {
             b'`' if !escaped => {
                 length = rest.len() - rest.trim_start_matches('`').len();
@@ -358,7 +406,7 @@ fn escape(line: &str, out: &mut String) {
                 }
                 out.push_str(&rest[..length]);
             }
-            b'<' if rest.starts_with("<br>") => out.push('<'),
+            b'<' if !escaped && rest.starts_with("<br>") => out.push('<'),
             b'<' => {
                 if escaped {
                     out.pop();
@@ -367,7 +415,7 @@ fn escape(line: &str, out: &mut String) {
             }
             b'$' if !escaped => out.push_str("\\$"),
             // A picture becomes a link.
-            b'!' if rest.starts_with("![") => {}
+            b'!' if !escaped && rest.starts_with("![") => {}
             _ => out.push_str(&rest[..1]),
         }
         rest = &rest[length..];
@@ -424,6 +472,18 @@ mod tests {
                 "````\n```\n<a>\n````\n&lt;b>  \n",
             ),
             ("```inline``` <é>", "```inline``` &lt;é>  \n"),
+            // Mixed backticks and tildes are not a fence.
+            ("``~ <a>\n<b>", "``~ &lt;a>  \n&lt;b>  \n"),
+            // Tilde fences allow backticks in the info string and ignore backtick closers.
+            (
+                "~~~ `tag`\n```\n<a>\n~~~~\n<b>",
+                "~~~ `tag`\n```\n<a>\n~~~~\n&lt;b>  \n",
+            ),
+            // Even backslashes escape the backslash itself, not what follows.
+            (
+                r"\\$5 \\<a> \![c](d) \<br>",
+                concat!(r"\\\$5 \\&lt;a> \![c](d) &lt;br>  ", "\n"),
+            ),
         ] {
             assert_eq!(markdown(text), expected);
         }
@@ -475,21 +535,29 @@ mod tests {
     #[test]
     fn chooses_how_to_send_a_file() {
         for (kind, size, expected) in [
-            ("image/png", MAX_PHOTO, "sendPhoto"),
-            ("image/jpeg", 1, "sendPhoto"),
-            ("image/webp", 1, "sendPhoto"),
-            ("image/png", MAX_PHOTO + 1, "sendDocument"),
-            ("image/gif", MAX_PHOTO + 1, "sendAnimation"),
-            ("audio/ogg", 1, "sendVoice"),
-            ("audio/mpeg", 1, "sendAudio"),
-            ("audio/mp4", 1, "sendAudio"),
-            ("video/mp4", MAX_FILE, "sendVideo"),
-            ("video/webm", 1, "sendVideo"),
-            ("application/pdf", 1, "sendDocument"),
+            ("image/png", MAX_PHOTO, &["sendPhoto", "sendDocument"][..]),
+            ("image/jpeg", 1, &["sendPhoto", "sendDocument"]),
+            ("image/webp", 1, &["sendPhoto", "sendDocument"]),
+            ("image/png", MAX_PHOTO + 1, &["sendDocument"]),
+            (
+                "image/gif",
+                MAX_PHOTO + 1,
+                &["sendAnimation", "sendDocument"],
+            ),
+            ("audio/ogg", 1, &["sendVoice", "sendAudio", "sendDocument"]),
+            ("audio/mpeg", 1, &["sendAudio", "sendDocument"]),
+            ("audio/mp4", 1, &["sendAudio", "sendDocument"]),
+            ("video/mp4", MAX_FILE, &["sendVideo", "sendDocument"]),
+            ("video/webm", 1, &["sendVideo", "sendDocument"]),
+            ("application/pdf", 1, &["sendDocument"]),
         ] {
-            assert_eq!(upload_method(Some(kind), size).0, expected, "{kind}");
+            let names: Vec<&str> = upload_methods(Some(kind), size)
+                .iter()
+                .map(|(m, _)| *m)
+                .collect();
+            assert_eq!(names, expected, "{kind}");
         }
-        assert_eq!(upload_method(None, 1).0, "sendDocument");
+        assert_eq!(upload_methods(None, 1)[0].0, "sendDocument");
     }
 
     #[test]

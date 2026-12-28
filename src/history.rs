@@ -653,6 +653,25 @@ impl History {
             .collect())
     }
 
+    /// Marks the file part of an unsent message as already delivered so retries only send its text.
+    pub async fn file_sent(&mut self, id: i64, task: Option<i64>, telegram_id: i64) -> Result<()> {
+        let change = self.db.transaction().await?;
+        change
+            .execute("update messages set file = null where id = $1", &[&id])
+            .await?;
+        if let Some(task) = task {
+            change
+                .execute(
+                    "insert into messages (task_id, from_user, text, telegram_id, done)
+                     values ($1, false, '', $2, true)",
+                    &[&task, &telegram_id],
+                )
+                .await?;
+        }
+        change.commit().await?;
+        Ok(())
+    }
+
     pub async fn sent(&self, id: i64, result: Result<i64, String>) -> Result<()> {
         let (telegram_id, error) = match result {
             Ok(telegram_id) => (Some(telegram_id), None),
