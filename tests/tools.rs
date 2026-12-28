@@ -262,6 +262,130 @@ async fn read_limits_the_size_of_media() {
 }
 
 #[tokio::test]
+async fn shell_rejects_zero_timeout() {
+    let folder = tempfile::tempdir().unwrap();
+    let out = run(
+        folder.path(),
+        "shell",
+        json!({"command": "echo hi", "timeout_seconds": 0}),
+    )
+    .await;
+    assert!(!out.ok && out.text.contains("at least 1"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn shell_shortens_multibyte_utf8_cleanly() {
+    let folder = tempfile::tempdir().unwrap();
+    // Odd ASCII prefix plus multi-byte characters so byte cuts fall inside characters.
+    let out = shell(
+        folder.path(),
+        "printf 'a'; printf 'é中🦀%.0s' $(seq 1 5000)",
+    )
+    .await;
+    assert!(out.ok, "{}", out.text);
+    assert!(out.text.contains("bytes left out"), "{}", out.text);
+    assert!(!out.text.contains('\u{FFFD}'), "corrupted UTF-8 in output");
+    assert!(out.text.ends_with("é中🦀"));
+}
+
+#[tokio::test]
+async fn read_handles_edge_cases_and_large_files() {
+    let folder = tempfile::tempdir().unwrap();
+
+    // Empty file.
+    std::fs::write(folder.path().join("empty"), "").unwrap();
+    let out = run(folder.path(), "read", json!({"path": "empty"})).await;
+    assert!(out.ok && out.text == "[the file is empty]", "{}", out.text);
+    assert!(
+        !run(
+            folder.path(),
+            "read",
+            json!({"path": "empty", "first_line": 2})
+        )
+        .await
+        .ok
+    );
+
+    // Single line without trailing newline.
+    std::fs::write(folder.path().join("one"), "hello").unwrap();
+    let out = run(folder.path(), "read", json!({"path": "one"})).await;
+    assert!(out.ok && out.text == "hello", "{}", out.text);
+    assert!(
+        !run(
+            folder.path(),
+            "read",
+            json!({"path": "one", "first_line": 2})
+        )
+        .await
+        .ok
+    );
+
+    // Very long single text line vs binary data without newlines.
+    std::fs::write(folder.path().join("wide"), "a".repeat(40_000)).unwrap();
+    let out = run(folder.path(), "read", json!({"path": "wide"})).await;
+    assert!(!out.ok && out.text.contains("too long"), "{}", out.text);
+
+    let mut binary = vec![0xffu8; 40_000];
+    binary[0] = b'a';
+    std::fs::write(folder.path().join("bin"), &binary).unwrap();
+    let out = run(folder.path(), "read", json!({"path": "bin"})).await;
+    assert!(
+        !out.ok && out.text.contains("not a text file"),
+        "{}",
+        out.text
+    );
+
+    // Large text file (> 10 MB) streams without loading all of it into memory.
+    let line = "0123456789abcdef0123456789abcdef\n";
+    let huge_path = folder.path().join("huge");
+    {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&huge_path).unwrap());
+        for _ in 0..350_000 {
+            f.write_all(line.as_bytes()).unwrap();
+        }
+    }
+    let out = run(folder.path(), "read", json!({"path": "huge"})).await;
+    assert!(
+        out.ok && out.text.contains("continue with first_line "),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("lines in total"), "{}", out.text);
+
+    // Non-regular files are rejected immediately instead of reading forever.
+    if Path::new("/dev/zero").exists() {
+        let out = run(folder.path(), "read", json!({"path": "/dev/zero"})).await;
+        assert!(
+            !out.ok && out.text.contains("not a regular file"),
+            "{}",
+            out.text
+        );
+    }
+
+    // `edit` refuses oversized files instead of loading them into memory.
+    let big_edit = folder.path().join("big_edit");
+    std::fs::write(&big_edit, "x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&big_edit)
+        .unwrap()
+        .set_len(20_000_001)
+        .unwrap();
+    let out = run(
+        folder.path(),
+        "edit",
+        json!({"path": "big_edit", "old_text": "x", "new_text": "y"}),
+    )
+    .await;
+    assert!(
+        !out.ok && out.text.contains("larger than 20 MB"),
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test]
 async fn edit_changes_one_exact_place() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("deep/er/f");

@@ -7,7 +7,8 @@ use rustix::process::{
     Pid, Signal, WaitOptions, getgid, getuid, kill_process_group, test_kill_process_group, waitpid,
 };
 use serde_json::{Value, json};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,6 +22,10 @@ const MAX_OUTPUT: usize = 30_000;
 const MAX_IMAGE: u64 = 10_000_000;
 /// For audio, video and PDF.
 const MAX_FILE: u64 = 20_000_000;
+/// Largest text file that `edit` loads into memory.
+const MAX_EDIT: u64 = 20_000_000;
+/// Largest text file for which `read` counts all remaining lines after shortening.
+const MAX_LINE_COUNT_BYTES: u64 = 10_000_000;
 const DEFAULT_TIMEOUT: u64 = 120;
 /// Counts the commands of this process, for their names.
 static COMMANDS: AtomicU32 = AtomicU32::new(0);
@@ -245,6 +250,9 @@ impl Tools {
     async fn shell(&self, args: &Value) -> Result<Output> {
         let command = text(args, "command")?;
         let timeout = whole_number(args, "timeout_seconds")?.unwrap_or(DEFAULT_TIMEOUT);
+        if timeout == 0 {
+            bail!("timeout_seconds must be at least 1");
+        }
 
         // Output goes to a file and not a pipe. A process that the command leaves
         // running then cannot keep us waiting, and can still write.
@@ -477,6 +485,18 @@ impl Tools {
                 path.display()
             );
         }
+        let meta =
+            std::fs::metadata(&real).with_context(|| format!("cannot read {}", path.display()))?;
+        if !meta.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        if meta.len() > MAX_EDIT {
+            bail!(
+                "{} is larger than {} MB; edit it with shell instead",
+                path.display(),
+                MAX_EDIT / 1_000_000
+            );
+        }
         let content = read_text(&real)?;
         match content.matches(old).count() {
             1 => {}
@@ -574,34 +594,138 @@ pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
 }
 
 /// A text from line `first`, or the file itself if it is an image or similar.
+/// Streams text files so that a large file cannot exhaust the service's memory.
 fn read_file(path: &Path, first: u64) -> Result<Output> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_file() && !meta.file_type().is_fifo() {
+        bail!("{} is not a regular file", path.display());
+    }
     if let Some(kind) = media_type(path)? {
         return read_media(path, kind);
     }
 
-    let content = read_text(path)?;
-    let total = content.lines().count() as u64;
-    if first > total.max(1) {
-        bail!("the file has only {total} lines");
-    }
-    let mut result = String::new();
-    let lines = content.split_inclusive('\n').skip(first as usize - 1);
-    for (line_number, line) in (first..).zip(lines) {
-        if result.len() + line.len() > MAX_OUTPUT {
-            if result.is_empty() {
-                bail!("line {line_number} is too long to show; use shell, for example `cut -c`");
-            }
-            result += &format!(
-                "[shortened: {total} lines in total, continue with first_line {line_number}]"
-            );
+    let file =
+        std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = BufReader::new(file);
+    let mut line_number: u64 = 1;
+    let mut result = Vec::new();
+    let mut current_line = Vec::new();
+    let mut shortened_at: Option<u64> = None;
+    let mut bytes_read: u64 = 0;
+    let mut last_byte: Option<u8> = None;
+    let mut checked_start = false;
+    let mut counted_all = true;
+
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        if chunk.is_empty() {
             break;
         }
-        result += line;
+        if !checked_start {
+            checked_start = true;
+            // Catch binary files right away, even when skipping to a later line.
+            if std::str::from_utf8(trim_utf8_end(chunk)).is_err() {
+                bail!("{} is not a text file", path.display());
+            }
+        }
+        let mut pos = 0;
+        while pos < chunk.len() {
+            if shortened_at.is_some() {
+                let rest = &chunk[pos..];
+                line_number += rest.iter().filter(|&&b| b == b'\n').count() as u64;
+                last_byte = rest.last().copied();
+                bytes_read += rest.len() as u64;
+                break;
+            }
+            let rest = &chunk[pos..];
+            if line_number < first {
+                if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                    line_number += 1;
+                    last_byte = Some(b'\n');
+                    bytes_read += (nl + 1) as u64;
+                    pos += nl + 1;
+                } else {
+                    last_byte = rest.last().copied();
+                    bytes_read += rest.len() as u64;
+                    pos = chunk.len();
+                }
+                continue;
+            }
+            let nl = rest.iter().position(|&b| b == b'\n');
+            let end = nl.map_or(rest.len(), |i| i + 1);
+            let piece = &rest[..end];
+            let remaining = MAX_OUTPUT - result.len();
+            if current_line.len() + piece.len() > remaining {
+                // Take just enough to verify UTF-8 so a huge binary line reports
+                // "not a text file" instead of "line too long".
+                let take = (remaining - current_line.len() + 1).min(piece.len());
+                current_line.extend_from_slice(&piece[..take]);
+                if std::str::from_utf8(trim_utf8_end(&current_line)).is_err() {
+                    bail!("{} is not a text file", path.display());
+                }
+                if result.is_empty() {
+                    bail!(
+                        "line {line_number} is too long to show; use shell, for example `cut -c`"
+                    );
+                }
+                shortened_at = Some(line_number);
+                continue;
+            }
+            current_line.extend_from_slice(piece);
+            last_byte = piece.last().copied();
+            bytes_read += piece.len() as u64;
+            pos += piece.len();
+            if nl.is_some() {
+                if std::str::from_utf8(&current_line).is_err() {
+                    bail!("{} is not a text file", path.display());
+                }
+                result.extend_from_slice(&current_line);
+                current_line.clear();
+                line_number += 1;
+            }
+        }
+        let consumed = chunk.len();
+        reader.consume(consumed);
+        if shortened_at.is_some()
+            && (size > MAX_LINE_COUNT_BYTES || bytes_read > MAX_LINE_COUNT_BYTES)
+        {
+            counted_all = false;
+            break;
+        }
     }
-    if result.is_empty() {
-        result = "[the file is empty]".into();
+
+    if shortened_at.is_none() && !current_line.is_empty() {
+        if std::str::from_utf8(&current_line).is_err() {
+            bail!("{} is not a text file", path.display());
+        }
+        result.extend_from_slice(&current_line);
     }
-    Ok(Output::text(true, result))
+
+    let total = match last_byte {
+        None => 0,
+        Some(b'\n') => line_number - 1,
+        Some(_) => line_number,
+    };
+    let mut text = String::from_utf8(result)
+        .ok()
+        .with_context(|| format!("{} is not a text file", path.display()))?;
+    if let Some(next) = shortened_at {
+        if counted_all {
+            text +=
+                &format!("[shortened: {total} lines in total, continue with first_line {next}]");
+        } else {
+            text += &format!("[shortened: continue with first_line {next}]");
+        }
+    } else if first > total.max(1) {
+        bail!("the file has only {total} lines");
+    } else if text.is_empty() {
+        text = "[the file is empty]".into();
+    }
+    Ok(Output::text(true, text))
 }
 
 /// The file itself, for the model.
@@ -640,10 +764,56 @@ fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
 }
 
 fn read_text(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_EDIT + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_EDIT {
+        bail!(
+            "{} is larger than {} MB; edit it with shell instead",
+            path.display(),
+            MAX_EDIT / 1_000_000
+        );
+    }
     String::from_utf8(bytes)
         .ok()
         .with_context(|| format!("{} is not a text file", path.display()))
+}
+
+/// Drops an incomplete multi-byte UTF-8 sequence at the end of a slice.
+fn trim_utf8_end(bytes: &[u8]) -> &[u8] {
+    let tail = bytes.len().saturating_sub(3);
+    for i in (tail..bytes.len()).rev() {
+        let b = bytes[i];
+        if b & 0xC0 == 0x80 {
+            continue;
+        }
+        let expected = match b {
+            0x00..=0x7F => 1,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return bytes,
+        };
+        return if bytes.len() - i < expected {
+            &bytes[..i]
+        } else {
+            bytes
+        };
+    }
+    bytes
+}
+
+/// Drops leading UTF-8 continuation bytes after slicing into the middle of text.
+fn trim_utf8_start(bytes: &[u8]) -> &[u8] {
+    let skip = bytes
+        .iter()
+        .take(3)
+        .take_while(|&&b| b & 0xC0 == 0x80)
+        .count();
+    &bytes[skip..]
 }
 
 /// The output of a command: all of it, or its start and end. Reads no more than
@@ -661,13 +831,15 @@ fn shorten(path: &Path) -> Result<(String, bool)> {
     let mut end = Vec::new();
     file.seek(SeekFrom::Start(size - last))?;
     file.take(last).read_to_end(&mut end)?;
+    let start = trim_utf8_end(&start);
+    let end = trim_utf8_start(&end);
+    let omitted = size.saturating_sub(start.len() as u64 + end.len() as u64);
     Ok((
         format!(
-            "{}\n[... {} bytes left out; full output: {} ...]\n{}",
-            String::from_utf8_lossy(&start),
-            size - first - last,
+            "{}\n[... {omitted} bytes left out; full output: {} ...]\n{}",
+            String::from_utf8_lossy(start),
             path.display(),
-            String::from_utf8_lossy(&end)
+            String::from_utf8_lossy(end)
         ),
         true,
     ))
