@@ -228,6 +228,9 @@ impl Agent {
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if of_type("function_call").next().is_none() {
+                if !self.history.is_running(task).await? {
+                    bail!("stopped");
+                }
                 if self
                     .history
                     .finish(task, &text, self.report.as_ref())
@@ -274,6 +277,9 @@ impl Agent {
                         Err(error) => Output::text(false, format!("Error: {error:#}")),
                     }
                 };
+                if !self.history.is_running(task).await? {
+                    bail!("stopped");
+                }
                 on(Event::ToolEnd {
                     ok: output.ok,
                     output: &output.text,

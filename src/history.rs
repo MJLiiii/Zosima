@@ -68,6 +68,17 @@ pub struct Ready {
     pub silent: bool,
 }
 
+/// What `/stop NUMBER` found in PostgreSQL when the task was not running in the service.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// Running in another process (such as `zosima run`), now marked waiting.
+    Running,
+    /// Queued for a free slot in the service, now marked waiting before starting.
+    Queued,
+    /// Neither running nor queued.
+    Idle,
+}
+
 /// A planned wake-up.
 pub struct Wake {
     pub id: i64,
@@ -605,6 +616,35 @@ impl History {
         Ok(())
     }
 
+    /// Stops a task that is not currently tracked by the service: either running
+    /// in another process (`zosima run`), queued for a free slot, or idle. Always
+    /// signals any running helpers of the task to stop.
+    pub async fn stop_task(&self, id: i64) -> Result<StopOutcome> {
+        let sql = format!(
+            "select t.state, {} from tasks t where t.id = $1",
+            is_locked("t")
+        );
+        let Some(row) = self.db.query_opt(&sql, &[&id]).await? else {
+            return Ok(StopOutcome::Idle);
+        };
+        let state: String = row.get(0);
+        let locked: bool = row.get(1);
+        self.stop_helpers(id).await?;
+        if state == "running" && locked {
+            self.mark(id, "waiting", Duration::ZERO).await?;
+            return Ok(StopOutcome::Running);
+        }
+        if self.ready_tasks().await?.iter().any(|t| t.id == id) {
+            self.mark(id, "waiting", Duration::ZERO).await?;
+            return Ok(StopOutcome::Queued);
+        }
+        if state == "running" {
+            self.mark(id, "waiting", Duration::ZERO).await?;
+            return Ok(StopOutcome::Running);
+        }
+        Ok(StopOutcome::Idle)
+    }
+
     /// Leaves a message or file for the user. The service sends it. A plain answer
     /// would not reach a task that Zosima started, so the message says how.
     pub async fn send(&self, task: Option<i64>, text: &str, file: Option<&str>) -> Result<i64> {
@@ -705,7 +745,8 @@ impl History {
         self.db
             .execute(
                 "insert into messages (task_id, from_user, text, telegram_id, done)
-                 values ($1, false, '', $2, true)",
+                 select $1, false, '', $2, true
+                 where exists (select 1 from tasks where id = $1)",
                 &[&task, &telegram_id],
             )
             .await?;

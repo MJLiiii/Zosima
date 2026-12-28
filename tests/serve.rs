@@ -1255,3 +1255,136 @@ async fn slow_or_flaky_download_does_not_block_stop_and_preserves_order() {
         "transient failure blamed 20 MB limit: {broken_part}"
     );
 }
+
+#[tokio::test]
+async fn model_preserves_order_behind_slow_download() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("first");
+    t.gets("HEARD first").await;
+
+    // Queue a slow file download (5 s), followed by /new and /model Mini.
+    // /model must wait behind /new so it applies to task 2, not task 1.
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_SLOW", "file_name": "slow.txt"}, "caption": "file-for-1"}),
+    );
+    wait_for(|| t.chat.lock().unwrap().slow_downloading).await;
+    t.user("/new second");
+    t.user("/model Mini");
+
+    t.gets("HEARD second").await;
+    t.gets("Task 2 and new tasks: x-mini").await;
+    let models = world
+        .place
+        .sql("zosima", "select id || '|' || model from tasks order by id")
+        .await
+        .unwrap();
+    assert_eq!(models, ["1|deepseek-flash", "2|x-mini"]);
+}
+
+#[tokio::test]
+async fn stop_stops_external_run_and_helpers() {
+    let world = World::new().await;
+    let t = &world.telegram;
+
+    let mut ext = world
+        .command(&[
+            "run",
+            "run: zosima run 'run: echo $$ > helper; sleep 60' & echo $$ > ext; sleep 60",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(|| world.path("ext").exists() && world.path("helper").exists()).await;
+
+    t.user("/stop 1");
+    t.gets("Stopping task 1.").await;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = ext.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "ext did not exit"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    world.is_state(1, "waiting").await;
+    world.is_state(2, "waiting").await;
+}
+
+#[tokio::test]
+async fn stop_during_postgres_outage_keeps_paused_task_stopped() {
+    let mut world = World::new().await;
+    world
+        .telegram
+        .user("run: touch s1; while [ ! -e go ]; do sleep 0.1; done");
+    wait_for(|| world.path("s1").exists()).await;
+
+    world.place.stop_postgres();
+    world
+        .telegram
+        .gets("PostgreSQL does not work, so all tasks pause")
+        .await;
+    // Release the command so task 1 fails on PostgreSQL and exits `running` as Paused.
+    std::fs::write(world.path("go"), "").unwrap();
+    world.telegram.gets("Paused. Task 1").await;
+
+    // Plain /stop explains PostgreSQL does not answer instead of saying "No task is running."
+    world.telegram.user("/stop");
+    world
+        .telegram
+        .gets("PostgreSQL does not answer, so I do not know which tasks are paused.")
+        .await;
+
+    // /stop 1 queues the stop until PostgreSQL returns.
+    world.telegram.user("/stop 1");
+    world
+        .telegram
+        .gets("PostgreSQL does not answer. Commands of task 1 are stopped")
+        .await;
+
+    world.place.start_postgres();
+    world.telegram.gets("PostgreSQL is back").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.state(1).await, "waiting");
+}
+
+#[tokio::test]
+async fn reply_to_direct_notification_routes_to_task_and_unknown_reply_stop_is_safe() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("run: touch u1; sleep 60");
+    wait_for(|| world.path("u1").exists()).await;
+    t.user("/stop");
+    let (stopped_msg, _) = t.gets("Task 1 is stopped.").await;
+    world.is_state(1, "waiting").await;
+
+    t.user("/new run: touch u2; while [ ! -e go2 ]; do sleep 0.1; done");
+    wait_for(|| world.path("u2").exists()).await;
+
+    // Replying to an unknown message with /stop must not stop the unrelated running task 2.
+    t.write(
+        USER,
+        "/stop",
+        json!({"reply_to_message": {"message_id": 999_999}}),
+    );
+    t.gets("I cannot find the task of that message. Use /stop NUMBER.")
+        .await;
+    assert_eq!(world.state(2).await, "running");
+
+    // Replying to "Task 1 is stopped." routes to task 1, not newer task 2.
+    t.write(
+        USER,
+        "resume one",
+        json!({"reply_to_message": {"message_id": stopped_msg}}),
+    );
+    let (_, reply) = t.gets("resume one").await;
+    assert!(reply.contains("[task 1 · "), "{reply}");
+
+    std::fs::write(world.path("go2"), "").unwrap();
+    world.is_state(2, "finished").await;
+}
