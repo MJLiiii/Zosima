@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use zosima::Event;
-use zosima::agent::Agent;
+use zosima::agent::{Agent, ContextLimits};
 use zosima::gateway::{Gateway, read_key};
 use zosima::history::{History, Report, Task};
 use zosima::tools::{self, Tools};
@@ -44,7 +44,9 @@ Settings, as environment variables:
                     task when one does not work
   ZOSIMA_DAILY      When Zosima looks at the machine by itself. Default: 09:00
                     With no, it does not
-  ZOSIMA_CONTEXT    The longest conversation of the model, in tokens. Default: 1000000
+  ZOSIMA_CONTEXT    The longest conversation, in tokens. Default: 1000000
+                    With prefix=limit (1000000,deepseek=128000), models that
+                    start with that prefix get their own limit
   ZOSIMA_GATEWAY    Default: http://127.0.0.1:8317/v1
   ZOSIMA_DATABASE   Default: host=/run/postgresql user=zosima dbname=zosima
 
@@ -178,7 +180,7 @@ struct Setup {
     model: String,
     gateway: String,
     database: String,
-    max_context: i64,
+    max_context: ContextLimits,
 }
 
 impl Setup {
@@ -191,9 +193,7 @@ impl Setup {
                 "ZOSIMA_DATABASE",
                 "host=/run/postgresql user=zosima dbname=zosima",
             ),
-            max_context: setting("ZOSIMA_CONTEXT", "1000000")
-                .parse()
-                .context("ZOSIMA_CONTEXT is not a number")?,
+            max_context: ContextLimits::parse(&setting("ZOSIMA_CONTEXT", "1000000"))?,
         })
     }
 
@@ -224,7 +224,7 @@ impl Setup {
             history,
             tools: make_tools(task, &self.home, is_helper)?,
             instructions,
-            max_context: self.max_context,
+            max_context: self.max_context.clone(),
             report,
         })
     }

@@ -100,7 +100,11 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
   - The full text stays in PostgreSQL, so the model can look up anything it dropped.
   - One limit comes from outside: a request larger than the model's maximum fails. From 85% of
     that size, code tells the model that it must use `context` now. The maximum is a setting,
-    1,000,000 tokens, because CLIProxyAPI does not report it. If that fails too, the task pauses
+    `ZOSIMA_CONTEXT` (default 1,000,000 tokens, with optional `prefix=limit` overrides per model
+    family), because CLIProxyAPI does not report it. If a request still exceeds the limit, code
+    first moves to the next model when it has a larger limit; otherwise it shortens the
+    conversation once automatically (keeping your messages and recent text excerpts, while
+    everything stays in PostgreSQL) so the task can recover. If that fails too, the task pauses
     and tells you.
 - The model may start helper agents with `zosima run`, and decides when. A helper gets one
   part of the task, works in its own conversation and returns only its answer. Code sets two
@@ -139,7 +143,8 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
   without it.
 - **The models have an order**, for example `one,two,three`. A task starts with the first one. When
   that has reached its limit or is blocked, the next one goes on at once, with the whole
-  conversation. After other errors, Zosima first tries again for about a minute.
+  conversation (except reasoning items from other models, which are tied to the model that made
+  them and stay in PostgreSQL). After other errors, Zosima first tries again for about a minute.
   - The task stays with the new model. The next new task starts with the first one again.
   - You get a message when this happens, and each answer shows its model.
   - The table `usage` has the model and the tokens of each reply. `/tasks` adds them up for today,

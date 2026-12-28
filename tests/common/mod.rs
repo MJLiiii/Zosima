@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use zosima::agent::Agent;
+use zosima::agent::{Agent, ContextLimits};
 use zosima::gateway::Gateway;
 use zosima::history::{History, Task};
 use zosima::tools::Tools;
@@ -128,7 +128,7 @@ impl Place {
                 history,
                 tools,
                 instructions: "Be good.".into(),
-                max_context: 1000,
+                max_context: ContextLimits::fixed(1000),
                 report: None,
             },
             task,

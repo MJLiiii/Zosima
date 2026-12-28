@@ -27,6 +27,9 @@ create table if not exists steps (
 alter table tasks add column if not exists parent bigint references tasks;
 alter table tasks add column if not exists sandbox boolean not null default false;
 
+-- Added later. The model that made this item, empty for others and older rows.
+alter table steps add column if not exists model text not null default '';
+
 create index if not exists steps_task on steps (task_id, id);
 
 -- One row for each model reply.

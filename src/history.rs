@@ -23,6 +23,22 @@ pub struct Task {
     pub sandbox: bool,
 }
 
+/// One item of a conversation, and the model that made it (empty for others).
+#[derive(Clone)]
+pub struct Item {
+    pub value: Value,
+    pub model: String,
+}
+
+impl Item {
+    pub fn plain(value: Value) -> Self {
+        Self {
+            value,
+            model: String::new(),
+        }
+    }
+}
+
 /// How the user gets the answer of a task on Telegram.
 pub struct Report {
     /// Comes before the answer. Can be empty.
@@ -783,18 +799,24 @@ impl History {
         }
     }
 
-    /// The conversation as the model gets it.
-    pub async fn items(&self, task: &Task) -> Result<Vec<Value>> {
+    /// The conversation as the model gets it, with the model that made each item.
+    pub async fn items(&self, task: &Task) -> Result<Vec<Item>> {
         let rows = self
             .db
             .query(
-                "select item from steps where task_id = $1 and id >= coalesce(
+                "select item, model from steps where task_id = $1 and id >= coalesce(
                      (select max(id) from steps where task_id = $1 and kind = 'context'), 0)
                  order by id",
                 &[&task.id],
             )
             .await?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+        Ok(rows
+            .iter()
+            .map(|row| Item {
+                value: row.get(0),
+                model: row.get(1),
+            })
+            .collect())
     }
 
     /// Saves all items or none. Returns them as they were saved. `usage` comes with
@@ -804,15 +826,29 @@ impl History {
         task: &Task,
         items: Vec<Value>,
         usage: Option<(&str, &Usage)>,
-    ) -> Result<Vec<Value>> {
-        let items: Vec<Value> = items.into_iter().map(clean_json).collect();
+    ) -> Result<Vec<Item>> {
+        let model = usage.map_or("", |(model, _)| model);
+        let items: Vec<Item> = items
+            .into_iter()
+            .map(|value| Item {
+                value: clean_json(value),
+                model: model.to_string(),
+            })
+            .collect();
         let change = self.db.transaction().await?;
         for item in &items {
-            let kind = item["type"].as_str().unwrap_or("message");
+            let kind = item.value["type"].as_str().unwrap_or("message");
             change
                 .execute(
-                    "insert into steps (task_id, kind, text, item) values ($1, $2, $3, $4)",
-                    &[&task.id, &kind, &item_text(item), item],
+                    "insert into steps (task_id, kind, text, item, model)
+                     values ($1, $2, $3, $4, $5)",
+                    &[
+                        &task.id,
+                        &kind,
+                        &item_text(&item.value),
+                        &item.value,
+                        &model,
+                    ],
                 )
                 .await?;
         }
@@ -919,6 +955,60 @@ impl History {
         .await
     }
 
+    /// Emergency compaction when a request exceeds the model's context limit.
+    /// Keeps user messages (bounded) and short text excerpts of recent steps,
+    /// without media blobs. Everything stays in PostgreSQL.
+    pub async fn compact_overflow(&self, task: &Task, items: &[Item]) -> Result<Value> {
+        let text_part = |text: String| json!({ "type": "input_text", "text": text });
+        let mut content = vec![text_part(format!(
+            "[The conversation of task {} exceeded the model's context limit, so Zosima \
+             shortened it automatically to continue. Everything before this is still in \
+             PostgreSQL (table steps, task_id = {}). Check anything you need there, and use \
+             the context tool sooner.]",
+            task.id, task.id
+        ))];
+
+        let users: Vec<&Value> = items
+            .iter()
+            .map(|i| &i.value)
+            .filter(|v| v["type"] == "message" && v["role"] == "user")
+            .collect();
+        let selected_users: Vec<&Value> = if users.len() <= 5 {
+            users
+        } else {
+            let mut kept = vec![users[0]];
+            kept.extend_from_slice(&users[users.len() - 4..]);
+            kept
+        };
+        for msg in selected_users {
+            let text = truncate_chars(&item_text(msg), 4_000);
+            if !text.is_empty() {
+                content.push(text_part(format!("[User message]\n{text}")));
+            }
+        }
+
+        let recent: Vec<&Value> = items
+            .iter()
+            .map(|i| &i.value)
+            .filter(|v| v["type"] != "reasoning" && v["role"] != "user")
+            .collect();
+        let tail = &recent[recent.len().saturating_sub(6)..];
+        for item in tail {
+            let text = truncate_chars(&item_text(item), 1_500);
+            if !text.is_empty() {
+                let kind = item["type"].as_str().unwrap_or("step").replace('_', " ");
+                content.push(text_part(format!("[Recent {kind}]\n{text}")));
+            }
+        }
+
+        self.add_numbered(
+            task,
+            "context",
+            |_| json!({ "type": "message", "role": "user", "content": content }),
+        )
+        .await
+    }
+
     pub async fn usage(&self, task: &Task) -> Result<Usage> {
         let row = self
             .db
@@ -968,6 +1058,13 @@ pub fn duration(time: Duration) -> String {
         seconds @ 100..6000 => format!("{} min", (seconds + 30) / 60),
         seconds @ 6000..172_800 => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
         seconds => format!("{} days", seconds / 86400),
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}… [truncated]", &text[..end]),
+        None => text.to_string(),
     }
 }
 

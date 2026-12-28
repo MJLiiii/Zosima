@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zosima::Event;
+use zosima::agent::ContextLimits;
 use zosima::gateway::Usage;
 use zosima::history::History;
 use zosima::tools::Tools;
@@ -702,7 +703,7 @@ async fn warns_before_the_conversation_is_too_long() {
     let place = Place::new().await;
     let fake = serve(vec![shell("1", "true"), shell("2", "true"), answer("ok")]).await;
     let (mut agent, task) = place.agent(&fake).await;
-    agent.max_context = 120; // The fake model always reports 105.
+    agent.max_context = ContextLimits::fixed(120); // The fake model always reports 105.
     agent.run(&task, Some("go"), &|_| {}).await.unwrap();
     assert!(outputs(&fake.body(1))[0].contains("Use the context tool now"));
 }
@@ -939,4 +940,198 @@ async fn a_sandboxed_helper_sees_only_its_folder() {
         main.contains("below your home") && main.contains("BOX-DONE"),
         "{main}"
     );
+}
+
+#[test]
+fn parses_per_model_context_limits() {
+    let limits = ContextLimits::parse("1000000,deepseek=128000,deepseek-v4=256000").unwrap();
+    assert_eq!(limits.for_model("gemini-4-neon"), 1_000_000);
+    assert_eq!(limits.for_model("deepseek-flash"), 128_000);
+    assert_eq!(limits.for_model("deepseek-v4-pro"), 256_000);
+
+    let only_prefix = ContextLimits::parse("small=50000").unwrap();
+    assert_eq!(only_prefix.for_model("other"), 1_000_000);
+    assert_eq!(only_prefix.for_model("small-1"), 50_000);
+
+    for bad in ["", "0", "-5", "abc", "=100", "a=0", "100,"] {
+        assert!(ContextLimits::parse(bad).is_err(), "accepted {bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn drops_foreign_reasoning_when_switching_models() {
+    let place = Place::new().await;
+    let reasoning_a =
+        json!({"type": "reasoning", "id": "ra", "summary": [], "encrypted_content": "BLOB-A"});
+    let reasoning_b =
+        json!({"type": "reasoning", "id": "rb", "summary": [], "encrypted_content": "BLOB-B"});
+    let fake = serve(vec![
+        stream(&reply(&[
+            reasoning_a,
+            call("1", "shell", json!({"command": "echo first"})),
+        ])),
+        error(
+            "429 Too Many Requests",
+            "",
+            json!({"error": {"type": "usage_limit_reached", "resets_in_seconds": 3600}}),
+        ),
+        stream(&reply(&[
+            reasoning_b,
+            call("2", "shell", json!({"command": "echo second"})),
+        ])),
+        answer("from-b"),
+        answer("back-to-a"),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    assert!(
+        agent
+            .history
+            .change_models(&task, "gpt-test", "model-a,model-b")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        agent.run(&task, Some("go"), &|_| {}).await.unwrap(),
+        "from-b"
+    );
+
+    // model-a gets its own reasoning on request 1 (before rate limit).
+    let req1 = fake.body(1).to_string();
+    assert!(req1.contains("BLOB-A"), "{req1}");
+    // model-b does NOT get model-a's reasoning on request 2 or 3, only its own on request 3.
+    let req2 = fake.body(2).to_string();
+    assert!(!req2.contains("BLOB-A"), "{req2}");
+    let req3 = fake.body(3).to_string();
+    assert!(
+        !req3.contains("BLOB-A") && req3.contains("BLOB-B"),
+        "{req3}"
+    );
+
+    // Switching back to model-a after reopening from PostgreSQL restores model-a's reasoning
+    // and omits model-b's.
+    drop(agent);
+    let (mut agent, _) = place.agent(&fake).await;
+    assert!(
+        agent
+            .history
+            .change_models(&task, "model-b", "model-a")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        agent.run(&task, Some("again"), &|_| {}).await.unwrap(),
+        "back-to-a"
+    );
+    let req4 = fake.body(4).to_string();
+    assert!(
+        req4.contains("BLOB-A") && !req4.contains("BLOB-B"),
+        "{req4}"
+    );
+
+    // Backwards compatibility: an older database without steps.model upgrades cleanly.
+    let old_insert = "insert into steps (task_id, kind, text, item)
+                      values (1, 'message', 'old', '{\"type\":\"message\"}'::jsonb)";
+    let before = "alter table steps drop column model; comment on table tasks is null";
+    place.sql("zosima", before).await.unwrap();
+    place.sql("zosima", old_insert).await.unwrap();
+    History::open(&place.database("zosima"), "").await.unwrap();
+    // The old version still works after going back.
+    place.sql("zosima", old_insert).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovers_when_context_length_is_exceeded() {
+    let place = Place::new().await;
+    let overflow = error(
+        "400 Bad Request",
+        "",
+        json!({"error": {"message": "The input token count exceeds the maximum number of tokens allowed"}}),
+    );
+    let fake = serve(vec![
+        shell("1", "echo IMPORTANT-OUTPUT"),
+        overflow.clone(),
+        answer("Recovered cleanly."),
+        // Even after automatic compaction, if the next request also overflows, it does not loop.
+        shell("2", "echo step-two"),
+        overflow.clone(),
+        overflow,
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    assert_eq!(
+        agent
+            .run(&task, Some("USER-RULE-123"), &|_| {})
+            .await
+            .unwrap(),
+        "Recovered cleanly."
+    );
+    // Request 0: initial -> shell; Request 1: overflow; Request 2: compacted -> answer.
+    let compacted = fake.body(2);
+    assert_eq!(compacted["input"].as_array().unwrap().len(), 1);
+    let text = compacted["input"].to_string();
+    assert!(
+        text.contains("exceeded the model's context limit"),
+        "{text}"
+    );
+    assert!(text.contains("USER-RULE-123"), "{text}");
+    assert!(text.contains("IMPORTANT-OUTPUT"), "{text}");
+
+    // Does not loop endlessly when the compacted request also fails with context overflow.
+    let err = agent
+        .run(&task, Some("more"), &|_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("token count exceeds"), "{err}");
+    assert_eq!(fake.count(), 6);
+}
+
+#[tokio::test]
+async fn prefers_larger_model_over_compacting_on_context_overflow() {
+    let place = Place::new().await;
+    let fake = serve(vec![
+        shell("1", "echo FULL-DETAIL"),
+        error(
+            "400 Bad Request",
+            "",
+            json!({"error": {"code": "context_length_exceeded", "message": "too long"}}),
+        ),
+        answer("Handled by big."),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.max_context = ContextLimits::parse("1000000,small=120").unwrap();
+    assert!(
+        agent
+            .history
+            .change_models(&task, "gpt-test", "small-1,big-1")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        agent.run(&task, Some("go"), &|_| {}).await.unwrap(),
+        "Handled by big."
+    );
+    // Per-model warning fired for small-1 (limit 120, usage 105 > 85%).
+    assert!(outputs(&fake.body(1))[0].contains("limit of 120 tokens"));
+    // Switched to big-1 with the full uncompacted conversation intact.
+    assert_eq!(fake.body(2)["model"], "big-1");
+    assert_eq!(fake.body(2)["input"], fake.body(1)["input"]);
+}
+
+#[tokio::test]
+async fn handles_sse_completed_without_trailing_newline() {
+    let place = Place::new().await;
+    let mut response = answer("No newline.");
+    while response.ends_with('\n') {
+        response.pop();
+    }
+    let fake = serve(vec![response]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    assert_eq!(
+        agent.run(&task, Some("go"), &|_| {}).await.unwrap(),
+        "No newline."
+    );
+    assert_eq!(fake.count(), 1);
 }

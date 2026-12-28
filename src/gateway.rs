@@ -104,6 +104,7 @@ impl Gateway {
         loop {
             let (reason, wait) = match self.attempt(&body).await {
                 Ok(reply) => return Ok(reply),
+                Err(Failure::ContextTooLong(reason)) => return Err(ContextTooLong(reason).into()),
                 Err(Failure::Final(reason)) => bail!("the model request failed: {reason}"),
                 Err(Failure::Limit(_)) if request.replaceable => {
                     bail!("the usage limit is reached")
@@ -161,27 +162,39 @@ impl Gateway {
             // Each event has its JSON on one line that starts with "data:".
             while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=end).collect();
-                let Some(data) = line.strip_prefix(b"data:") else {
-                    continue;
-                };
-                let Ok(mut event) = serde_json::from_slice::<Value>(data) else {
-                    continue;
-                };
-                match event["type"].as_str().unwrap_or_default() {
-                    "response.output_item.done" => items.push(event["item"].take()),
-                    "response.completed" => return complete(items, event["response"].take()),
-                    "response.incomplete" => {
-                        let why = &event["response"]["incomplete_details"]["reason"];
-                        return Err(Failure::Final(format!("the reply is incomplete: {why}")));
-                    }
-                    "response.failed" | "error" => {
-                        return Err(Failure::from_answer(None, &event.to_string(), None));
-                    }
-                    _ => {}
+                if let Some(done) = handle_sse_line(&line, &mut items) {
+                    return done;
                 }
             }
         }
+        if !buffer.is_empty()
+            && let Some(done) = handle_sse_line(&buffer, &mut items)
+        {
+            return done;
+        }
         Err(Failure::Temporary("the reply was cut off".into(), None))
+    }
+}
+
+fn handle_sse_line(line: &[u8], items: &mut Vec<Value>) -> Option<Result<Reply, Failure>> {
+    let data = line.strip_prefix(b"data:")?;
+    let mut event: Value = serde_json::from_slice(data).ok()?;
+    match event["type"].as_str().unwrap_or_default() {
+        "response.output_item.done" => {
+            items.push(event["item"].take());
+            None
+        }
+        "response.completed" => Some(complete(std::mem::take(items), event["response"].take())),
+        "response.incomplete" => {
+            let why = &event["response"]["incomplete_details"]["reason"];
+            Some(Err(Failure::Final(format!(
+                "the reply is incomplete: {why}"
+            ))))
+        }
+        "response.failed" | "error" => {
+            Some(Err(Failure::from_answer(None, &event.to_string(), None)))
+        }
+        _ => None,
     }
 }
 
@@ -216,11 +229,29 @@ fn complete(mut items: Vec<Value>, mut response: Value) -> Result<Reply, Failure
     })
 }
 
+#[derive(Debug)]
+struct ContextTooLong(String);
+
+impl std::fmt::Display for ContextTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the model request failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ContextTooLong {}
+
+/// True when the provider rejected the request because the conversation is too long.
+pub fn is_context_too_long(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ContextTooLong>())
+}
+
 enum Failure {
     /// The same request may work a little later.
     Temporary(String, Option<Duration>),
     /// The plan is used up, and works again after this time.
     Limit(Option<Duration>),
+    /// The conversation exceeded the model's context limit.
+    ContextTooLong(String),
     Final(String),
 }
 
@@ -231,6 +262,27 @@ impl From<reqwest::Error> for Failure {
         }
         Self::Temporary(format!("{:#}", anyhow::Error::from(error)), None)
     }
+}
+
+fn is_context_limit(is: impl Fn(&str) -> bool, status: Option<u16>, message: &str) -> bool {
+    if is("context_length_exceeded") || status == Some(413) {
+        return true;
+    }
+    if !matches!(status, None | Some(400)) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "context length exceeded",
+        "token count exceeds",
+        "exceeds the maximum number of tokens",
+        "prompt is too long",
+        "input is too long",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 impl Failure {
@@ -268,9 +320,12 @@ impl Failure {
         if let Some(status) = status {
             reason = format!("{status} {reason}");
         }
+        if is_context_limit(is, status, message) {
+            return Self::ContextTooLong(reason);
+        }
         let temporary = match status {
             Some(status) => matches!(status, 408 | 409 | 429) || status >= 500,
-            None => !is("context_length_exceeded") && !is("invalid_prompt"),
+            None => !is("invalid_prompt"),
         };
         if temporary && !is("insufficient_quota") {
             Self::Temporary(reason, wait)
