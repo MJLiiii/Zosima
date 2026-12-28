@@ -1248,3 +1248,79 @@ async fn hanging_models_endpoint_does_not_stall_task() {
         start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn helper_tokens_count_in_parent_usage() {
+    let place = Place::new().await;
+    let fake = serve(vec![
+        shell("1", "zosima run 'subtask'"),
+        answer("Helper done."),
+        answer("Parent done."),
+    ])
+    .await;
+    let out = tokio::process::Command::from(place.program(&fake, &["run", "main"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let history = History::open(&place.database("zosima"), "").await.unwrap();
+    let parent = history.open_task(1).await.unwrap();
+    let usage = history.usage(&parent).await.unwrap();
+    // 2 parent replies + 1 helper reply = 3 * (100 in, 80 cached, 5 out).
+    assert_eq!(usage.input, 300);
+    assert_eq!(usage.cached, 240);
+    assert_eq!(usage.output, 15);
+}
+
+#[tokio::test]
+async fn overflow_compaction_names_dropped_messages_and_keeps_long_context() {
+    let place = Place::new().await;
+    let overflow = error(
+        "400 Bad Request",
+        "",
+        json!({"error": {"message": "The input token count exceeds the maximum number of tokens allowed"}}),
+    );
+    let long_summary = format!("SUMMARY-START {} SUMMARY-END", "x".repeat(6_000));
+    let fake = serve(vec![
+        answer("ok0"),
+        stream(&reply(&[call(
+            "ctx",
+            "context",
+            json!({"summary": long_summary, "keep": []}),
+        )])),
+        answer("ok1"),
+        answer("ok2"),
+        answer("ok3"),
+        answer("ok4"),
+        answer("ok5"),
+        overflow,
+        answer("Recovered with summary."),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.run(&task, Some("msg-0"), &|_| {}).await.unwrap();
+    agent.run(&task, Some("msg-1"), &|_| {}).await.unwrap();
+    agent.run(&task, Some("msg-2"), &|_| {}).await.unwrap();
+    agent.run(&task, Some("msg-3"), &|_| {}).await.unwrap();
+    agent.run(&task, Some("msg-4"), &|_| {}).await.unwrap();
+    agent.run(&task, Some("msg-5"), &|_| {}).await.unwrap();
+    assert_eq!(
+        agent.run(&task, Some("msg-6"), &|_| {}).await.unwrap(),
+        "Recovered with summary."
+    );
+    let compacted = fake.body(fake.count() - 1)["input"].to_string();
+    // First message (the context summary > 6000 chars) survived past the 4000-char mark.
+    assert!(compacted.contains("SUMMARY-START"), "{compacted}");
+    assert!(compacted.contains("SUMMARY-END"), "{compacted}");
+    // Latest 4 user messages survived; dropped earlier ones are named by step number.
+    assert!(compacted.contains("msg-3"), "{compacted}");
+    assert!(compacted.contains("msg-6"), "{compacted}");
+    assert!(
+        compacted.contains("[User messages not kept: steps "),
+        "{compacted}"
+    );
+}

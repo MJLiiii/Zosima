@@ -20,6 +20,9 @@ const MAX_TASKS: usize = 3;
 const DATABASE_PATIENCE: Duration = Duration::from_secs(5);
 /// Tell the user when the model cannot be used for longer than this.
 const LONG_WAIT: Duration = Duration::from_secs(120);
+/// After this many consecutive send failures while Telegram is reachable,
+/// mark the message failed so later messages are not blocked forever.
+const MAX_SEND_FAILURES: u32 = 4;
 
 const COMMANDS: [(&str, &str); 5] = [
     ("new", "Start a new task"),
@@ -47,6 +50,10 @@ struct Service {
     setup: Setup,
     telegram: Telegram,
     running: Mutex<BTreeMap<i64, Running>>,
+    /// Update numbers currently queued for file download, before entering `inbox`.
+    pending: Mutex<VecDeque<i64>>,
+    /// Sequential channel for downloading files without blocking `receive`.
+    downloads: mpsc::UnboundedSender<IncomingWork>,
     /// Messages of the user that are not in PostgreSQL yet, with their updates.
     inbox: Mutex<VecDeque<(i64, Received)>>,
     /// Messages that were sent directly: the task, and Telegram's number.
@@ -55,6 +62,16 @@ struct Service {
     daily: Option<String>,
     /// Whether Telegram and PostgreSQL work.
     works: Mutex<(bool, bool)>,
+}
+
+struct IncomingWork {
+    update: i64,
+    telegram_id: i64,
+    reply_to: Option<i64>,
+    quote: Option<String>,
+    new: bool,
+    text: String,
+    file: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -67,10 +84,13 @@ struct Running {
 pub async fn serve(setup: Setup) -> Result<()> {
     let address = setting("ZOSIMA_TELEGRAM", "https://api.telegram.org");
     let telegram = Telegram::open(&address, &setup.home.join(".config/zosima"))?;
+    let (downloads, incoming) = mpsc::unbounded_channel();
     let service = Arc::new(Service {
         setup,
         telegram,
         running: Mutex::default(),
+        pending: Mutex::default(),
+        downloads,
         inbox: Mutex::default(),
         shown: Mutex::default(),
         daily: parse_daily(&setting("ZOSIMA_DAILY", "09:00")),
@@ -80,6 +100,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
         _ = service.receive() => {}
+        _ = service.download_worker(incoming) => {}
         _ = service.manage() => {}
         _ = service.send() => {}
         _ = terminate.recv() => {}
@@ -114,6 +135,16 @@ impl Service {
         }
     }
 
+    /// Earliest Telegram update that is not yet saved in PostgreSQL.
+    fn earliest_unsaved(&self) -> Option<i64> {
+        let in_inbox = lock(&self.inbox).front().map(|(update, _)| *update);
+        let in_pending = lock(&self.pending).front().copied();
+        match (in_inbox, in_pending) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Gets the messages. The commands work here at once, without PostgreSQL
     /// and without the model.
     async fn receive(self: &Arc<Self>) {
@@ -131,7 +162,7 @@ impl Service {
         let mut failures = 0;
         loop {
             // Telegram keeps the messages that are not in PostgreSQL yet.
-            let unsaved = lock(&self.inbox).front().map(|(update, _)| *update);
+            let unsaved = self.earliest_unsaved();
             let first = unsaved.unwrap_or(next);
             let wait = unsaved.is_none() && failures == 0 && commands_ok;
             match self.telegram.updates(first, wait).await {
@@ -161,7 +192,7 @@ impl Service {
                     sleep(wait_after(failures)).await;
                 }
             }
-            if !lock(&self.inbox).is_empty() {
+            if self.earliest_unsaved().is_some() {
                 sleep(Duration::from_millis(500)).await;
             }
         }
@@ -223,26 +254,50 @@ impl Service {
                 };
                 lock(&self.inbox).push_back((update, received));
             }
-            // Later messages wait for the download, so that they stay in order.
+            // Processed in order in the background so slow downloads do not block /stop or /rollback.
             _ => {
                 let new = name == "new";
-                let mut text = if new { rest } else { text.to_string() };
-                if let Some((file, name)) = &message.file {
-                    let note = self.save_file(message.id, file, name).await;
-                    text = format!("{text}\n\n{note}").trim().to_string();
-                }
-                if text.is_empty() && !new {
+                let text = if new { rest } else { text.to_string() };
+                if text.is_empty() && message.file.is_none() && !new {
                     return self.tell("I can read only text and files.".into());
                 }
-                let received = Received {
+                lock(&self.pending).push_back(update);
+                let _ = self.downloads.send(IncomingWork {
+                    update,
                     telegram_id: message.id,
                     reply_to: message.reply_to,
+                    quote: message.quote,
                     new,
-                    models: None,
                     text,
-                };
-                lock(&self.inbox).push_back((update, received));
+                    file: message.file,
+                });
             }
+        }
+    }
+
+    /// Downloads user files in message order without stalling the Telegram update loop.
+    async fn download_worker(&self, mut incoming: mpsc::UnboundedReceiver<IncomingWork>) {
+        while let Some(mut item) = incoming.recv().await {
+            if let Some((file, name)) = &item.file {
+                let note = self.save_file(item.telegram_id, file, name).await;
+                item.text = format!("{}\n\n{note}", item.text).trim().to_string();
+            }
+            if !item.text.is_empty()
+                && let Some(quote) = &item.quote
+            {
+                let note = format!("[In reply to: {quote}]");
+                item.text = format!("{}\n\n{note}", item.text).trim().to_string();
+            }
+            let received = Received {
+                telegram_id: item.telegram_id,
+                reply_to: item.reply_to,
+                new: item.new,
+                models: None,
+                text: item.text,
+            };
+            // Push to inbox before popping from pending so earliest_unsaved never advances early.
+            lock(&self.inbox).push_back((item.update, received));
+            lock(&self.pending).pop_front();
         }
     }
 
@@ -263,22 +318,42 @@ impl Service {
     }
 
     async fn save_file(&self, message: i64, file: &str, name: &str) -> String {
-        let save = async {
-            let bytes = self.telegram.download(file).await?;
-            let folder = self.setup.home.join(".local/state/zosima/received");
-            std::fs::create_dir_all(&folder)?;
-            let name = name.replace(['/', '\0'], "_");
-            let path = folder.join(format!("{message}-{name}"));
-            std::fs::write(&path, bytes)?;
-            anyhow::Ok(path)
-        };
-        match save.await {
-            Ok(path) => format!("[The user sent this file: {}]", path.display()),
-            Err(error) => format!(
-                "[The user sent the file \"{name}\", but it could not be downloaded: {error:#}. \
-                 The limit is 20 MB.]"
-            ),
+        let mut last_error = None;
+        for attempt in 1..=3 {
+            match self.download_and_save(message, file, name).await {
+                Ok(path) => return format!("[The user sent this file: {}]", path.display()),
+                Err(error) if error.is::<Refused>() => {
+                    return format!(
+                        "[The user sent the file \"{name}\", but it could not be downloaded: \
+                         {error:#}. The limit is 20 MB.]"
+                    );
+                }
+                Err(error) => {
+                    eprintln!("download {name} (attempt {attempt}): {error:#}");
+                    last_error = Some(error);
+                    if attempt < 3 {
+                        sleep(wait_after(attempt)).await;
+                    }
+                }
+            }
         }
+        let error = last_error.unwrap();
+        format!("[The user sent the file \"{name}\", but it could not be downloaded: {error:#}.]")
+    }
+
+    async fn download_and_save(
+        &self,
+        message: i64,
+        file: &str,
+        name: &str,
+    ) -> Result<std::path::PathBuf> {
+        let bytes = self.telegram.download(file).await?;
+        let folder = self.setup.home.join(".local/state/zosima/received");
+        std::fs::create_dir_all(&folder)?;
+        let name = name.replace(['/', '\0'], "_");
+        let path = folder.join(format!("{message}-{name}"));
+        std::fs::write(&path, bytes)?;
+        Ok(path)
     }
 
     /// Like `say`, but without waiting for Telegram.
@@ -797,8 +872,9 @@ impl Service {
     async fn send(&self) {
         let mut history = None;
         let mut failures = 0;
+        let mut stuck = None;
         loop {
-            match self.send_once(&mut history).await {
+            match self.send_once(&mut history, &mut stuck).await {
                 Ok(()) => failures = 0,
                 Err(error) => {
                     history = None;
@@ -813,32 +889,60 @@ impl Service {
         }
     }
 
-    async fn send_once(&self, history: &mut Option<History>) -> Result<()> {
+    async fn send_once(
+        &self,
+        history: &mut Option<History>,
+        stuck: &mut Option<(i64, u32)>,
+    ) -> Result<()> {
         if history.is_none() {
             *history = Some(self.setup.history().await?);
         }
         let Some(history) = history else {
             return Ok(());
         };
-        for message in history.unsent().await? {
-            if let Some(file) = &message.file {
-                match self.telegram.send_file(Path::new(file)).await {
+        for mut message in history.unsent().await? {
+            if let Some(file) = message.file.clone() {
+                match self.telegram.send_file(Path::new(&file)).await {
                     Ok(number) if message.text.trim().is_empty() => {
                         history.sent(message.id, Ok(number)).await?;
+                        if stuck.is_some_and(|(id, _)| id == message.id) {
+                            *stuck = None;
+                        }
                         continue;
                     }
                     // Save the sent file before sending the text so a retry does not upload it twice.
                     Ok(number) => {
                         history.file_sent(message.id, message.task, number).await?;
+                        if stuck.is_some_and(|(id, _)| id == message.id) {
+                            *stuck = None;
+                        }
                     }
-                    Err(error) => match error.downcast_ref::<Refused>() {
-                        Some(refused) => {
-                            eprintln!("message {}: {refused}", message.id);
-                            history.sent(message.id, Err(refused.to_string())).await?;
+                    Err(error) => {
+                        let give_up = error.is::<Refused>()
+                            || self.should_skip_stuck(message.id, stuck).await;
+                        if !give_up {
+                            bail!(error);
+                        }
+                        let reason = format!("{error:#}");
+                        eprintln!("message {}: {reason}", message.id);
+                        if stuck.is_some_and(|(id, _)| id == message.id) {
+                            *stuck = None;
+                        }
+                        if message.text.trim().is_empty() {
+                            history.sent(message.id, Err(reason)).await?;
                             continue;
                         }
-                        None => bail!(error),
-                    },
+                        let name = Path::new(&file)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or(file);
+                        let note = format!("[The file \"{name}\" could not be sent: {reason}]");
+                        message.text = format!("{}\n\n{note}", message.text.trim());
+                        let partial_error = format!("file not sent (sent text only): {reason}");
+                        history
+                            .file_refused(message.id, &message.text, &partial_error)
+                            .await?;
+                    }
                 }
             }
             match self.telegram.send_markdown(&message.text).await {
@@ -850,17 +954,47 @@ impl Service {
                             history.add_sent(task, *number).await?;
                         }
                     }
-                }
-                Err(error) => match error.downcast_ref::<Refused>() {
-                    Some(refused) => {
-                        eprintln!("message {}: {refused}", message.id);
-                        history.sent(message.id, Err(refused.to_string())).await?;
+                    if stuck.is_some_and(|(id, _)| id == message.id) {
+                        *stuck = None;
                     }
-                    None => bail!(error),
-                },
+                }
+                Err(error) => {
+                    let give_up =
+                        error.is::<Refused>() || self.should_skip_stuck(message.id, stuck).await;
+                    if !give_up {
+                        bail!(error);
+                    }
+                    let reason = format!("{error:#}");
+                    eprintln!("message {}: {reason}", message.id);
+                    if stuck.is_some_and(|(id, _)| id == message.id) {
+                        *stuck = None;
+                    }
+                    history.sent(message.id, Err(reason)).await?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Counts consecutive transient failures for the first unsent message.
+    /// Once it reaches `MAX_SEND_FAILURES`, checks whether Telegram itself is up:
+    /// if so, returns true so this message is skipped instead of blocking all others.
+    async fn should_skip_stuck(&self, id: i64, stuck: &mut Option<(i64, u32)>) -> bool {
+        let count = match *stuck {
+            Some((prev, n)) if prev == id => n + 1,
+            _ => 1,
+        };
+        *stuck = Some((id, count));
+        if count < MAX_SEND_FAILURES {
+            return false;
+        }
+        if self.telegram.check().await.is_ok() {
+            true
+        } else {
+            // Telegram itself is down: give this message fresh retries once it returns.
+            *stuck = None;
+            false
+        }
     }
 }
 

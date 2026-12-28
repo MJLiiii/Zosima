@@ -34,6 +34,8 @@ pub struct Incoming {
 pub struct Message {
     pub id: i64,
     pub reply_to: Option<i64>,
+    /// Quoted excerpt or shortened text of the message being replied to.
+    pub quote: Option<String>,
     pub text: String,
     /// Telegram's number for a file, and a name for it.
     pub file: Option<(String, String)>,
@@ -123,7 +125,10 @@ impl Telegram {
             eprintln!("ignored a message from the Telegram account {from}");
             return None;
         }
-        let text = message["text"].as_str().or(message["caption"].as_str());
+        let text = message["text"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(message["caption"].as_str());
         let sticker = match &message["sticker"] {
             sticker if sticker["is_video"] == true => "sticker.webm",
             sticker if sticker["is_animated"] == true => "sticker.tgs",
@@ -147,9 +152,17 @@ impl Telegram {
         if let Some(photo) = message["photo"].as_array().and_then(|sizes| sizes.last()) {
             file = Some((photo, "photo.jpg"));
         }
+        let quote = message["quote"]["text"]
+            .as_str()
+            .or_else(|| message["reply_to_message"]["text"].as_str())
+            .or_else(|| message["reply_to_message"]["caption"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| shorten_quote(s, 500));
         Some(Message {
             id: message["message_id"].as_i64()?,
             reply_to: message["reply_to_message"]["message_id"].as_i64(),
+            quote,
             text: text.unwrap_or_default().to_string(),
             file: file.and_then(|(file, name)| {
                 let name = file["file_name"].as_str().unwrap_or(name);
@@ -167,17 +180,31 @@ impl Telegram {
     pub async fn send(&self, text: &str, silent: bool) -> Result<Vec<i64>> {
         let mut sent = Vec::new();
         for part in split(text) {
-            let message = self
-                .call(
-                    "sendMessage",
-                    json!({
-                        "chat_id": self.user()?,
-                        "text": part,
-                        "disable_notification": silent,
-                        "link_preview_options": { "is_disabled": true },
-                    }),
-                )
-                .await?;
+            let mut attempt = 0u32;
+            let message = loop {
+                match self
+                    .call(
+                        "sendMessage",
+                        json!({
+                            "chat_id": self.user()?,
+                            "text": part,
+                            "disable_notification": silent,
+                            "link_preview_options": { "is_disabled": true },
+                        }),
+                    )
+                    .await
+                {
+                    Ok(message) => break message,
+                    // Once an earlier part has been sent, retry here so the caller
+                    // does not resend parts that already arrived.
+                    Err(error) if !sent.is_empty() && !error.is::<Refused>() && attempt < 5 => {
+                        attempt += 1;
+                        eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
+                        tokio::time::sleep(Duration::from_secs(1u64 << (attempt - 1))).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             sent.push(message["message_id"].as_i64().context("no number")?);
         }
         Ok(sent)
@@ -423,6 +450,14 @@ fn escape(line: &str, out: &mut String) {
     out.push_str(rest);
 }
 
+fn shorten_quote(text: &str, max: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
 /// Cuts a text into parts that Telegram accepts, at the end of a line if possible.
 fn split(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
@@ -530,6 +565,40 @@ mod tests {
             let found = telegram.message(&message).unwrap().file;
             assert_eq!(found, Some(("F".into(), expected.into())), "{message}");
         }
+    }
+
+    #[test]
+    fn extracts_reply_and_quote_text() {
+        let telegram = Telegram {
+            http: reqwest::Client::new(),
+            address: String::new(),
+            token: String::new(),
+            user: Some(1),
+        };
+        let mut msg = json!({
+            "message_id": 2,
+            "from": { "id": 1 },
+            "chat": { "id": 1 },
+            "text": "yes",
+            "reply_to_message": { "message_id": 1, "text": "option A\noption B" },
+            "quote": { "text": "option B" }
+        });
+        assert_eq!(
+            telegram.message(&msg).unwrap().quote.as_deref(),
+            Some("option B")
+        );
+
+        msg.as_object_mut().unwrap().remove("quote");
+        assert_eq!(
+            telegram.message(&msg).unwrap().quote.as_deref(),
+            Some("option A option B")
+        );
+
+        let long = "x".repeat(600);
+        msg["reply_to_message"] = json!({ "message_id": 1, "caption": long });
+        let quote = telegram.message(&msg).unwrap().quote.unwrap();
+        assert_eq!(quote.chars().count(), 501);
+        assert!(quote.ends_with('…'));
     }
 
     #[test]

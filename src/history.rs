@@ -671,6 +671,18 @@ impl History {
         Ok(())
     }
 
+    /// Clears a file that could not be sent, updates the text with the reason,
+    /// and records the error so the accompanying text can still be delivered.
+    pub async fn file_refused(&self, id: i64, text: &str, error: &str) -> Result<()> {
+        self.db
+            .execute(
+                "update messages set file = null, text = $2, error = $3 where id = $1",
+                &[&id, &clean(text), &error],
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn sent(&self, id: i64, result: Result<i64, String>) -> Result<()> {
         let (telegram_id, error) = match result {
             Ok(telegram_id) => (Some(telegram_id), None),
@@ -678,7 +690,8 @@ impl History {
         };
         self.db
             .execute(
-                "update messages set done = true, telegram_id = $2, error = $3 where id = $1",
+                "update messages set done = true, telegram_id = $2, error = coalesce($3, error)
+                 where id = $1",
                 &[&id, &telegram_id, &error],
             )
             .await?;
@@ -982,32 +995,65 @@ impl History {
     }
 
     /// Emergency compaction when a request exceeds the model's context limit.
-    /// Keeps user messages (bounded) and short text excerpts of recent steps,
-    /// without media blobs. Everything stays in PostgreSQL.
+    /// Keeps the start of the conversation (e.g. first user message or previous summary),
+    /// the latest user messages, and short text excerpts of recent steps, without media
+    /// blobs. Dropped user messages are named by step number, and everything stays in
+    /// PostgreSQL.
     pub async fn compact_overflow(&self, task: &Task, items: &[Item]) -> Result<Value> {
         let text_part = |text: String| json!({ "type": "input_text", "text": text });
-        let mut content = vec![text_part(format!(
+        let user_rows = self
+            .db
+            .query(
+                "select id, item from steps
+                 where task_id = $1 and id >= coalesce(
+                     (select max(id) from steps where task_id = $1 and kind = 'context'), 0)
+                     and (kind = 'context' or (kind = 'message' and item->>'role' = 'user'))
+                 order by id",
+                &[&task.id],
+            )
+            .await?;
+        let selected: Vec<(i64, Value)> = if user_rows.len() <= 5 {
+            user_rows
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect()
+        } else {
+            let mut kept = vec![(user_rows[0].get(0), user_rows[0].get(1))];
+            for row in &user_rows[user_rows.len() - 4..] {
+                kept.push((row.get(0), row.get(1)));
+            }
+            kept
+        };
+        let kept_ids: Vec<i64> = selected.iter().map(|(id, _)| *id).collect();
+        let dropped = self
+            .db
+            .query(
+                "select id from steps where task_id = $1 and kind = 'message'
+                     and item->>'role' = 'user' and id <> all($2) order by id",
+                &[&task.id, &kept_ids],
+            )
+            .await?;
+        let dropped: Vec<String> = dropped
+            .iter()
+            .map(|r| r.get::<_, i64>(0).to_string())
+            .collect();
+
+        let mut intro = format!(
             "[The conversation of task {} exceeded the model's context limit, so Zosima \
              shortened it automatically to continue. Everything before this is still in \
              PostgreSQL (table steps, task_id = {}). Check anything you need there, and use \
              the context tool sooner.]",
             task.id, task.id
-        ))];
+        );
+        if !dropped.is_empty() {
+            intro += &format!("\n[User messages not kept: steps {}.]", dropped.join(", "));
+        }
+        let mut content = vec![text_part(intro)];
 
-        let users: Vec<&Value> = items
-            .iter()
-            .map(|i| &i.value)
-            .filter(|v| v["type"] == "message" && v["role"] == "user")
-            .collect();
-        let selected_users: Vec<&Value> = if users.len() <= 5 {
-            users
-        } else {
-            let mut kept = vec![users[0]];
-            kept.extend_from_slice(&users[users.len() - 4..]);
-            kept
-        };
-        for msg in selected_users {
-            let text = truncate_chars(&item_text(msg), 4_000);
+        for (index, (_, msg)) in selected.iter().enumerate() {
+            // The first item may be a previous `context` summary with kept instructions.
+            let limit = if index == 0 { 16_000 } else { 4_000 };
+            let text = truncate_chars(&item_text(msg), limit);
             if !text.is_empty() {
                 content.push(text_part(format!("[User message]\n{text}")));
             }
@@ -1040,7 +1086,8 @@ impl History {
             .db
             .query_one(
                 "select coalesce(sum(input_tokens), 0)::bigint, coalesce(sum(cached_tokens), 0)::bigint,
-                 coalesce(sum(output_tokens), 0)::bigint from usage where task_id = $1",
+                 coalesce(sum(output_tokens), 0)::bigint from usage
+                 where task_id = $1 or task_id in (select id from tasks where parent = $1)",
                 &[&task.id],
             )
             .await?;

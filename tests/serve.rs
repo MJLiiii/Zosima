@@ -20,9 +20,13 @@ struct Chat {
     broken: bool,
     fail_commands: bool,
     fail_rich: u32,
+    fail_plain_after: Option<u32>,
+    plain_sent: u32,
     fail_edit: u32,
     delay_edit: Duration,
     editing: bool,
+    flaky_downloads: u32,
+    slow_downloading: bool,
     last: i64,
 }
 
@@ -46,6 +50,32 @@ impl Telegram {
                     let path = head.split(' ').nth(1).unwrap().to_string();
                     let answer = if path == "/file/botTEST:TOKEN/docs/notes.txt" {
                         "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nNOTES"
+                            .into()
+                    } else if path == "/file/botTEST:TOKEN/docs/slow.txt" {
+                        chat.lock().unwrap().slow_downloading = true;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        chat.lock().unwrap().slow_downloading = false;
+                        "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nSLOW"
+                            .into()
+                    } else if path == "/file/botTEST:TOKEN/docs/flaky.txt" {
+                        let fail = {
+                            let mut chat = chat.lock().unwrap();
+                            if chat.flaky_downloads > 0 {
+                                chat.flaky_downloads -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if fail {
+                            "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                                .into()
+                        } else {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nFLAKY"
+                                .into()
+                        }
+                    } else if path == "/file/botTEST:TOKEN/docs/broken.txt" {
+                        "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                             .into()
                     } else {
                         let method = path.strip_prefix("/botTEST:TOKEN/").unwrap();
@@ -139,6 +169,16 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
                         json!({"ok": false, "description": "temporary glitch"}),
                     );
                 }
+            } else {
+                let mut chat = chat.lock().unwrap();
+                if chat.fail_plain_after == Some(chat.plain_sent) {
+                    chat.fail_plain_after = None;
+                    return (
+                        "502 Bad Gateway",
+                        json!({"ok": false, "description": "part glitch"}),
+                    );
+                }
+                chat.plain_sent += 1;
             }
             let text = if rich {
                 // What the user sees of it.
@@ -195,6 +235,12 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
                     json!({"ok": false, "description": "Bad Request: VOICE_MESSAGES_FORBIDDEN"}),
                 );
             }
+            if body.contains("ALWAYS 502") {
+                return (
+                    "502 Bad Gateway",
+                    json!({"ok": false, "description": "upload broken"}),
+                );
+            }
             if method != "sendDocument" && body.contains("BAD MEDIA") || body.contains("BAD FILE") {
                 return (
                     "400 Bad Request",
@@ -207,7 +253,17 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             chat.sent.push((id, format!("({method})"), body.into()));
             ok(json!({"message_id": id}))
         }
-        "getFile" => ok(json!({"file_path": "docs/notes.txt"})),
+        "getMe" => ok(json!({"id": 1, "is_bot": true, "username": "zosima_test"})),
+        "getFile" => match json["file_id"].as_str().unwrap_or("") {
+            "F_SLOW" => ok(json!({"file_path": "docs/slow.txt"})),
+            "F_FLAKY" => ok(json!({"file_path": "docs/flaky.txt"})),
+            "F_BROKEN" => ok(json!({"file_path": "docs/broken.txt"})),
+            "F_BIG" => (
+                "400 Bad Request",
+                json!({"ok": false, "description": "Bad Request: file is too big"}),
+            ),
+            _ => ok(json!({"file_path": "docs/notes.txt"})),
+        },
         "setMyCommands" => {
             if chat.lock().unwrap().fail_commands {
                 (
@@ -1033,4 +1089,169 @@ async fn invalid_daily_and_failed_set_commands_do_not_halt_service() {
     );
     let log = std::fs::read_to_string(world.path("service.log")).unwrap();
     assert!(log.contains("ZOSIMA_DAILY"), "{log}");
+}
+
+#[tokio::test]
+async fn reply_passes_quote_and_replied_text() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("start");
+    let (first, _) = t.gets("HEARD start").await;
+    t.write(
+        USER,
+        "yes do that",
+        json!({"reply_to_message": {"message_id": first, "text": "Option A or Option B"}}),
+    );
+    let (_, text) = t.gets("yes do that").await;
+    assert!(
+        text.contains("[In reply to: Option A or Option B]"),
+        "{text}"
+    );
+
+    t.write(
+        USER,
+        "this part",
+        json!({
+            "reply_to_message": {"message_id": first, "text": "Option A or Option B"},
+            "quote": {"text": "Option B"}
+        }),
+    );
+    let (_, text) = t.gets("this part").await;
+    assert!(text.contains("[In reply to: Option B]"), "{text}");
+}
+
+#[tokio::test]
+async fn refused_file_still_delivers_accompanying_text() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    std::fs::write(world.path("bad.png"), b"\x89PNG BAD FILE").unwrap();
+    t.user("run: zosima send --file bad.png 'Important summary'");
+    let (_, text) = t.gets("Important summary").await;
+    assert!(
+        text.contains("[The file \"bad.png\" could not be sent: Telegram refused it"),
+        "{text}"
+    );
+    let (_, result) = t.gets("RESULT").await;
+    assert!(
+        result.contains("file not sent (sent text only)"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn stuck_message_does_not_block_later_messages() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    std::fs::write(world.path("poison.txt"), b"ALWAYS 502").unwrap();
+    // Queue a permanently-502 upload directly, followed by a normal answer.
+    let history = zosima::history::History::open(&world.place.database("zosima"), "")
+        .await
+        .unwrap();
+    let poison_id = history
+        .send(None, "", Some(world.path("poison.txt").to_str().unwrap()))
+        .await
+        .unwrap();
+    t.user("after poison");
+    t.gets("HEARD after poison").await;
+    let err = world
+        .place
+        .sql(
+            "zosima",
+            &format!("select error from messages where id = {poison_id}"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        err.first().is_some_and(|e| e.contains("502")),
+        "expected error recorded for poison message: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn multipart_retry_does_not_duplicate_first_part() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    // Fail the 2nd plain-text sendMessage once (index 1, after part 1 succeeded at index 0).
+    t.chat.lock().unwrap().fail_plain_after = Some(1);
+    t.user("run: for i in $(seq 1300); do echo partline $i; done; echo BAD FORMAT");
+    t.gets("BAD FORMAT\n").await;
+    let texts = t.texts();
+    assert_eq!(
+        texts.iter().filter(|t| t.contains("partline 1\n")).count(),
+        1,
+        "part 1 was duplicated: {texts:#?}"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.contains("partline 1300\n"))
+            .count(),
+        1,
+        "last part missing or duplicated: {texts:#?}"
+    );
+}
+
+#[tokio::test]
+async fn slow_or_flaky_download_does_not_block_stop_and_preserves_order() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    // Start a long-running task so we can test /stop during a slow download.
+    t.user("run: touch running; while [ ! -e go ]; do sleep 0.1; done");
+    wait_for(|| world.path("running").exists()).await;
+
+    // Queue a slow file download (5 s) followed immediately by a plain message and /stop.
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_SLOW", "file_name": "slow.txt"}, "caption": "first-file"}),
+    );
+    wait_for(|| t.chat.lock().unwrap().slow_downloading).await;
+
+    let started = Instant::now();
+    t.user("/stop");
+    t.gets("Task 1 is stopped.").await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "/stop waited for slow download: {:?}",
+        started.elapsed()
+    );
+    world.is_state(1, "waiting").await;
+
+    // Flaky download retries once and succeeds.
+    t.chat.lock().unwrap().flaky_downloads = 1;
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_FLAKY", "file_name": "flaky.txt"}, "caption": "flaky-cap"}),
+    );
+    t.user("after-flaky");
+    let (_, text) = t.gets("after-flaky").await;
+    assert!(text.contains("flaky-cap"), "{text}");
+    assert!(text.contains("[The user sent this file: "), "{text}");
+    assert!(
+        text.find("flaky-cap").unwrap() < text.find("after-flaky").unwrap(),
+        "messages arrived out of order: {text}"
+    );
+
+    // Refused download (400) mentions 20 MB limit; persistent 502 does not.
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_BIG", "file_name": "big.bin"}, "caption": "big-cap"}),
+    );
+    let (_, text) = t.gets("big-cap").await;
+    assert!(text.contains("The limit is 20 MB."), "{text}");
+
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_BROKEN", "file_name": "broken.bin"}, "caption": "broken-cap"}),
+    );
+    let (_, text) = t.gets("broken-cap").await;
+    let (_, broken_part) = text.split_once("broken-cap").unwrap();
+    assert!(broken_part.contains("could not be downloaded"), "{text}");
+    assert!(
+        !broken_part.contains("The limit is 20 MB."),
+        "transient failure blamed 20 MB limit: {broken_part}"
+    );
 }

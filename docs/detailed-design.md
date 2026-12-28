@@ -103,9 +103,9 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
     `ZOSIMA_CONTEXT` (default 1,000,000 tokens, with optional `prefix=limit` overrides per model
     family), because CLIProxyAPI does not report it. If a request still exceeds the limit, code
     first moves to the next model when it has a larger limit; otherwise it shortens the
-    conversation once automatically (keeping your messages and recent text excerpts, while
-    everything stays in PostgreSQL) so the task can recover. If that fails too, the task pauses
-    and tells you.
+    conversation once automatically (keeping the start of the conversation, your latest messages
+    and recent text excerpts, while naming any dropped messages and keeping everything in
+    PostgreSQL) so the task can recover. If that fails too, the task pauses and tells you.
 - The model may start helper agents with `zosima run`, and decides when. A helper gets one
   part of the task, works in its own conversation and returns only its answer. Code sets two
   limits: helpers cannot start more helpers, and at most three run at once per task. Your messages
