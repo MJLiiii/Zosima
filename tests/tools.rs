@@ -363,6 +363,25 @@ async fn read_handles_edge_cases_and_large_files() {
         );
     }
 
+    // FIFOs are read in a single open without losing bytes or blocking on a second open.
+    let fifo = folder.path().join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let writer_path = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        std::fs::write(writer_path, "first line from fifo\nsecond line\n").unwrap();
+    });
+    let out = run(folder.path(), "read", json!({"path": "pipe"})).await;
+    writer.join().unwrap();
+    assert!(
+        out.ok && out.text == "first line from fifo\nsecond line\n",
+        "{}",
+        out.text
+    );
+
     // `edit` refuses oversized files instead of loading them into memory.
     let big_edit = folder.path().join("big_edit");
     std::fs::write(&big_edit, "x").unwrap();
@@ -528,6 +547,36 @@ async fn sandbox_commands_are_separate_from_the_machine() {
     let log = log.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
     let read = tools.run("read", &json!({"path": log}).to_string()).await;
     assert!(read.ok, "{}", read.text);
+}
+
+#[tokio::test]
+async fn failed_command_reports_background_process_and_keeps_log() {
+    let folder = tempfile::tempdir().unwrap();
+    let out = shell(folder.path(), "sleep 30 & echo started; exit 7").await;
+    assert!(!out.ok, "{}", out.text);
+    assert!(
+        out.text.contains("still running in the background"),
+        "{}",
+        out.text
+    );
+    let log = out
+        .text
+        .split("output: ")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert!(Path::new(log).exists(), "log was deleted: {log}");
+    let stop = out
+        .text
+        .split("stop it with: ")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    let _ = shell(folder.path(), stop).await;
 }
 
 #[tokio::test]

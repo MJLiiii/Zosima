@@ -137,16 +137,21 @@ impl History {
 
     /// PostgreSQL has its own time zone, but "09:00" means the time of this machine.
     async fn use_time_zone(&self) {
-        let zone = std::env::var("TZ").ok().or_else(|| {
-            let file = std::fs::read_link("/etc/localtime").ok()?;
-            Some(file.to_str()?.split_once("zoneinfo/")?.1.to_string())
-        });
+        let zone = std::env::var("TZ")
+            .ok()
+            .map(|z| z.trim().trim_start_matches(':').to_string())
+            .filter(|z| !z.is_empty())
+            .or_else(|| {
+                let file = std::fs::read_link("/etc/localtime").ok()?;
+                let (_, zone) = file.to_str()?.split_once("zoneinfo/")?;
+                let zone = zone.trim();
+                (!zone.is_empty()).then(|| zone.to_string())
+            });
         // One that PostgreSQL does not know changes nothing. Planned times show their zone.
-        let sql = "select set_config('TimeZone', $1, false)";
-        self.db
-            .execute(sql, &[&zone.unwrap_or_default()])
-            .await
-            .ok();
+        if let Some(zone) = zone {
+            let sql = "select set_config('TimeZone', $1, false)";
+            self.db.execute(sql, &[&zone]).await.ok();
+        }
     }
 
     /// `parent` is the task that starts this one as a helper.
@@ -735,7 +740,7 @@ impl History {
         for wake in self.planned().await?.iter().take(5) {
             let text: String = wake.text.chars().take(60).collect();
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            planned += &format!("{}: {text}\n", wake.time);
+            planned += &format!("{} ({}): {text}\n", wake.id, wake.time);
         }
         if !planned.is_empty() {
             text += &format!("\nPlanned wake-ups:\n{planned}");

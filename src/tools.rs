@@ -288,6 +288,7 @@ impl Tools {
 
         let mut group = Group(Some(pid), self.grace, unit.clone());
         let status = tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await;
+        let finished = status.is_ok();
         let (ok, mut head) = match status {
             Ok(status) => {
                 let status = status?;
@@ -304,7 +305,7 @@ impl Tools {
             }
         };
         let (output, shortened) = shorten(&path)?;
-        if ok && test_kill_process_group(pid).is_ok() {
+        if finished && test_kill_process_group(pid).is_ok() {
             let stop = match &unit {
                 Some(unit) => format!("systemctl --user stop {unit}.scope"),
                 None => format!("kill -- -{}", pid.as_raw_nonzero()),
@@ -561,7 +562,11 @@ pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
     if file.take(12).read_to_end(&mut start).is_err() {
         return Ok(None); // For example a folder. Reading it as text explains it.
     }
-    Ok(match start.as_slice() {
+    Ok(media_type_bytes(&start, path))
+}
+
+fn media_type_bytes(start: &[u8], path: &Path) -> Option<&'static str> {
+    match start {
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
         [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
@@ -590,7 +595,7 @@ pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
         [0x1a, 0x45, 0xdf, 0xa3, ..] => Some("video/webm"),
         [b'%', b'P', b'D', b'F', b'-', ..] => Some("application/pdf"),
         _ => None,
-    })
+    }
 }
 
 /// A text from line `first`, or the file itself if it is an image or similar.
@@ -598,16 +603,18 @@ pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
 fn read_file(path: &Path, first: u64) -> Result<Output> {
     let meta =
         std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
-    if !meta.is_file() && !meta.file_type().is_fifo() {
+    let is_regular = meta.is_file();
+    if !is_regular && !meta.file_type().is_fifo() {
         bail!("{} is not a regular file", path.display());
-    }
-    if let Some(kind) = media_type(path)? {
-        return read_media(path, kind);
     }
 
     let file =
         std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let size = if is_regular {
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
     let mut reader = BufReader::new(file);
     let mut line_number: u64 = 1;
     let mut result = Vec::new();
@@ -627,6 +634,10 @@ fn read_file(path: &Path, first: u64) -> Result<Output> {
         }
         if !checked_start {
             checked_start = true;
+            if is_regular && let Some(kind) = media_type_bytes(chunk, path) {
+                drop(reader);
+                return read_media(path, kind);
+            }
             // Catch binary files right away, even when skipping to a later line.
             if std::str::from_utf8(trim_utf8_end(chunk)).is_err() {
                 bail!("{} is not a text file", path.display());

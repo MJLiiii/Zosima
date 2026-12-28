@@ -362,15 +362,18 @@ async fn reads_run_together(sandbox: bool) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let together = pipes.0.is_some() && pipes.1.is_some();
-        // `read` opens a file twice: first for its type, and then for its text.
-        for (path, text) in [(&a, "text of a"), (&b, "text of b")] {
-            std::fs::write(folder.join("new"), text).unwrap();
-            std::fs::rename(folder.join("new"), path).unwrap();
-        }
+        // Replace `a` with a regular file for the `edit` call that follows `read`.
+        std::fs::write(folder.join("new"), "text of a").unwrap();
+        std::fs::rename(folder.join("new"), &a).unwrap();
         // The second one ends first.
-        drop(pipes.1);
+        use std::io::Write;
+        if let Some(mut pipe) = pipes.1.take() {
+            let _ = pipe.write_all(b"text of b");
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        drop(pipes.0);
+        if let Some(mut pipe) = pipes.0.take() {
+            let _ = pipe.write_all(b"text of a");
+        }
         together
     };
     let (done, together) = tokio::join!(agent.run(&task, Some("go"), &on), answer);

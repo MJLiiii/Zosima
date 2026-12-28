@@ -115,15 +115,19 @@ impl Agent {
                 && self.history.is_running(task).await?
             {
                 let answer = item_text(&answer.value);
-                self.history
+                if self
+                    .history
                     .finish(task, &answer, self.report.as_ref())
-                    .await?;
-                return Ok(answer);
+                    .await?
+                {
+                    return Ok(answer);
+                }
+            } else {
+                bail!(
+                    "task {} is finished; give it a message to continue",
+                    task.id
+                );
             }
-            bail!(
-                "task {} is finished; give it a message to continue",
-                task.id
-            );
         }
         self.history.set_state(task, "running").await?;
         for (call, text) in interrupted {

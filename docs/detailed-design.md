@@ -230,7 +230,8 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 - Work that you asked for is different, for example "every Monday, do this". There it may do what you
   asked for.
 - **`zosima wake "TIME" "TEXT"`** plans a wake-up, for example `"2 hours"` or `"tomorrow 09:00"`.
-  `zosima wake` shows what is planned, and `zosima wake --cancel 12` removes one.
+  `zosima wake` shows what is planned, and `zosima wake --cancel 12` removes one. On Telegram,
+  `/wake` lists planned wake-ups and `/wake cancel 12` cancels one without waking the model.
 - **A wake-up is a message that Zosima sends to itself.** It waits in PostgreSQL like your messages,
   so it survives a restart. If the machine was off, it comes late, but it comes.
 - Each wake-up is a new task. So the text must say everything that the task needs.

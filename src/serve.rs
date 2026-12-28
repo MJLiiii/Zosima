@@ -21,11 +21,12 @@ const DATABASE_PATIENCE: Duration = Duration::from_secs(5);
 /// Tell the user when the model cannot be used for longer than this.
 const LONG_WAIT: Duration = Duration::from_secs(120);
 
-const COMMANDS: [(&str, &str); 4] = [
+const COMMANDS: [(&str, &str); 5] = [
     ("new", "Start a new task"),
     ("tasks", "List the tasks, and the tokens used today"),
     ("stop", "Stop a task and its commands"),
     ("model", "Show or choose the model"),
+    ("wake", "Show or cancel planned wake-ups"),
 ];
 
 const HELLO: &str = "\
@@ -39,6 +40,7 @@ another task, reply to one of its messages.
 /stop stops a task and its commands. With several tasks: /stop NUMBER, or reply to a message of \
 the task.
 /model shows the models, and /model NAME chooses one.
+/wake lists planned wake-ups, and /wake cancel NUMBER cancels one.
 /rollback goes back to the system before the last change.";
 
 struct Service {
@@ -187,6 +189,9 @@ impl Service {
             "tasks" => {
                 tokio::spawn(async move { service.list().await });
             }
+            "wake" => {
+                tokio::spawn(async move { service.wake(&rest).await });
+            }
             "model" if rest.is_empty() => {
                 tokio::spawn(async move { service.show_models().await });
             }
@@ -311,7 +316,13 @@ impl Service {
             }
         }
         // Without a choice, the task that a plain message would reach.
-        let Some(id) = task.or(running.keys().last().copied()) else {
+        let default = running
+            .iter()
+            .rev()
+            .find(|(_, task)| !task.silent)
+            .or_else(|| running.iter().next_back())
+            .map(|(&id, _)| id);
+        let Some(id) = task.or(default) else {
             return self.say("No task is running.").await;
         };
         let Some(this) = running.get(&id) else {
@@ -411,6 +422,44 @@ impl Service {
                 "PostgreSQL does not answer. {}",
                 names(&lock(&self.running))
             ),
+        };
+        self.say(&text).await;
+    }
+
+    async fn wake(&self, rest: &str) {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        let text = match parts.as_slice() {
+            [] => {
+                let search = async { self.setup.history().await?.planned().await };
+                match tokio::time::timeout(Duration::from_secs(5), search).await {
+                    Ok(Ok(wakes)) if wakes.is_empty() => "No wake-ups are planned.".into(),
+                    Ok(Ok(wakes)) => {
+                        let mut text = String::from("Planned wake-ups:\n");
+                        for wake in wakes {
+                            let body: String = wake.text.chars().take(120).collect();
+                            let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                            text += &format!("{} ({}): {body}\n", wake.id, wake.time);
+                        }
+                        text += "\nCancel one with /wake cancel NUMBER.";
+                        text
+                    }
+                    _ => "PostgreSQL does not answer.".into(),
+                }
+            }
+            [action, number] if action.eq_ignore_ascii_case("cancel") => {
+                let Ok(id) = number.trim_start_matches('#').parse::<i64>() else {
+                    return self.say("Write it like this: /wake cancel 12").await;
+                };
+                let cancel = async { self.setup.history().await?.cancel(id).await };
+                match tokio::time::timeout(Duration::from_secs(5), cancel).await {
+                    Ok(Ok(true)) => format!("Canceled wake-up {id}."),
+                    Ok(Ok(false)) => format!(
+                        "There is no wake-up {id}. The daily look is the setting ZOSIMA_DAILY."
+                    ),
+                    _ => "PostgreSQL does not answer.".into(),
+                }
+            }
+            _ => "Write it like this: /wake or /wake cancel 12".into(),
         };
         self.say(&text).await;
     }

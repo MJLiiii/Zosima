@@ -405,8 +405,30 @@ async fn wakes_up_silently() {
     assert!(list.starts_with(&format!("{id} at 2")), "{list}");
     world.telegram.user("/tasks");
     let (_, text) = world.telegram.gets("Planned wake-ups:").await;
+    assert!(text.contains(&format!("{id} (")), "{text}");
     assert!(text.contains("run: echo never"), "{text}");
-    assert!(wake(&world, &["--cancel", &id]).0);
+
+    // /wake shows planned wake-ups and cancels them directly on Telegram.
+    world.telegram.user("/wake");
+    let (_, text) = world.telegram.gets("Cancel one with /wake cancel").await;
+    assert!(text.contains(&format!("{id} (")), "{text}");
+    world.telegram.user("/wake foo");
+    world
+        .telegram
+        .gets("Write it like this: /wake or /wake cancel 12")
+        .await;
+    world.telegram.user(&format!("/wake cancel #{id}"));
+    world
+        .telegram
+        .gets(&format!("Canceled wake-up {id}."))
+        .await;
+    world.telegram.user(&format!("/wake cancel {id}"));
+    world
+        .telegram
+        .gets(&format!("There is no wake-up {id}."))
+        .await;
+    world.telegram.user("/wake");
+    world.telegram.gets("No wake-ups are planned.").await;
     assert!(!wake(&world, &["--cancel", &id]).0);
     assert_eq!(wake(&world, &[]), (true, String::new()));
 
@@ -494,6 +516,19 @@ async fn times_are_those_of_the_machine() {
             "{output}"
         );
     }
+    // POSIX TZ with leading colon works, and empty TZ does not fail.
+    let mut command = world.command(&["wake", "2099-01-02 09:00", "colon"]);
+    let output = command.env("TZ", ":Asia/Tokyo").output().unwrap();
+    let output = String::from_utf8(output.stdout).unwrap();
+    assert!(output.contains("2099-01-02 09:00 JST"), "{output}");
+
+    let mut command = world.command(&["wake", "2099-01-03 09:00", "empty"]);
+    let output = command.env("TZ", "").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]
@@ -787,6 +822,36 @@ async fn file_is_not_uploaded_twice_when_text_fails() {
     );
     let (_, reply) = t.gets("about file").await;
     assert!(reply.contains("[task 1 · "), "{reply}");
+}
+
+#[tokio::test]
+async fn plain_stop_prefers_user_task_over_silent_wake_up() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("run: touch u1; while [ ! -e go1 ]; do sleep 0.1; done");
+    wait_for(|| world.path("u1").exists()).await;
+
+    let done = world
+        .command(&[
+            "wake",
+            "1 second",
+            "run: touch s2; while [ ! -e go2 ]; do sleep 0.1; done",
+        ])
+        .output()
+        .unwrap();
+    assert!(done.status.success());
+    wait_for(|| world.path("s2").exists()).await;
+
+    // Plain /stop targets user task 1, not the newer silent wake-up task 2.
+    t.user("/stop");
+    t.gets("Stopping task 1:").await;
+    world.is_state(1, "waiting").await;
+    assert_eq!(world.state(2).await, "running");
+
+    // Explicit /stop 2 stops the silent task.
+    t.user("/stop 2");
+    t.gets("Task 2 is stopped.").await;
+    world.is_state(2, "waiting").await;
 }
 
 #[tokio::test]
