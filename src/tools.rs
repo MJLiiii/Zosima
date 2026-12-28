@@ -3,11 +3,13 @@
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getgid, getuid, kill_process_group, test_kill_process_group};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -28,6 +30,8 @@ const MAX_LINE_COUNT_BYTES: u64 = 10_000_000;
 /// Time limit for `read`, so that a pipe with no writer cannot hang the task.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT: u64 = 120;
+/// Largest `timeout_seconds` accepted by `shell`, so Tokio timers cannot overflow.
+const MAX_TIMEOUT: u64 = 86_400;
 /// Counts the commands of this process, for their names.
 static COMMANDS: AtomicU32 = AtomicU32::new(0);
 /// The most memory that one command may use.
@@ -67,6 +71,7 @@ pub struct Tools {
     /// Added to the environment of commands.
     env: Vec<(&'static str, String)>,
     grace: Duration,
+    read_timeout: Duration,
     /// The start of the names of systemd units and output files.
     name: String,
 }
@@ -203,6 +208,7 @@ impl Tools {
             sandbox: None,
             env: Vec::new(),
             grace: Duration::from_secs(5),
+            read_timeout: READ_TIMEOUT,
             name: names(),
         }
     }
@@ -232,6 +238,12 @@ impl Tools {
         self
     }
 
+    /// How long `read` waits on a pipe before failing.
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
     /// Problems are reported to the model as a result, so that it can correct
     /// itself.
     pub async fn run(&self, name: &str, arguments: &str) -> Output {
@@ -254,6 +266,9 @@ impl Tools {
         if timeout == 0 {
             bail!("timeout_seconds must be at least 1");
         }
+        if timeout > MAX_TIMEOUT {
+            bail!("timeout_seconds must be at most {MAX_TIMEOUT}");
+        }
 
         // Output goes to a file and not a pipe. A process that the command leaves
         // running then cannot keep us waiting, and can still write.
@@ -267,7 +282,7 @@ impl Tools {
 
         let unit = has_units().then_some(name);
         let child = self
-            .command("bash", true, unit.as_deref())
+            .command("bash", true, unit.as_deref())?
             .arg("-c")
             .arg(command)
             .stdin(Stdio::null())
@@ -306,8 +321,9 @@ impl Tools {
                 (status.success(), head)
             }
             Err(_) => {
-                // Stop the process group off the async worker threads.
-                let _ = tokio::task::spawn_blocking(move || drop(group)).await;
+                // Stop the process group off the async worker threads, and wait
+                // so the log file is complete before reading it.
+                let _ = tokio::task::spawn_blocking(move || group.stop()).await;
                 (false, format!("[stopped after {timeout} s: time limit]"))
             }
         };
@@ -337,7 +353,7 @@ impl Tools {
 
     /// A command that starts in the folder, and in the sandbox if there is one.
     /// With `unit`, it runs in its own systemd unit with a memory limit.
-    fn command(&self, program: &str, internet: bool, unit: Option<&str>) -> Command {
+    fn command(&self, program: &str, internet: bool, unit: Option<&str>) -> Result<Command> {
         let start = |program: &str| {
             let Some(unit) = unit else {
                 return Command::new(program);
@@ -359,16 +375,17 @@ impl Tools {
             command
                 .current_dir(&self.folder)
                 .envs(self.env.iter().cloned());
-            return command;
+            return Ok(command);
         };
         // Everything is separate from the machine. pasta adds the internet, but not
         // the services that listen only on this machine.
         let mut command = start(if internet { "pasta" } else { "bwrap" });
         if internet {
-            let _ = std::fs::write(
-                self.logs.join("resolv.conf"),
-                format!("nameserver {NAMES}\n"),
-            );
+            std::fs::create_dir_all(&self.logs)
+                .with_context(|| format!("cannot create {}", self.logs.display()))?;
+            let names = self.logs.join("resolv.conf");
+            std::fs::write(&names, format!("nameserver {NAMES}\n"))
+                .with_context(|| format!("cannot write {}", names.display()))?;
             command.args([
                 "--quiet",
                 "--config-net",
@@ -431,14 +448,14 @@ impl Tools {
             command.args(["--setenv", name, value]);
         }
         command.arg("--").arg(program);
-        command
+        Ok(command)
     }
 
     /// Runs `read` or `edit` in the sandbox. A check of the path would not be
     /// enough: a program in the sandbox can replace a file with a link.
     async fn inside(&self, name: &str, arguments: &str) -> Result<Output> {
         let mut child = self
-            .command(SANDBOX_PROGRAM, false, None)
+            .command(SANDBOX_PROGRAM, false, None)?
             .args(["tool", name])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -448,7 +465,12 @@ impl Tools {
             .context("cannot start the sandbox")?;
         let mut stdin = child.stdin.take().context("no input")?;
         let send = async move { stdin.write_all(arguments.as_bytes()).await };
-        let (sent, output) = tokio::join!(send, child.wait_with_output());
+        let limit = self.read_timeout + Duration::from_secs(10);
+        let (sent, output) = tokio::time::timeout(limit, async {
+            tokio::join!(send, child.wait_with_output())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the sandbox timed out after {} s", limit.as_secs()))?;
         let output = output?;
         let Ok(mut result) = serde_json::from_slice::<Value>(&output.stdout) else {
             sent?;
@@ -467,19 +489,9 @@ impl Tools {
     async fn read(&self, args: &Value) -> Result<Output> {
         let path = self.path(args)?;
         let first = whole_number(args, "first_line")?.unwrap_or(1).max(1);
-        let display = path.display().to_string();
+        let timeout = self.read_timeout;
         // On its own thread, so that several can read at the same time.
-        tokio::time::timeout(
-            READ_TIMEOUT,
-            tokio::task::spawn_blocking(move || read_file(&path, first)),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "reading {display} timed out after {} s",
-                READ_TIMEOUT.as_secs()
-            )
-        })??
+        tokio::task::spawn_blocking(move || read_file(&path, first, timeout)).await?
     }
 
     fn edit(&self, args: &Value) -> Result<String> {
@@ -494,7 +506,11 @@ impl Tools {
             }
             let mut file = std::fs::File::create_new(&path)
                 .with_context(|| format!("cannot create {}", path.display()))?;
-            file.write_all(new.as_bytes())?;
+            if let Err(error) = file.write_all(new.as_bytes()).and_then(|()| file.flush()) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(error).with_context(|| format!("cannot write {}", path.display()));
+            }
             return Ok(format!("Created {}", path.display()));
         }
 
@@ -514,6 +530,9 @@ impl Tools {
         if !meta.is_file() {
             bail!("{} is not a regular file", path.display());
         }
+        if meta.permissions().readonly() {
+            bail!("{} is read-only", path.display());
+        }
         if meta.len() > MAX_EDIT {
             bail!(
                 "{} is larger than {} MB; edit it with shell instead",
@@ -527,20 +546,27 @@ impl Tools {
             0 => bail!("old_text is not in the file"),
             n => bail!("old_text is in the file {n} times; include more text around it"),
         }
-        write_atomic(
-            &real,
-            content.replacen(old, new, 1).as_bytes(),
-            meta.permissions(),
-        )
-        .with_context(|| format!("cannot write {}", real.display()))?;
+        let updated = content.replacen(old, new, 1);
+        if meta.nlink() > 1 {
+            // Preserve hard links instead of replacing only this directory entry.
+            std::fs::write(&real, updated.as_bytes())
+                .with_context(|| format!("cannot write {}", real.display()))?;
+        } else {
+            write_atomic(&real, updated.as_bytes(), meta.permissions())
+                .with_context(|| format!("cannot write {}", real.display()))?;
+        }
         Ok(format!("Changed {}", path.display()))
     }
 
     fn path(&self, args: &Value) -> Result<PathBuf> {
         let path = text(args, "path")?;
-        Ok(match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-            (Some(rest), Some(home)) => Path::new(&home).join(rest),
-            _ => self.folder.join(path), // An absolute path replaces the folder.
+        Ok(match std::env::var_os("HOME") {
+            Some(home) if path == "~" => PathBuf::from(home),
+            Some(home) => match path.strip_prefix("~/") {
+                Some(rest) => Path::new(&home).join(rest),
+                None => self.folder.join(path), // An absolute path replaces the folder.
+            },
+            None => self.folder.join(path),
         })
     }
 }
@@ -600,31 +626,54 @@ impl Group {
         self.pid = None;
         self.child = None;
     }
+
+    fn stop(mut self) {
+        let Some(pid) = self.pid.take() else { return };
+        stop_group(self.child.take(), pid, self.grace, self.unit.take());
+    }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
         let Some(pid) = self.pid.take() else { return };
-        if let Some(unit) = &self.unit {
-            // Also stops processes that left the group.
-            stop_units(&format!("{unit}.scope"));
-        }
-        let _ = kill_process_group(pid, Signal::TERM);
-        let start = Instant::now();
-        while start.elapsed() < self.grace {
-            // Reap through Child so Tokio does not later reap a reused PID.
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.try_wait();
+        let child = self.child.take();
+        let unit = self.unit.take();
+        let grace = self.grace;
+        let stop = move || stop_group(child, pid, grace, unit);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if std::thread::Builder::new()
+                .name("zosima-stop".into())
+                .spawn(stop)
+                .is_err()
+            {
+                let _ = kill_process_group(pid, Signal::KILL);
             }
-            if matches!(test_kill_process_group(pid), Err(Errno::SRCH)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        } else {
+            stop();
         }
-        let _ = kill_process_group(pid, Signal::KILL);
-        if let Some(child) = self.child.as_mut() {
+    }
+}
+
+fn stop_group(mut child: Option<Child>, pid: Pid, grace: Duration, unit: Option<String>) {
+    let _ = kill_process_group(pid, Signal::TERM);
+    if let Some(unit) = &unit {
+        // Also stops processes that left the group.
+        stop_units(&format!("{unit}.scope"));
+    }
+    let start = Instant::now();
+    while start.elapsed() < grace {
+        // Reap through Child so Tokio does not later reap a reused PID.
+        if let Some(child) = child.as_mut() {
             let _ = child.try_wait();
         }
+        if matches!(test_kill_process_group(pid), Err(Errno::SRCH)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = kill_process_group(pid, Signal::KILL);
+    if let Some(child) = child.as_mut() {
+        let _ = child.try_wait();
     }
 }
 
@@ -669,13 +718,25 @@ fn media_type_bytes(start: &[u8], path: &Path) -> Option<&'static str> {
         [0xff, 0xf1 | 0xf9, ..] => Some("audio/aac"),
         // Layer 2 or 3. Layer 1 would include the first bytes of UTF-16 text.
         [0xff, second, ..] if matches!(second & 0xe6, 0xe2 | 0xe4) => Some("audio/mpeg"),
-        [_, _, _, _, b'f', b't', b'y', b'p', brand @ ..] => match brand {
-            b"M4A " | b"M4B " => Some("audio/mp4"),
-            b"qt  " => Some("video/quicktime"),
-            // HEIC and AVIF are images in the same container.
-            b"heic" | b"heix" | b"mif1" | b"msf1" | b"avif" | b"avis" => None,
-            _ => Some("video/mp4"),
-        },
+        [a, b, c, d, b'f', b't', b'y', b'p', b1, b2, b3, b4]
+            if {
+                let box_size = u32::from_be_bytes([*a, *b, *c, *d]);
+                box_size == 1 || (12..=65_536).contains(&box_size)
+            } =>
+        {
+            match [*b1, *b2, *b3, *b4] {
+                [b'M', b'4', b'A', b' '] | [b'M', b'4', b'B', b' '] => Some("audio/mp4"),
+                [b'q', b't', b' ', b' '] => Some("video/quicktime"),
+                // HEIC and AVIF are images in the same container.
+                [b'h', b'e', b'i', b'c']
+                | [b'h', b'e', b'i', b'x']
+                | [b'm', b'i', b'f', b'1']
+                | [b'm', b's', b'f', b'1']
+                | [b'a', b'v', b'i', b'f']
+                | [b'a', b'v', b'i', b's'] => None,
+                _ => Some("video/mp4"),
+            }
+        }
         [0x1a, 0x45, 0xdf, 0xa3, ..] if path.extension().is_some_and(|e| e == "weba") => {
             Some("audio/webm")
         }
@@ -685,24 +746,95 @@ fn media_type_bytes(start: &[u8], path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Reads a FIFO opened with `O_NONBLOCK` using `poll` so that a pipe with no
+/// writer fails at `deadline` instead of leaking a blocking thread.
+struct FifoReader {
+    file: std::fs::File,
+    deadline: Instant,
+    timeout: Duration,
+    display: String,
+}
+
+impl FifoReader {
+    fn timed_out(&self) -> std::io::Error {
+        let message = if self.timeout.as_secs() > 0 {
+            format!(
+                "reading {} timed out after {} s",
+                self.display,
+                self.timeout.as_secs()
+            )
+        } else {
+            format!("reading {} timed out", self.display)
+        };
+        std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+    }
+}
+
+impl Read for FifoReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
+                return Err(self.timed_out());
+            };
+            let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
+            let wait = Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            match poll(&mut fds, Some(&wait)) {
+                Ok(0) => return Err(self.timed_out()),
+                Ok(_) => match self.file.read(buf) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    other => return other,
+                },
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(std::io::Error::from(error)),
+            }
+        }
+    }
+}
+
 /// A text from line `first`, or the file itself if it is an image or similar.
 /// Streams text files so that a large file cannot exhaust the service's memory.
-fn read_file(path: &Path, first: u64) -> Result<Output> {
+fn read_file(path: &Path, first: u64, timeout: Duration) -> Result<Output> {
     let meta =
         std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let is_regular = meta.is_file();
-    if !is_regular && !meta.file_type().is_fifo() {
+    if !meta.is_file() && !meta.file_type().is_fifo() {
         bail!("{} is not a regular file", path.display());
     }
 
-    let file =
-        std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let size = if is_regular {
-        file.metadata().map(|m| m.len()).unwrap_or(0)
+    // Open with O_NONBLOCK so a FIFO with no writer never blocks in open(2),
+    // and re-check the opened file's metadata to avoid a TOCTOU swap.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if meta.is_file() {
+        read_stream(BufReader::new(file), path, true, meta.len(), first)
+    } else if meta.file_type().is_fifo() {
+        let reader = FifoReader {
+            file,
+            deadline: Instant::now() + timeout,
+            timeout,
+            display: path.display().to_string(),
+        };
+        read_stream(BufReader::new(reader), path, false, 0, first)
     } else {
-        0
-    };
-    let mut reader = BufReader::new(file);
+        bail!("{} is not a regular file", path.display());
+    }
+}
+
+fn read_stream<R: Read>(
+    mut reader: BufReader<R>,
+    path: &Path,
+    is_regular: bool,
+    size: u64,
+    first: u64,
+) -> Result<Output> {
     let mut line_number: u64 = 1;
     let mut result = Vec::new();
     let mut current_line = Vec::new();
@@ -713,9 +845,15 @@ fn read_file(path: &Path, first: u64) -> Result<Output> {
     let mut counted_all = true;
 
     loop {
-        let chunk = reader
-            .fill_buf()
-            .with_context(|| format!("cannot read {}", path.display()))?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(anyhow::anyhow!("{error}"));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", path.display()));
+            }
+        };
         if chunk.is_empty() {
             break;
         }
@@ -968,7 +1106,11 @@ fn unit_has_processes(unit: &str) -> bool {
         "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/zosima.slice"
     ));
     if slice.is_dir() {
-        return std::fs::read_to_string(slice.join(unit).join("cgroup.procs"))
+        let dir = slice.join(unit);
+        if let Ok(events) = std::fs::read_to_string(dir.join("cgroup.events")) {
+            return events.lines().any(|line| line.trim() == "populated 1");
+        }
+        return std::fs::read_to_string(dir.join("cgroup.procs"))
             .is_ok_and(|procs| !procs.trim().is_empty());
     }
     std::process::Command::new("systemctl")

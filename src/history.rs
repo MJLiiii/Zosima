@@ -21,6 +21,8 @@ pub struct Task {
     pub folder: String,
     /// Its tools see only its folder.
     pub sandbox: bool,
+    /// Set when this task is a helper of another task.
+    pub parent: Option<i64>,
 }
 
 /// One item of a conversation, and the model that made it (empty for others).
@@ -189,7 +191,10 @@ impl History {
     pub async fn open_task(&self, id: i64) -> Result<Task> {
         let row = self
             .db
-            .query_opt("select folder, sandbox from tasks where id = $1", &[&id])
+            .query_opt(
+                "select folder, sandbox, parent from tasks where id = $1",
+                &[&id],
+            )
             .await?
             .with_context(|| format!("there is no task {id}"))?;
         // Held until this program ends, also when it crashes.
@@ -204,6 +209,7 @@ impl History {
             id,
             folder: row.get(0),
             sandbox: row.get(1),
+            parent: row.get(2),
         })
     }
 

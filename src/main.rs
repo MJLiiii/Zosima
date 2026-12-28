@@ -115,7 +115,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     }
 
     // Set by the shell tool. Then this is a helper.
-    let parent = match std::env::var(PARENT) {
+    let caller_parent = match std::env::var(PARENT) {
         Err(_) => None,
         Ok(value) if value == NO_HELPERS => {
             bail!("a helper cannot start helpers; do this part yourself")
@@ -128,13 +128,24 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
 
     let history = setup.history().await?;
-    if let Some(parent) = parent {
-        history.take_helper_place(parent).await?;
-    }
     let task = match (old_task, message) {
-        (Some(id), _) => history.open_task(id).await?,
+        (Some(id), _) => {
+            let task = history.open_task(id).await?;
+            if let Some(parent) = caller_parent
+                && task.parent == Some(parent)
+            {
+                history.take_helper_place(parent).await?;
+            }
+            if task.sandbox {
+                check_sandbox_folder(Path::new(&task.folder), &setup.home)?;
+            }
+            task
+        }
         (None, Some(text)) => {
-            let model = match (model, parent) {
+            if let Some(parent) = caller_parent {
+                history.take_helper_place(parent).await?;
+            }
+            let model = match (model, caller_parent) {
                 (Some(model), _) => model,
                 (None, Some(parent)) => history.models_of(parent).await?,
                 (None, None) => setup.model.clone(),
@@ -142,27 +153,18 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             let title: String = text.chars().take(100).collect();
             let folder = std::env::current_dir()?;
             if sandbox {
-                let real_folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
-                let real_home = setup
-                    .home
-                    .canonicalize()
-                    .unwrap_or_else(|_| setup.home.clone());
-                if real_home.starts_with(&real_folder) || is_protected_dir(&real_folder) {
-                    bail!(
-                        "the sandbox can write in this folder; start it in a dedicated folder \
-                         below your home (not home, /tmp, or a system directory)"
-                    );
-                }
+                check_sandbox_folder(&folder, &setup.home)?;
             }
             let folder = folder.display().to_string();
             history
-                .new_task(&title, &folder, &model, parent, sandbox)
+                .new_task(&title, &folder, &model, caller_parent, sandbox)
                 .await?
         }
         (None, None) => bail!("what is the task?\n\n{HELP}"),
     };
 
-    let mut agent = setup.agent(history, &task, parent.is_some(), None).await?;
+    let is_helper = task.parent.is_some();
+    let mut agent = setup.agent(history, &task, is_helper, None).await?;
     // Progress is for people. Another program only gets the answer.
     let watched = std::io::stderr().is_terminal();
     let show = move |event: Event<'_>| {
@@ -184,7 +186,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
     match &result {
         Ok(answer) => {
-            if parent.is_some() {
+            if is_helper {
                 // Helpers return only their final answer; clean up anything they left running.
                 tools::stop_all(task.id);
             }
@@ -279,13 +281,27 @@ impl Setup {
 async fn send(args: impl Iterator<Item = String>) -> Result<()> {
     let mut args = args.peekable();
     let mut file = None;
-    if args.next_if(|arg| arg == "--file").is_some() {
-        let path = args.next().context("--file needs a path")?;
-        let path = std::fs::canonicalize(&path).with_context(|| format!("cannot read {path}"))?;
-        if !path.is_file() {
-            bail!("{} is not a file", path.display());
+    while let Some(option) = args.next_if(|arg| arg.starts_with('-') && arg != "-") {
+        match option.as_str() {
+            "--" => break,
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--file" => {
+                if file.is_some() {
+                    bail!("only one --file can be sent at a time");
+                }
+                let path = args.next().context("--file needs a path")?;
+                let path =
+                    std::fs::canonicalize(&path).with_context(|| format!("cannot read {path}"))?;
+                if !path.is_file() {
+                    bail!("{} is not a file", path.display());
+                }
+                file = Some(path.display().to_string());
+            }
+            other => bail!("unknown option {other}\n\n{HELP}"),
         }
-        file = Some(path.display().to_string());
     }
     let mut text = args.collect::<Vec<_>>().join(" ");
     if text == "-" {
@@ -316,6 +332,11 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
 
 /// Plans a wake-up, or shows and cancels them.
 async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let first = args.next();
+    if matches!(first.as_deref(), Some("--help" | "-h")) {
+        println!("{HELP}");
+        return Ok(());
+    }
     let task = match std::env::var(PARENT) {
         Err(_) => None,
         Ok(value) if value == NO_HELPERS => {
@@ -323,7 +344,6 @@ async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         Ok(value) => Some(value.parse().with_context(|| format!("wrong {PARENT}"))?),
     };
-    let first = args.next();
     let rest = args.collect::<Vec<_>>().join(" ");
     let history = Setup::read()?.history().await?;
     match first.as_deref() {
@@ -333,12 +353,13 @@ async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
         }
         Some("--cancel") => {
-            let id = rest.parse().context("the ID is a number")?;
+            let id = rest.trim().parse().context("the ID is a number")?;
             if !history.cancel(id).await? {
                 bail!("there is no wake-up {id}. The daily look is the setting ZOSIMA_DAILY");
             }
             println!("canceled");
         }
+        Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}\n\n{HELP}"),
         Some(_) if rest.trim().is_empty() => bail!("what is the task?\n\n{HELP}"),
         Some(time) => {
             let wake = history.plan(time, rest.trim(), task).await?;
@@ -366,28 +387,41 @@ fn notes(home: &Path) -> String {
     }
 }
 
-fn is_protected_dir(path: &Path) -> bool {
-    matches!(
-        path.to_str(),
-        Some(
-            "/" | "/tmp"
-                | "/etc"
-                | "/var"
-                | "/run"
-                | "/nix"
-                | "/usr"
-                | "/bin"
-                | "/sbin"
-                | "/lib"
-                | "/lib64"
-                | "/dev"
-                | "/proc"
-                | "/sys"
-                | "/boot"
-                | "/root"
-                | "/home"
-        )
-    )
+fn check_sandbox_folder(folder: &Path, home: &Path) -> Result<()> {
+    let real_folder = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    let real_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    if real_home.starts_with(&real_folder) || is_protected_dir(&real_folder, &real_home) {
+        bail!(
+            "the sandbox can write in this folder; start it in a dedicated folder \
+             below your home (not home, /tmp, a system directory, or Zosima/credential config)"
+        );
+    }
+    Ok(())
+}
+
+fn is_protected_dir(path: &Path, home: &Path) -> bool {
+    if matches!(path.to_str(), Some("/" | "/tmp" | "/home")) {
+        return true;
+    }
+    const SYSTEM_DIRS: &[&str] = &[
+        "/etc", "/var", "/run", "/nix", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/dev", "/proc",
+        "/sys", "/boot", "/root",
+    ];
+    if SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir)) {
+        return true;
+    }
+    const HOME_PROTECTED: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".config/zosima",
+        ".local/state/zosima",
+        "Notes",
+    ];
+    HOME_PROTECTED
+        .iter()
+        .any(|sub| path.starts_with(home.join(sub)))
 }
 
 fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
@@ -440,13 +474,37 @@ async fn instructions(task: &Task, gateway: &Gateway, home: &Path, is_helper: bo
     } else {
         String::new()
     };
-    let mut out = text
-        .replace("{folder}", &task.folder)
-        .replace("{task}", &task.id.to_string())
-        .replace("{models}", &models);
-    if out.contains("{notes}") {
-        out = out.replace("{notes}", &notes(home));
+    let task_id = task.id.to_string();
+    let mut cached_notes: Option<String> = None;
+    expand_template(&text, |key| match key {
+        "folder" => Some(task.folder.clone()),
+        "task" => Some(task_id.clone()),
+        "models" => Some(models.clone()),
+        "notes" => Some(cached_notes.get_or_insert_with(|| notes(home)).clone()),
+        _ => None,
+    })
+}
+
+/// Replaces `{key}` placeholders in a single pass so substituted values
+/// (such as a folder path containing `{notes}`) are never expanded again.
+fn expand_template(template: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('}') {
+            let key = &after[..end];
+            if let Some(value) = lookup(key) {
+                out.push_str(&value);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after;
     }
+    out.push_str(rest);
     out
 }
 

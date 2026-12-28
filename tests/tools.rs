@@ -180,7 +180,7 @@ async fn read_continues_a_long_file() {
 #[test]
 fn knows_media_by_the_first_bytes() {
     let folder = tempfile::tempdir().unwrap();
-    let files: [(&str, &[u8], Option<&str>); 26] = [
+    let files: [(&str, &[u8], Option<&str>); 28] = [
         ("a", b"\x89PNG\r\n\x1a\n", Some("image/png")),
         ("a", b"\xff\xd8\xff\xe0", Some("image/jpeg")),
         ("a", b"GIF89a", Some("image/gif")),
@@ -201,6 +201,8 @@ fn knows_media_by_the_first_bytes() {
         ("a", b"\0\0\0\x20ftypisom\0", Some("video/mp4")),
         ("a", b"\0\0\0\x20ftypqt  \0", Some("video/quicktime")),
         ("a", b"\0\0\0\x20ftypheic\0", None),
+        ("a", b"    ftypisom", None), // Plain text, not an ISO BMFF box size.
+        ("a", b"\0\0\0\x20ftyp", None), // Truncated header without brand.
         ("a.webm", b"\x1a\x45\xdf\xa3", Some("video/webm")),
         ("a.weba", b"\x1a\x45\xdf\xa3", Some("audio/webm")),
         ("a", b"%PDF-1.7", Some("application/pdf")),
@@ -243,10 +245,10 @@ async fn read_gives_files_to_the_model() {
 async fn read_limits_the_size_of_media() {
     let folder = tempfile::tempdir().unwrap();
     for (name, start, limit) in [
-        ("image", "GIF89a", 10),
-        ("audio", "OggS", 20),
-        ("video", "1234ftypisom", 20),
-        ("pdf", "%PDF-", 20),
+        ("image", &b"GIF89a"[..], 10),
+        ("audio", &b"OggS"[..], 20),
+        ("video", &b"\0\0\0\x20ftypisom"[..], 20),
+        ("pdf", &b"%PDF-"[..], 20),
     ] {
         let path = folder.path().join(name);
         std::fs::write(&path, start).unwrap();
@@ -680,4 +682,74 @@ async fn sandbox_time_limit_stops_everything() {
     assert!(out.text.contains("time limit"), "{}", out.text);
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert!(!folder.path().join("late").exists());
+}
+
+#[tokio::test]
+async fn read_fifo_times_out_cleanly_without_writer() {
+    let folder = tempfile::tempdir().unwrap();
+    let fifo = folder.path().join("stuck");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let tools = Tools::new(folder.path().into(), folder.path().join("logs"))
+        .with_read_timeout(Duration::from_millis(200));
+    let start = Instant::now();
+    let out = tools
+        .run("read", &json!({"path": "stuck"}).to_string())
+        .await;
+    assert!(!out.ok && out.text.contains("timed out"), "{}", out.text);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn shell_rejects_oversized_timeout() {
+    let folder = tempfile::tempdir().unwrap();
+    let out = run(
+        folder.path(),
+        "shell",
+        json!({"command": "echo hi", "timeout_seconds": u64::MAX}),
+    )
+    .await;
+    assert!(!out.ok && out.text.contains("at most"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn edit_refuses_readonly_and_preserves_hard_links() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let folder = tempfile::tempdir().unwrap();
+
+    // Read-only files must not be overwritten through atomic rename.
+    let ro = folder.path().join("readonly.txt");
+    std::fs::write(&ro, "keep me").unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let out = run(
+        folder.path(),
+        "edit",
+        json!({"path": "readonly.txt", "old_text": "keep", "new_text": "change"}),
+    )
+    .await;
+    assert!(!out.ok && out.text.contains("read-only"), "{}", out.text);
+    assert_eq!(std::fs::read_to_string(&ro).unwrap(), "keep me");
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Hard links must stay linked to the same inode after editing.
+    let a = folder.path().join("a.txt");
+    let b = folder.path().join("b.txt");
+    std::fs::write(&a, "hello world").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    let out = run(
+        folder.path(),
+        "edit",
+        json!({"path": "a.txt", "old_text": "world", "new_text": "rust"}),
+    )
+    .await;
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "hello rust");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "hello rust");
+    assert_eq!(a.metadata().unwrap().ino(), b.metadata().unwrap().ino());
+    assert_eq!(a.metadata().unwrap().nlink(), 2);
 }

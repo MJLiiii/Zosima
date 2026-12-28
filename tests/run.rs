@@ -1457,3 +1457,129 @@ async fn crash_recovery_joins_multiple_assistant_messages() {
     let answer = agent.run(&task, None, &|_| {}).await.unwrap();
     assert_eq!(answer, "Part one.\n\nPart two.");
 }
+
+#[tokio::test]
+async fn send_and_wake_cli_help_and_unknown_options() {
+    let place = Place::new().await;
+    let fake = serve(vec![]).await;
+
+    for args in [
+        &["send", "--help"][..],
+        &["send", "-h"][..],
+        &["wake", "--help"][..],
+        &["wake", "-h"][..],
+    ] {
+        let out = tokio::process::Command::from(place.program(&fake, args))
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Usage:"),
+            "{args:?}"
+        );
+    }
+
+    for args in [&["send", "--bogus"][..], &["wake", "--bogus", "hi"][..]] {
+        let out = tokio::process::Command::from(place.program(&fake, args))
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unknown option --bogus"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandbox_rejects_system_subdirs_and_sensitive_home_dirs() {
+    let place = Place::new().await;
+    let fake = serve(vec![]).await;
+    let ssh = place.folder.path().join(".ssh");
+    let config = place.folder.path().join(".config/zosima");
+    let notes = place.folder.path().join("Notes");
+    for dir in [&ssh, &config, &notes] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut dirs = vec![ssh, config, notes];
+    if std::path::Path::new("/etc/ssl").is_dir() {
+        dirs.push("/etc/ssl".into());
+    }
+    for dir in dirs {
+        let mut cmd = place.program(&fake, &["run", "--sandbox", "test"]);
+        cmd.current_dir(&dir);
+        let out = tokio::process::Command::from(cmd).output().await.unwrap();
+        assert!(!out.status.success(), "sandbox allowed {}", dir.display());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("below your home"),
+            "{}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn instructions_single_pass_prevents_placeholder_injection_from_folder() {
+    let place = Place::new().await;
+    std::fs::create_dir_all(place.folder.path().join("Notes")).unwrap();
+    std::fs::write(
+        place.folder.path().join("Notes/index.md"),
+        "TOP_SECRET_NOTE_CONTENT",
+    )
+    .unwrap();
+    let tricky = place.folder.path().join("dir-{notes}");
+    std::fs::create_dir_all(&tricky).unwrap();
+    let fake = serve(vec![answer("ok")]).await;
+
+    let mut cmd = place.program(&fake, &["run", "--sandbox", "hi"]);
+    cmd.current_dir(&tricky);
+    let out = tokio::process::Command::from(cmd).output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body = fake.body(0);
+    let instructions = body["instructions"].as_str().unwrap();
+    assert!(instructions.contains("dir-{notes}"), "{instructions}");
+    assert!(
+        !instructions.contains("TOP_SECRET_NOTE_CONTENT"),
+        "notes leaked into sandbox instructions: {instructions}"
+    );
+}
+
+#[tokio::test]
+async fn continue_preserves_non_helper_mode_when_parent_env_is_set() {
+    let place = Place::new().await;
+    let fake = serve(vec![answer("first"), answer("second")]).await;
+
+    let first = tokio::process::Command::from(place.program(&fake, &["run", "start"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Continuing a top-level task while ZOSIMA_PARENT is set must NOT turn it into a helper.
+    let mut cmd = place.program(&fake, &["run", "--continue", "1", "follow up"]);
+    cmd.env("ZOSIMA_PARENT", "999");
+    let second = tokio::process::Command::from(cmd).output().await.unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let body = fake.body(1);
+    let instructions = body["instructions"].as_str().unwrap();
+    assert!(
+        !instructions.contains("You are a helper"),
+        "top-level task turned into helper: {instructions}"
+    );
+}
