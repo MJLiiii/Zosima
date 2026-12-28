@@ -56,6 +56,7 @@ impl Gateway {
             // Between two pieces of a reply. The model may think for long.
             .read_timeout(Duration::from_secs(600))
             .build()?;
+        let url = url.trim_end_matches('/');
         Ok(Self {
             http,
             url: format!("{url}/responses"),
@@ -71,7 +72,10 @@ impl Gateway {
 
     /// The names of all models that can be used.
     pub async fn models(&self) -> Result<Vec<String>> {
-        let url = self.url.replace("/responses", "/models");
+        let url = match self.url.strip_suffix("/responses") {
+            Some(base) => format!("{base}/models"),
+            None => self.url.clone(),
+        };
         let request = self
             .http
             .get(url)
@@ -157,20 +161,42 @@ impl Gateway {
 
         let mut items = Vec::new();
         let mut buffer: Vec<u8> = Vec::new();
+        let mut saw_sse = false;
+        let mut non_sse: Vec<u8> = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             buffer.extend_from_slice(&chunk);
             // Each event has its JSON on one line that starts with "data:".
             while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=end).collect();
+                if line.starts_with(b"data:") {
+                    saw_sse = true;
+                } else if !saw_sse && non_sse.len() < 16_384 {
+                    let take = (16_384 - non_sse.len()).min(line.len());
+                    non_sse.extend_from_slice(&line[..take]);
+                }
                 if let Some(done) = handle_sse_line(&line, &mut items) {
                     return done;
                 }
             }
         }
-        if !buffer.is_empty()
-            && let Some(done) = handle_sse_line(&buffer, &mut items)
-        {
-            return done;
+        if !buffer.is_empty() {
+            if buffer.starts_with(b"data:") {
+                saw_sse = true;
+            } else if !saw_sse && non_sse.len() < 16_384 {
+                let take = (16_384 - non_sse.len()).min(buffer.len());
+                non_sse.extend_from_slice(&buffer[..take]);
+            }
+            if let Some(done) = handle_sse_line(&buffer, &mut items) {
+                return done;
+            }
+        }
+        if !saw_sse && !non_sse.is_empty() {
+            let text = String::from_utf8_lossy(&non_sse);
+            if let Ok(json) = serde_json::from_str::<Value>(text.trim())
+                && (json["error"].is_object() || json["type"] == "error")
+            {
+                return Err(Failure::from_answer(None, text.trim(), None));
+            }
         }
         Err(Failure::Temporary("the reply was cut off".into(), None))
     }
@@ -226,15 +252,17 @@ fn handle_sse_line(line: &[u8], items: &mut Vec<Value>) -> Option<Result<Reply, 
 }
 
 fn complete(mut items: Vec<Value>, mut response: Value) -> Result<Reply, Failure> {
-    if items.is_empty()
+    let has_reply = |list: &[Value]| {
+        list.iter()
+            .any(|i| i["type"] == "message" || i["type"] == "function_call")
+    };
+    if !has_reply(&items)
         && let Value::Array(output) = response["output"].take()
+        && has_reply(&output)
     {
         items = output;
     }
-    if !items
-        .iter()
-        .any(|i| i["type"] == "message" || i["type"] == "function_call")
-    {
+    if !has_reply(&items) {
         return Err(Failure::Temporary("the reply was empty".into(), None));
     }
     for item in &mut items {
@@ -310,6 +338,7 @@ fn is_context_limit(is: impl Fn(&str) -> bool, status: Option<u16>, message: &st
         "context_length_exceeded",
         "maximum context length",
         "context length exceeded",
+        "exceeds the context window",
         "token count exceeds",
         "exceeds the maximum number of tokens",
         "prompt is too long",
@@ -340,7 +369,11 @@ impl Failure {
                 .or(seconds("reset_seconds"))
                 .or(seconds("resets_at").map(|at| at.saturating_sub(now)));
             // One second more, so that we are not just too early.
-            return Self::Limit(reset.map(|s| Duration::from_secs(s + 1)).or(wait));
+            return Self::Limit(
+                reset
+                    .map(|s| Duration::from_secs(s.saturating_add(1)))
+                    .or(wait),
+            );
         }
 
         let message = match field("message") {
@@ -357,9 +390,15 @@ impl Failure {
         if is_context_limit(is, status, message) {
             return Self::ContextTooLong(reason);
         }
+        let fatal_sse = is("invalid_prompt")
+            || is("invalid_request_error")
+            || is("authentication_error")
+            || is("permission_error")
+            || is("model_not_found")
+            || is("not_found_error");
         let temporary = match status {
             Some(status) => matches!(status, 408 | 409 | 429) || status >= 500,
-            None => !is("invalid_prompt"),
+            None => !fatal_sse,
         };
         if temporary && !is("insufficient_quota") {
             Self::Temporary(reason, wait)

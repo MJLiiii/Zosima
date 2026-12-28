@@ -1594,3 +1594,74 @@ async fn reply_to_direct_notification_routes_to_task_and_unknown_reply_stop_is_s
     std::fs::write(world.path("go2"), "").unwrap();
     world.is_state(2, "finished").await;
 }
+
+#[tokio::test]
+async fn reply_to_silent_wakeup_after_new_becomes_current_task() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("one");
+    t.gets("HEARD one").await;
+
+    let done = world
+        .command(&["wake", "1 second", "run: zosima send WAKEFOUND"])
+        .output()
+        .unwrap();
+    assert!(done.status.success());
+    let (found, _) = t.gets("WAKEFOUND").await;
+    world.is_state(2, "finished").await;
+
+    // User sends /new, then replies to the earlier silent wake-up task 2.
+    t.user("/new");
+    t.gets("What is the new task?").await;
+    t.write(
+        USER,
+        "reply to wake",
+        json!({"reply_to_message": {"message_id": found}}),
+    );
+    let (_, text) = t.gets("reply to wake").await;
+    assert!(text.contains("[task 2 · "), "{text}");
+
+    // A plain follow-up must now continue task 2 instead of starting task 3.
+    t.user("plain follow up");
+    let (_, text) = t.gets("plain follow up").await;
+    assert!(text.contains("[task 2 · "), "{text}");
+}
+
+#[tokio::test]
+async fn reply_model_changes_only_replied_task_and_keeps_global_default() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("first");
+    let (first_msg, _) = t.gets("HEARD first").await;
+    t.user("/new second");
+    t.gets("HEARD second").await;
+
+    // Reply to task 1 with `/model Mini`: only task 1 changes, NOT task 2 or new tasks.
+    t.write(
+        USER,
+        "/model Mini",
+        json!({"reply_to_message": {"message_id": first_msg}}),
+    );
+    let (_, confirm) = t.gets("Task 1: x-mini").await;
+    assert!(!confirm.contains("new tasks"), "{confirm}");
+
+    // Replying `/model Mini` to an unknown message ID does not silently change another task.
+    t.write(
+        USER,
+        "/model Mini",
+        json!({"reply_to_message": {"message_id": 999_999}}),
+    );
+    t.gets("I do not know which task that message belongs to.")
+        .await;
+
+    t.user("/new third");
+    let (_, third) = t.gets("HEARD third").await;
+    assert!(third.contains("[task 3 · deepseek-flash · "), "{third}");
+
+    let models = world
+        .place
+        .sql("zosima", "select id || '|' || model from tasks order by id")
+        .await
+        .unwrap();
+    assert_eq!(models, ["1|x-mini", "2|deepseek-flash", "3|deepseek-flash"]);
+}

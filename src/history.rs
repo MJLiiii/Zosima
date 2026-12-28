@@ -68,6 +68,8 @@ pub struct Received {
 pub enum ReceiveOutcome {
     /// Already saved earlier (Telegram redelivered the update).
     Duplicate,
+    /// A reply-scoped command (such as `/model`) replied to an unknown message.
+    UnknownReply,
     /// Saved; contains the task it went to, if any.
     Saved(Option<i64>),
 }
@@ -94,6 +96,7 @@ pub enum StopOutcome {
 }
 
 /// A planned wake-up.
+#[derive(Debug)]
 pub struct Wake {
     pub id: i64,
     pub time: String,
@@ -129,31 +132,49 @@ impl History {
         // Ends by itself when the client is dropped. Errors also reach the client.
         tokio::spawn(connection);
 
-        let grant = db
-            .query_opt(
-                "select format('grant select on tasks, steps, usage, messages to %I;', rolname)
-                 from pg_roles where rolname = $1 and rolname <> current_user",
-                &[&reader],
-            )
-            .await?;
-        let grant = grant.map_or(String::new(), |row| row.get(0));
-        let setup = format!("{}\n{grant}", include_str!("schema.sql"));
+        let schema = include_str!("schema.sql");
         // The setup locks the tables, which can stop the work of other tasks. So
-        // it runs only when it is new. The comment of a table has the last one.
+        // it runs only when the schema itself is new. The comment of a table has its hash.
         let mark = "select format('comment on table tasks is %L', md5($1)),
                     obj_description(to_regclass('tasks'), 'pg_class') is not distinct from md5($1)";
-        if !db.query_one(mark, &[&setup]).await?.get::<_, bool>(1) {
+        if !db.query_one(mark, &[&schema]).await?.get::<_, bool>(1) {
             // Two programs that start together must not create the tables together.
             db.batch_execute("begin; select pg_advisory_xact_lock(0)")
                 .await?;
-            let mark = db.query_one(mark, &[&setup]).await?;
+            let mark = db.query_one(mark, &[&schema]).await?;
             if !mark.get::<_, bool>(1) {
                 // Shorter than `deadlock_timeout`, so that a working task never fails.
                 db.batch_execute("set local lock_timeout = '500ms'").await?;
-                db.batch_execute(&setup).await?;
+                db.batch_execute(schema).await?;
                 db.batch_execute(mark.get(0)).await?;
             }
             db.batch_execute("commit").await?;
+        }
+        // Grant read-only access separately only when the role is missing privileges,
+        // so alternating callers with different USER values never re-run DDL.
+        if !reader.is_empty() {
+            let grant = db
+                .query_opt(
+                    "select format('grant select on tasks, steps, usage, messages to %I;', rolname)
+                     from pg_roles
+                     where rolname = $1 and rolname <> current_user
+                         and not (
+                             has_table_privilege(rolname, 'tasks', 'SELECT')
+                             and has_table_privilege(rolname, 'steps', 'SELECT')
+                             and has_table_privilege(rolname, 'usage', 'SELECT')
+                             and has_table_privilege(rolname, 'messages', 'SELECT')
+                         )",
+                    &[&reader],
+                )
+                .await?;
+            if let Some(row) = grant {
+                db.batch_execute(
+                    "begin; select pg_advisory_xact_lock(0); set local lock_timeout = '500ms'",
+                )
+                .await?;
+                db.batch_execute(row.get(0)).await?;
+                db.batch_execute("commit").await?;
+            }
         }
         let history = Self { db };
         history.use_time_zone().await;
@@ -285,8 +306,9 @@ impl History {
         Ok(())
     }
 
-    /// The task is finished with this answer. Returns false when the user has
-    /// sent another message, so that the work goes on. The user does not get the
+    /// The task is finished with this answer. Returns false when the task was
+    /// stopped or the user has sent another message, so that the work stops or
+    /// goes on without sending a premature report. The user does not get the
     /// answer to a wake-up.
     pub async fn finish(
         &mut self,
@@ -300,13 +322,13 @@ impl History {
         let finished = change
             .execute(
                 "update tasks set state = 'finished', updated_at = now()
-                 where id = $1 and not exists (
+                 where id = $1 and state = 'running' and not exists (
                      select 1 from messages where task_id = $1 and from_user and not done)",
                 &[&task.id],
             )
             .await?
             == 1;
-        if let Some(report) = report {
+        if finished && let Some(report) = report {
             let text = format!(
                 "{}{answer}\n\n[task {} · {} · {} · {}k tokens in total]",
                 report.start,
@@ -327,6 +349,37 @@ impl History {
         }
         change.commit().await?;
         Ok(finished)
+    }
+
+    /// True when the latest assistant message step was never delivered to Telegram
+    /// (for example, a crash between `add` and `finish`), and the task already had
+    /// a user message before that step (not a silent wake-up).
+    pub async fn has_undelivered_answer(&self, task: &Task) -> Result<bool> {
+        let row = self
+            .db
+            .query_one(
+                "with last_reply as (
+                     select created_at from steps
+                     where task_id = $1 and kind = 'message' and item->>'role' = 'assistant'
+                     order by id desc limit 1
+                 )
+                 select exists (
+                     select 1 from last_reply r
+                     where exists (
+                         select 1 from messages m
+                         where m.task_id = $1 and m.from_user and m.due_at is null
+                             and m.created_at <= r.created_at
+                     )
+                     and not exists (
+                         select 1 from messages m
+                         where m.task_id = $1 and not m.from_user and m.text <> ''
+                             and m.created_at >= r.created_at
+                     )
+                 )",
+                &[&task.id],
+            )
+            .await?;
+        Ok(row.get(0))
     }
 
     /// Moves the new messages of the user into the conversation.
@@ -410,14 +463,13 @@ impl History {
         let change = self.db.transaction().await?;
         // Telegram sends a message again when we stopped before we confirmed it.
         // The number alone is not enough: another bot starts again at 1.
+        let dedup_text = if only_new { "/new" } else { text.as_str() };
         let known = change
             .query_opt(
-                "select 1 from messages where telegram_id = $1 and text = $2 and from_user
+                "select 1 from messages where telegram_id = $1 and from_user
+                     and (text = $2 or text like 'reply:% ' || $2)
                      and created_at > now() - interval '2 days' limit 1",
-                &[
-                    &message.telegram_id,
-                    &if only_new { "/new" } else { text.as_str() },
-                ],
+                &[&message.telegram_id, &dedup_text],
             )
             .await?;
         if known.is_some() {
@@ -442,17 +494,26 @@ impl History {
                     .await?
                     .map(|row| row.get(0));
             }
-            if task.is_none() {
+            if task.is_none() && !(message.models.is_some() && message.reply_to.is_some()) {
                 task = change.query_one(CURRENT_TASK, &[]).await?.get(0);
             }
         }
         if let Some(models) = &message.models {
+            let reply_scoped = message.reply_to.is_some();
+            if reply_scoped && task.is_none() {
+                return Ok(ReceiveOutcome::UnknownReply);
+            }
             let sql = "update tasks set model = $2 where id = $1";
             change.execute(sql, &[&task, models]).await?;
+            // A reply-scoped `/model` changes only that task, not CHOSEN_MODELS for new tasks.
+            let stored = match task {
+                Some(id) if reply_scoped => format!("reply:{id} {text}"),
+                _ => text,
+            };
             let sql = "insert into messages (from_user, text, telegram_id, done, created_at)
                        values (true, $1, $2, true, now() - make_interval(secs => $3))";
             change
-                .execute(sql, &[&text, &message.telegram_id, &ago])
+                .execute(sql, &[&stored, &message.telegram_id, &ago])
                 .await?;
             change.commit().await?;
             return Ok(ReceiveOutcome::Saved(task));
@@ -525,26 +586,43 @@ impl History {
     /// Plans a wake-up. PostgreSQL reads the time, like "2 hours" or "tomorrow
     /// 09:00".
     pub async fn plan(&self, time: &str, text: &str, task: Option<i64>) -> Result<Wake> {
-        // PostgreSQL would read "09:00" as "in nine hours".
-        let sql = if time.contains(':') || time.contains('-') {
-            "select $1::text::timestamptz"
-        } else {
-            "select now() + $1::text::interval"
-        };
         let help = "write the time like \"2 hours\", \"tomorrow 09:00\" or \"2027-01-31 09:00\"";
-        let sql = format!(
-            "insert into messages (from_user, text, due_at)
-             select true, $2, due from ({sql} as due) as time where due > now()
-             returning id, {TIME}, text"
-        );
+        let trimmed = time.trim();
+        // PostgreSQL would read a bare time like "09:00" as an interval ("in nine hours").
+        if trimmed.contains(':') && trimmed.chars().all(|c| c.is_ascii_digit() || c == ':') {
+            bail!("{help}");
+        }
         let mut text = clean(text);
+        if task.is_none() && text.trim() == DAILY {
+            bail!("\"{DAILY}\" is reserved for ZOSIMA_DAILY; use a different text");
+        }
         if let Some(task) = task {
             text += &format!("\n\n[Planned in task {task}]");
         }
-        let row = self.db.query_opt(&sql, &[&time, &text]).await;
-        let row = row
-            .context(help)?
-            .with_context(|| format!("{time} is in the past"))?;
+        let insert = |expr: &str| {
+            format!(
+                "insert into messages (from_user, text, due_at)
+                 select true, $2, due from ({expr} as due) as time where due > now()
+                 returning id, {TIME}, text"
+            )
+        };
+        let as_ts = insert("select $1::text::timestamptz");
+        let row = match self.db.query_opt(&as_ts, &[&time, &text]).await {
+            Ok(row) => row,
+            Err(error)
+                if error
+                    .code()
+                    .is_some_and(|c| c.code() == "22007" || c.code() == "22008") =>
+            {
+                let as_interval = insert("select now() + $1::text::interval");
+                self.db
+                    .query_opt(&as_interval, &[&time, &text])
+                    .await
+                    .context(help)?
+            }
+            Err(error) => return Err(error).context(help),
+        };
+        let row = row.with_context(|| format!("{time} is in the past"))?;
         Ok(wake(&row))
     }
 
@@ -902,8 +980,10 @@ impl History {
     }
 
     /// Returns when another program changed the running task to waiting.
-    pub async fn stop_requested(&self, id: i64) {
-        let mut was_running = false;
+    /// `already_running` is true when the caller has already marked the task `running`
+    /// before starting this watcher, preventing a first-second stop race.
+    pub async fn stop_requested(&self, id: i64, already_running: bool) {
+        let mut was_running = already_running;
         loop {
             let state = self
                 .db
@@ -917,7 +997,12 @@ impl History {
                     _ => {}
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let wait = if was_running {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(100)
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -1220,11 +1305,23 @@ fn is_locked(alias: &str) -> String {
 
 /// The newest task of the user, unless "/new" came after it.
 /// Not one that Zosima started, unless the user has replied in it.
-const CURRENT_TASK: &str = "select max(t.id) from tasks t
-    where exists (select 1 from messages m
-            where m.task_id = t.id and m.from_user and m.due_at is null)
-        and t.created_at > coalesce((select max(created_at) from messages
-            where from_user and task_id is null and due_at is null and text = '/new'), '-infinity')";
+/// Ordered by the monotonic message ID of each task's first user message so
+/// silent wake-ups replied to after `/new` become current and clock steps
+/// cannot break task routing.
+const CURRENT_TASK: &str = "select (
+    select u.task_id from (
+        select task_id, min(id) as first_msg
+        from messages
+        where from_user and due_at is null and task_id is not null
+        group by task_id
+    ) u
+    where u.first_msg > coalesce((
+        select max(id) from messages
+        where from_user and task_id is null and due_at is null and text = '/new'
+    ), 0)
+    order by u.first_msg desc, u.task_id desc
+    limit 1
+)";
 
 /// What the user chose last with /model. Null after "/model auto".
 const CHOSEN_MODELS: &str = "select nullif(substr(text, 8), 'auto') from messages

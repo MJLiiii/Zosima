@@ -174,6 +174,14 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
     // The agent uses its own connection all the time.
     let watcher = setup.history().await?;
+    // Mark `running` before starting the watcher whenever this run is guaranteed
+    // to execute, so a `/stop` arriving in the first second cannot be missed.
+    let already_running = if old_task.is_none() || message.is_some() {
+        agent.history.set_state(&task, "running").await?;
+        true
+    } else {
+        agent.history.is_running(&task).await?
+    };
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut stopped = false;
@@ -182,7 +190,10 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         _ = tokio::signal::ctrl_c() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
         _ = terminate.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
         _ = hangup.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-        _ = watcher.stop_requested(task.id) => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+        _ = watcher.stop_requested(task.id, already_running) => {
+            stopped = true;
+            Err(anyhow::Error::new(Stopped))
+        }
     };
     let is_stopped = stopped || result.as_ref().is_err_and(|e| e.is::<Stopped>());
     match &result {

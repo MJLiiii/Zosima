@@ -13,6 +13,8 @@ use tokio::task::JoinSet;
 const SAME_FAILURES: u32 = 5;
 /// Default maximum conversation length, in tokens.
 const DEFAULT_CONTEXT: i64 = 1_000_000;
+/// Maximum number of `read` calls started at the same time.
+const MAX_PARALLEL_READS: usize = 16;
 
 /// The longest conversation each model can read, in tokens.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,10 +120,15 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let last = items
-            .last()
-            .filter(|last| last.value["role"] != "assistant");
-        if interrupted.is_empty() && message.is_none() && new.is_empty() && last.is_none() {
+        let last_meaningful = items.iter().rev().find(|i| i.value["type"] != "reasoning");
+        let ended_with_assistant = last_meaningful
+            .is_some_and(|i| i.value["type"] == "message" && i.value["role"] == "assistant");
+        let mut unsent_reply = false;
+        if interrupted.is_empty()
+            && message.is_none()
+            && new.is_empty()
+            && (items.is_empty() || ended_with_assistant)
+        {
             // It stopped between the answer and the end of the task.
             if !items.is_empty() && self.history.is_running(task).await? {
                 let answer = trailing_answer(&items);
@@ -132,11 +139,27 @@ impl Agent {
                 {
                     return Ok(answer);
                 }
+                if !self.history.is_running(task).await? {
+                    bail!(Stopped);
+                }
+                unsent_reply = self.report.is_some();
             } else {
                 bail!(
                     "task {} is finished; give it a message to continue",
                     task.id
                 );
+            }
+        } else if interrupted.is_empty()
+            && ended_with_assistant
+            && self.report.is_some()
+            && self.history.has_undelivered_answer(task).await?
+        {
+            // A previous run crashed between saving the answer and `finish()`, and
+            // a follow-up message arrived before restart. Deliver the completed
+            // answer now so the user sees it before we handle the follow-up.
+            let answer = trailing_answer(&items);
+            if !answer.trim().is_empty() {
+                self.history.send(Some(task.id), &answer, None).await?;
             }
         }
         self.history.set_state(task, "running").await?;
@@ -157,6 +180,15 @@ impl Agent {
         let conversation = format!("zosima-{}", task.id);
         let mut last_failure = (String::new(), 0);
         let mut compacted = false;
+        let unsent_note = json!({
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": "[Note: your previous reply was not sent to the user because a new \
+                         message arrived first. Include anything from it the user still needs.]"
+            }]
+        });
         loop {
             items.extend(
                 self.history
@@ -171,7 +203,10 @@ impl Agent {
                 None => (models.as_str(), None),
             };
             let instructions = self.instructions.replacen("{model}", model, 1);
-            let sent_items = items_for_model(&items, model);
+            let mut sent_items = items_for_model(&items, model);
+            if unsent_reply {
+                sent_items.push(&unsent_note);
+            }
             let request = Request {
                 model,
                 instructions: &instructions,
@@ -188,6 +223,7 @@ impl Agent {
             let reply = match reply {
                 Ok(reply) => {
                     compacted = false;
+                    unsent_reply = false;
                     reply
                 }
                 Err(error)
@@ -250,6 +286,10 @@ impl Agent {
                 {
                     return Ok(text);
                 }
+                if !self.history.is_running(task).await? {
+                    bail!(Stopped);
+                }
+                unsent_reply = self.report.is_some();
                 continue; // The user has sent another message.
             }
             if !text.is_empty() {
@@ -283,6 +323,14 @@ impl Agent {
                 } else {
                     match self.shorten(task, arguments).await {
                         Ok(start) => {
+                            if !self.history.is_running(task).await? {
+                                bail!(Stopped);
+                            }
+                            on(Event::ToolEnd {
+                                ok: true,
+                                output: "",
+                            });
+                            last_failure = (String::new(), 0);
                             items = vec![Item::plain(start)];
                             break;
                         }
@@ -312,7 +360,7 @@ impl Agent {
                         );
                     }
                 }
-                let near_limit = size > limit * 85 / 100;
+                let near_limit = i128::from(size) * 100 > i128::from(limit) * 85;
                 let item = |step| {
                     output.text += &format!("\n[step {step}; conversation: {size} tokens]");
                     if near_limit {
@@ -332,19 +380,36 @@ impl Agent {
         }
     }
 
-    /// Runs the `read` calls that `calls` starts with, all at the same time. The
-    /// results are in the order of the calls.
+    /// Runs the `read` calls that `calls` starts with, up to `MAX_PARALLEL_READS`
+    /// at a time. The results are in the order of the calls.
     async fn read_together(&self, calls: &[&Value]) -> VecDeque<Output> {
+        let mut reads: Vec<String> = calls
+            .iter()
+            .take_while(|call| call["name"] == "read")
+            .map(|call| call["arguments"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let mut outputs: Vec<Option<Output>> = (0..reads.len()).map(|_| None).collect();
         let mut work = JoinSet::new();
-        let reads = calls.iter().take_while(|call| call["name"] == "read");
-        for (n, call) in reads.enumerate() {
-            let tools = self.tools.clone();
-            let arguments = call["arguments"].as_str().unwrap_or_default().to_string();
-            work.spawn(async move { (n, tools.run("read", &arguments).await) });
+        let mut next = 0;
+        while next < reads.len() || !work.is_empty() {
+            while next < reads.len() && work.len() < MAX_PARALLEL_READS {
+                let n = next;
+                next += 1;
+                let tools = self.tools.clone();
+                let arguments = std::mem::take(&mut reads[n]);
+                work.spawn(async move { (n, tools.run("read", &arguments).await) });
+            }
+            if let Some(joined) = work.join_next().await {
+                match joined {
+                    Ok((n, output)) => outputs[n] = Some(output),
+                    Err(error) => eprintln!("read task failed: {error}"),
+                }
+            }
         }
-        let mut outputs = work.join_all().await;
-        outputs.sort_by_key(|(n, _)| *n);
-        outputs.into_iter().map(|(_, output)| output).collect()
+        outputs
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Output::text(false, "Error: read task failed".into())))
+            .collect()
     }
 
     /// The context tool.
@@ -419,12 +484,22 @@ fn can_compact(items: &[Item]) -> bool {
 }
 
 /// Every call needs a result, also when the work was stopped in the middle.
+/// Matches calls to outputs in order so a provider reusing `call_id` in a later
+/// turn still detects an interrupted call.
 fn interrupted_calls(items: &[Item]) -> Vec<(Value, &'static str)> {
-    let has_result = |call: &Value| {
-        items.iter().any(|i| {
-            i.value["type"] == "function_call_output" && i.value["call_id"] == call["call_id"]
-        })
-    };
+    let mut open: Vec<&Value> = Vec::new();
+    for item in items {
+        match item.value["type"].as_str() {
+            Some("function_call") => open.push(&item.value),
+            Some("function_call_output") => {
+                let id = &item.value["call_id"];
+                if let Some(pos) = open.iter().position(|call| &call["call_id"] == id) {
+                    open.remove(pos);
+                }
+            }
+            _ => {}
+        }
+    }
     // Calls run in order, so only the first one can have started. Reads after it
     // can have started too, but they have no effect.
     let texts = std::iter::once(
@@ -434,10 +509,7 @@ fn interrupted_calls(items: &[Item]) -> Vec<(Value, &'static str)> {
     .chain(std::iter::repeat(
         "Not started, because the work was interrupted.",
     ));
-    items
-        .iter()
-        .map(|i| &i.value)
-        .filter(|i| i["type"] == "function_call" && !has_result(i))
+    open.into_iter()
         .zip(texts)
         .map(|(call, text)| (call.clone(), text))
         .collect()

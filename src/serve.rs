@@ -876,18 +876,27 @@ impl Service {
                 .await?;
             lock(&self.inbox).pop_front();
             drained_inbox = true;
-            if let ReceiveOutcome::Saved(task) = outcome {
-                if message.new && message.text.is_empty() {
-                    self.tell("What is the new task?".into());
+            match outcome {
+                ReceiveOutcome::Duplicate => {}
+                ReceiveOutcome::UnknownReply => {
+                    self.tell("I do not know which task that message belongs to.".into());
                 }
-                if let Some(models) = &message.models {
-                    let text = match task {
-                        Some(id) => format!("Task {id} and new tasks: {}", order(models)),
-                        None => format!("new tasks: {}", order(models)),
-                    };
-                    match task {
-                        Some(id) => self.tell_for(id, text),
-                        None => self.tell(text),
+                ReceiveOutcome::Saved(task) => {
+                    if message.new && message.text.is_empty() {
+                        self.tell("What is the new task?".into());
+                    }
+                    if let Some(models) = &message.models {
+                        let text = match task {
+                            Some(id) if message.reply_to.is_some() => {
+                                format!("Task {id}: {}", order(models))
+                            }
+                            Some(id) => format!("Task {id} and new tasks: {}", order(models)),
+                            None => format!("new tasks: {}", order(models)),
+                        };
+                        match task {
+                            Some(id) => self.tell_for(id, text),
+                            None => self.tell(text),
+                        }
                     }
                 }
             }

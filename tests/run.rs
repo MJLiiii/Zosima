@@ -1583,3 +1583,454 @@ async fn continue_preserves_non_helper_mode_when_parent_env_is_set() {
         "top-level task turned into helper: {instructions}"
     );
 }
+
+#[tokio::test]
+async fn finish_requires_running_and_does_not_send_report_when_unfinished() {
+    let place = Place::new().await;
+    let fake = serve(vec![]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    let report = zosima::history::Report {
+        start: "(This continues task 1)\n\n".into(),
+        started: Instant::now(),
+    };
+
+    // Give the task a done user message so `finish()` would normally enqueue a Telegram report.
+    place
+        .sql(
+            "zosima",
+            "insert into messages (task_id, from_user, text, done) values (1, true, 'hi', true)",
+        )
+        .await
+        .unwrap();
+
+    // 1. Concurrent unread user message: finish() returns false, stays running, sends NO report.
+    agent.history.set_state(&task, "running").await.unwrap();
+    place
+        .sql(
+            "zosima",
+            "insert into messages (task_id, from_user, text, done) values (1, true, 'more', false)",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !agent
+            .history
+            .finish(&task, "premature", Some(&report))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        place
+            .sql("zosima", "select state from tasks where id = 1")
+            .await
+            .unwrap(),
+        ["running"]
+    );
+    assert!(
+        place
+            .sql(
+                "zosima",
+                "select text from messages where task_id = 1 and not from_user"
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Concurrent /stop set state = 'waiting': finish() must NOT overwrite it to 'finished' or send report.
+    place
+        .sql(
+            "zosima",
+            "update messages set done = true where task_id = 1; update tasks set state = 'waiting' where id = 1",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !agent
+            .history
+            .finish(&task, "after stop", Some(&report))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        place
+            .sql("zosima", "select state from tasks where id = 1")
+            .await
+            .unwrap(),
+        ["waiting"]
+    );
+    assert!(
+        place
+            .sql(
+                "zosima",
+                "select text from messages where task_id = 1 and not from_user"
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. When running with no unread messages, finish() succeeds and inserts exactly one report.
+    agent.history.set_state(&task, "running").await.unwrap();
+    assert!(
+        agent
+            .history
+            .finish(&task, "final answer", Some(&report))
+            .await
+            .unwrap()
+    );
+    let sent = place
+        .sql(
+            "zosima",
+            "select text from messages where task_id = 1 and not from_user",
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("(This continues task 1)"));
+    assert!(sent[0].contains("final answer"));
+}
+
+#[tokio::test]
+async fn history_open_with_different_readers_does_not_lock_tables() {
+    let place = Place::new().await;
+    let database = place.database("zosima");
+    place
+        .sql("zosima", "create role reader_test login")
+        .await
+        .unwrap();
+    // Initial open creates tables and grants SELECT to reader_test once.
+    History::open(&database, "reader_test").await.unwrap();
+    History::open(&database, "").await.unwrap();
+
+    // While another connection holds a lock on `steps`, alternating readers must NOT run DDL.
+    let hold = "begin; lock table steps; select pg_sleep(3); commit";
+    let holder = place.sql("zosima", hold);
+    let opens = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for reader in ["", "reader_test", "", "reader_test"] {
+            let open =
+                tokio::time::timeout(Duration::from_secs(1), History::open(&database, reader))
+                    .await;
+            assert!(
+                open.expect("History::open waited on table lock").is_ok(),
+                "reader={reader:?}"
+            );
+        }
+    };
+    let (held, ()) = tokio::join!(holder, opens);
+    held.unwrap();
+}
+
+#[tokio::test]
+async fn stop_requested_catches_immediate_stop_on_continue() {
+    let place = Place::new().await;
+    let fake = serve(vec![
+        answer("first done"),
+        shell("1", "touch started2; sleep 60"),
+    ])
+    .await;
+    let first = tokio::process::Command::from(place.program(&fake, &["run", "first"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success());
+
+    let mut cont = place
+        .program(&fake, &["run", "--continue", "1", "second"])
+        .spawn()
+        .unwrap();
+    wait_for(|| place.folder.path().join("started2").exists()).await;
+    // Stop immediately (well within the first second of --continue).
+    let history = History::open(&place.database("zosima"), "").await.unwrap();
+    history.mark(1, "waiting", Duration::ZERO).await.unwrap();
+
+    let started = Instant::now();
+    loop {
+        if let Some(status) = cont.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "--continue missed immediate stop"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn crash_recovery_handles_reused_call_id_trailing_reasoning_and_undelivered_answer() {
+    let place = Place::new().await;
+
+    // 1. Reused call_id across turns: turn 1 completed, turn 2 interrupted.
+    let fake = serve(vec![answer("Recovered reused call_id.")]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    agent.history.set_state(&task, "running").await.unwrap();
+    agent
+        .history
+        .add(
+            &task,
+            vec![
+                call("dup_1", "shell", json!({"command": "echo one"})),
+                json!({"type": "function_call_output", "call_id": "dup_1", "output": "one"}),
+                call("dup_1", "shell", json!({"command": "echo two"})),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.run(&task, None, &|_| {}).await.unwrap(),
+        "Recovered reused call_id."
+    );
+    let body = fake.body(0).to_string();
+    assert!(body.contains("Interrupted."), "{body}");
+
+    // 2. Trailing reasoning item after assistant message still recovers without re-asking.
+    let fake2 = serve(vec![]).await;
+    let (mut agent2, task2) = place.agent(&fake2).await;
+    agent2.history.set_state(&task2, "running").await.unwrap();
+    agent2
+        .history
+        .add(
+            &task2,
+            vec![
+                says("Completed answer."),
+                json!({"type": "reasoning", "summary": [], "encrypted_content": "BLOB"}),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent2.run(&task2, None, &|_| {}).await.unwrap(),
+        "Completed answer."
+    );
+    assert_eq!(fake2.count(), 0);
+
+    // 3. Crash between add(answer) and finish() with a follow-up user message already queued.
+    let fake3 = serve(vec![answer("Follow-up answer.")]).await;
+    let (mut agent3, task3) = place.agent(&fake3).await;
+    agent3.report = Some(zosima::history::Report {
+        start: String::new(),
+        started: Instant::now(),
+    });
+    agent3.history.set_state(&task3, "running").await.unwrap();
+    // Initial user message existed before the assistant step.
+    place
+        .sql(
+            "zosima",
+            &format!(
+                "insert into messages (task_id, from_user, text, done, created_at)
+                 values ({}, true, 'first question', true, now() - interval '10 seconds')",
+                task3.id
+            ),
+        )
+        .await
+        .unwrap();
+    agent3
+        .history
+        .add(&task3, vec![says("Undelivered first answer.")], None)
+        .await
+        .unwrap();
+    // Follow-up user message arrived before restart.
+    place
+        .sql(
+            "zosima",
+            &format!(
+                "insert into messages (task_id, from_user, text, done)
+                 values ({}, true, 'second question', false)",
+                task3.id
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent3.run(&task3, None, &|_| {}).await.unwrap(),
+        "Follow-up answer."
+    );
+    let sent = place
+        .sql(
+            "zosima",
+            &format!(
+                "select text from messages where task_id = {} and not from_user order by id",
+                task3.id
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "Undelivered first answer.");
+    assert!(sent[1].contains("Follow-up answer."), "{sent:?}");
+}
+
+#[tokio::test]
+async fn context_tool_success_emits_tool_end_resets_failures_and_large_limit_no_overflow() {
+    let place = Place::new().await;
+    let mut responses: Vec<String> = (1..=4)
+        .map(|n| {
+            stream(&reply(&[call(
+                &n.to_string(),
+                "shell",
+                json!({"command": "exit 2"}),
+            )]))
+        })
+        .collect();
+    responses.push(stream(&reply(&[call(
+        "5",
+        "context",
+        json!({"summary": "Reset failures."}),
+    )])));
+    responses.push(stream(&reply(&[call(
+        "6",
+        "shell",
+        json!({"command": "exit 2"}),
+    )])));
+    responses.push(answer("All good."));
+
+    let fake = serve(responses).await;
+    let (mut agent, task) = place.agent(&fake).await;
+    // Extremely large limit must not overflow `limit * 85` or trigger false near-limit warnings.
+    agent.max_context = ContextLimits::fixed(i64::MAX);
+    let events = Mutex::new(Vec::new());
+    let on = |event: Event<'_>| match event {
+        Event::ToolStart { name, .. } => events.lock().unwrap().push(format!("start:{name}")),
+        Event::ToolEnd { ok, .. } => events.lock().unwrap().push(format!("end:{ok}")),
+        _ => {}
+    };
+    assert_eq!(
+        agent.run(&task, Some("go"), &on).await.unwrap(),
+        "All good."
+    );
+    // context emitted ToolEnd { ok: true }.
+    let ev = events.lock().unwrap().clone();
+    let ctx_pos = ev.iter().position(|e| e == "start:context").unwrap();
+    assert_eq!(
+        ev.get(ctx_pos + 1).map(String::as_str),
+        Some("end:true"),
+        "{ev:?}"
+    );
+    // The 5th `exit 2` (after context) did not count as 5 failures in a row, and no near-limit warning.
+    let last_out = outputs(&fake.body(6));
+    assert!(!last_out[0].contains("5 times in a row"), "{last_out:?}");
+    assert!(!last_out[0].contains("close to your limit"), "{last_out:?}");
+}
+
+#[tokio::test]
+async fn gateway_edge_cases_sse_json_error_fallback_and_fatal_codes() {
+    let place = Place::new().await;
+
+    // 1. Trailing `/` in gateway URL works for both `models()` and `ask()`.
+    let fake_slash = serve(vec![answer("Slash ok.")]).await;
+    let gw = zosima::gateway::Gateway::new(&format!("{}/", fake_slash.url), "key")
+        .unwrap()
+        .with_first_wait(Duration::from_millis(10));
+    assert_eq!(gw.models().await.unwrap(), ["gpt-mini", "gpt-test"]);
+
+    // 2. `output_item.done` only emits `reasoning`, while `response.completed.response.output` has the message.
+    let reasoning_only_then_completed = stream(&[
+        json!({
+            "type": "response.output_item.done",
+            "item": {"type": "reasoning", "summary": [], "encrypted_content": "R1"}
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {"type": "reasoning", "summary": [], "encrypted_content": "R1"},
+                    says("From completed output.")
+                ],
+                "usage": {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 5}
+            }
+        }),
+    ]);
+    let fake_fallback = serve(vec![reasoning_only_then_completed]).await;
+    let (mut agent, task) = place.agent(&fake_fallback).await;
+    assert_eq!(
+        agent.run(&task, Some("hi"), &|_| {}).await.unwrap(),
+        "From completed output."
+    );
+
+    // 3. HTTP 200 plain JSON error body fails immediately (no 6 retries).
+    let http200_json_err = error(
+        "200 OK",
+        "",
+        json!({"error": {"type": "invalid_request_error", "message": "plain json error"}}),
+    );
+    let fake_json = serve(vec![http200_json_err]).await;
+    let (mut agent, task) = place.agent(&fake_json).await;
+    let err = agent
+        .run(&task, Some("hi"), &|_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("plain json error"), "{err}");
+    assert_eq!(fake_json.count(), 1);
+
+    // 4. Fatal SSE error code fails immediately (no retries).
+    let fatal_sse = stream(&[json!({
+        "type": "error",
+        "error": {"type": "authentication_error", "message": "bad token"}
+    })]);
+    let fake_fatal = serve(vec![fatal_sse]).await;
+    let (mut agent, task) = place.agent(&fake_fatal).await;
+    let err = agent
+        .run(&task, Some("hi"), &|_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bad token"), "{err}");
+    assert_eq!(fake_fatal.count(), 1);
+
+    // 5. "exceeds the context window" triggers automatic compaction.
+    let window_overflow = error(
+        "400 Bad Request",
+        "",
+        json!({"error": {"message": "Your input exceeds the context window of this model."}}),
+    );
+    let fake_window = serve(vec![
+        shell("1", "echo ok"),
+        window_overflow,
+        answer("Compacted."),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake_window).await;
+    assert_eq!(
+        agent.run(&task, Some("go"), &|_| {}).await.unwrap(),
+        "Compacted."
+    );
+}
+
+#[tokio::test]
+async fn plan_parses_tomorrow_and_colon_intervals_and_guards_daily_sentinel() {
+    let place = Place::new().await;
+    let history = History::open(&place.database("zosima"), "").await.unwrap();
+
+    let w1 = history
+        .plan("tomorrow", "check morning", None)
+        .await
+        .unwrap();
+    assert_eq!(w1.text, "check morning");
+
+    let w2 = history
+        .plan("1 day 02:00:00", "check interval", None)
+        .await
+        .unwrap();
+    assert_eq!(w2.text, "check interval");
+
+    let bare_time = history.plan("09:00", "ambiguous", None).await.unwrap_err();
+    assert!(
+        bare_time.to_string().contains("write the time like"),
+        "{bare_time:#}"
+    );
+
+    let daily_err = history
+        .plan("2 hours", "Daily look", None)
+        .await
+        .unwrap_err();
+    assert!(
+        daily_err.to_string().contains("reserved for ZOSIMA_DAILY"),
+        "{daily_err:#}"
+    );
+}
