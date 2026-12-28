@@ -1,18 +1,21 @@
 //! The service: messages from Telegram, and up to three tasks at once. What must
 //! not get lost is in PostgreSQL, so after a restart it simply goes on.
 
-use crate::telegram::{Message, Refused, Telegram};
+use crate::telegram::{Message, RateLimited, Refused, ServerError, Telegram};
 use crate::{Setup, setting};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
 use zosima::Event;
-use zosima::history::{History, Ready, Received, Report, StopOutcome, duration, is_database_down};
+use zosima::agent::Stopped;
+use zosima::history::{
+    History, Ready, ReceiveOutcome, Received, Report, StopOutcome, duration, is_database_down,
+};
 use zosima::tools;
 
 const MAX_TASKS: usize = 3;
@@ -20,9 +23,9 @@ const MAX_TASKS: usize = 3;
 const DATABASE_PATIENCE: Duration = Duration::from_secs(5);
 /// Tell the user when the model cannot be used for longer than this.
 const LONG_WAIT: Duration = Duration::from_secs(120);
-/// After this many consecutive send failures while Telegram is reachable,
-/// mark the message failed so later messages are not blocked forever.
-const MAX_SEND_FAILURES: u32 = 4;
+/// After this many consecutive 5xx send failures (~6 min of backoff) while Telegram
+/// itself is reachable, abandon the message and tell the user so it does not retry forever.
+const MAX_SEND_FAILURES: u32 = 10;
 
 const COMMANDS: [(&str, &str); 5] = [
     ("new", "Start a new task"),
@@ -59,7 +62,7 @@ struct Service {
     /// Messages that were sent directly: the task, and Telegram's number.
     shown: Mutex<VecDeque<(i64, i64)>>,
     /// `/stop NUMBER` requests received while PostgreSQL was down, applied once it returns.
-    pending_stops: Mutex<BTreeMap<i64, Instant>>,
+    pending_stops: Mutex<BTreeMap<i64, StopTime>>,
     /// Wakes `receive` when `inbox` or `pending` drains so long-polling resumes immediately.
     saved: Notify,
     /// Wakes `manage` immediately when `inbox`, `shown`, or `pending_stops` has new work.
@@ -68,6 +71,39 @@ struct Service {
     daily: Option<String>,
     /// Whether Telegram and PostgreSQL work.
     works: Mutex<(bool, bool)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopTime {
+    Monotonic(Instant),
+    Wall(SystemTime),
+}
+
+impl StopTime {
+    fn now() -> Self {
+        Self::Monotonic(Instant::now())
+    }
+
+    fn elapsed(&self) -> Duration {
+        match self {
+            Self::Monotonic(at) => at.elapsed(),
+            Self::Wall(at) => SystemTime::now()
+                .duration_since(*at)
+                .unwrap_or(Duration::ZERO),
+        }
+    }
+
+    fn unix_secs(&self) -> f64 {
+        let wall = match self {
+            Self::Monotonic(at) => SystemTime::now()
+                .checked_sub(at.elapsed())
+                .unwrap_or(UNIX_EPOCH),
+            Self::Wall(at) => *at,
+        };
+        wall.duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64()
+    }
 }
 
 enum IncomingWork {
@@ -79,12 +115,14 @@ enum IncomingWork {
         new: bool,
         text: String,
         file: Option<(String, String)>,
+        received_at: Instant,
     },
     Model {
         update: i64,
         telegram_id: i64,
         reply_to: Option<i64>,
         rest: String,
+        received_at: Instant,
     },
 }
 
@@ -95,9 +133,31 @@ struct Running {
     stop: Arc<Notify>,
 }
 
+/// Removes a provisionally inserted `running` entry if `manage_once` fails or times out
+/// before spawning the worker.
+struct StartingGuard<'a> {
+    running: &'a Mutex<BTreeMap<i64, Running>>,
+    id: Option<i64>,
+}
+
+impl<'a> StartingGuard<'a> {
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            lock(self.running).remove(&id);
+        }
+    }
+}
+
 pub async fn serve(setup: Setup) -> Result<()> {
     let address = setting("ZOSIMA_TELEGRAM", "https://api.telegram.org");
     let telegram = Telegram::open(&address, &setup.home.join(".config/zosima"))?;
+    let pending_stops = load_pending_stops(&setup.home);
     let (downloads, incoming) = mpsc::unbounded_channel();
     let service = Arc::new(Service {
         setup,
@@ -107,7 +167,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         downloads,
         inbox: Mutex::default(),
         shown: Mutex::default(),
-        pending_stops: Mutex::default(),
+        pending_stops: Mutex::new(pending_stops),
         saved: Notify::new(),
         inbox_ready: Notify::new(),
         daily: parse_daily(&setting("ZOSIMA_DAILY", "09:00")),
@@ -204,6 +264,10 @@ impl Service {
                 }
                 Err(error) => {
                     eprintln!("Telegram: {error:#}");
+                    if let Some(rate) = error.downcast_ref::<RateLimited>() {
+                        sleep(rate.after).await;
+                        continue;
+                    }
                     self.report(|works| works.0 = false);
                     failures += 1;
                     sleep(wait_after(failures)).await;
@@ -228,11 +292,12 @@ impl Service {
         let name = name.split('@').next().unwrap_or_default().to_lowercase();
         let rest = rest.trim().to_string();
         let service = self.clone();
+        let received_at = Instant::now();
         match name.as_str() {
             "start" | "help" => self.tell(HELLO.into()),
             "rollback" => {
                 // Not in the menu of the bot, where a wrong touch would send it.
-                if !self.is_new_rollback(update) {
+                if !self.is_new_update("last-rollback", update) {
                     return;
                 }
                 tokio::spawn(async move {
@@ -244,6 +309,9 @@ impl Service {
                 });
             }
             "stop" => {
+                if !self.is_new_update("last-stop", update) {
+                    return;
+                }
                 tokio::spawn(async move { service.stop(&rest, message.reply_to).await });
             }
             "tasks" => {
@@ -264,6 +332,7 @@ impl Service {
                     telegram_id: message.id,
                     reply_to: message.reply_to,
                     rest,
+                    received_at,
                 });
             }
             _ => {
@@ -281,6 +350,7 @@ impl Service {
                     new,
                     text,
                     file: message.file,
+                    received_at,
                 });
             }
         }
@@ -302,6 +372,7 @@ impl Service {
                     new,
                     mut text,
                     file,
+                    received_at,
                 } => {
                     if let Some((file, name)) = &file {
                         let note = self.save_file(telegram_id, file, name).await;
@@ -319,6 +390,7 @@ impl Service {
                         new,
                         models: None,
                         text,
+                        received_at: Some(received_at),
                     };
                     (update, Some(received))
                 }
@@ -327,6 +399,7 @@ impl Service {
                     telegram_id,
                     reply_to,
                     rest,
+                    received_at,
                 } => {
                     let auto = rest.eq_ignore_ascii_case("auto");
                     let models = if auto {
@@ -342,6 +415,7 @@ impl Service {
                                 new: false,
                                 text: format!("/model {}", if auto { "auto" } else { &models }),
                                 models: Some(models),
+                                received_at: Some(received_at),
                             };
                             (update, Some(received))
                         }
@@ -364,18 +438,31 @@ impl Service {
         }
     }
 
-    /// Going back restarts this service. Then Telegram can send the same message
-    /// again, and a second time would go back too far.
-    fn is_new_rollback(&self, update: i64) -> bool {
+    /// Guards immediate commands (`/rollback`, `/stop`) against Telegram replaying
+    /// an earlier update after a restart while an older message was unsaved.
+    fn is_new_update(&self, name: &str, update: i64) -> bool {
         let folder = self.setup.home.join(".local/state/zosima");
-        let file = folder.join("last-rollback");
-        let update = update.to_string();
-        if std::fs::read_to_string(&file).is_ok_and(|last| last == update) {
+        let file = folder.join(name);
+        let mut seen: Vec<i64> = std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if seen.contains(&update) {
             return false;
         }
-        let saved = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(file, update));
+        seen.push(update);
+        if seen.len() > 16 {
+            seen.drain(..seen.len() - 16);
+        }
+        let content = seen
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let saved = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(file, content));
         if let Err(error) = saved {
-            eprintln!("cannot remember the last /rollback: {error}");
+            eprintln!("cannot remember {name}: {error}");
         }
         true
     }
@@ -393,9 +480,13 @@ impl Service {
                 }
                 Err(error) => {
                     eprintln!("download {name} (attempt {attempt}): {error:#}");
+                    let wait = error.downcast_ref::<RateLimited>().map_or_else(
+                        || wait_after(attempt),
+                        |r| r.after.min(Duration::from_secs(60)),
+                    );
                     last_error = Some(error);
                     if attempt < 3 {
-                        sleep(wait_after(attempt)).await;
+                        sleep(wait).await;
                     }
                 }
             }
@@ -412,11 +503,15 @@ impl Service {
     ) -> Result<std::path::PathBuf> {
         let bytes = self.telegram.download(file).await?;
         let folder = self.setup.home.join(".local/state/zosima/received");
-        std::fs::create_dir_all(&folder)?;
-        let name = name.replace(['/', '\0'], "_");
-        let path = folder.join(format!("{message}-{name}"));
-        std::fs::write(&path, bytes)?;
-        Ok(path)
+        let filename = safe_filename(message, name);
+        tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf> {
+            std::fs::create_dir_all(&folder)?;
+            let path = folder.join(filename);
+            std::fs::write(&path, bytes)?;
+            Ok(path)
+        })
+        .await
+        .context("saving file failed")?
     }
 
     /// Like `say`, but without waiting for Telegram.
@@ -452,13 +547,57 @@ impl Service {
                     eprintln!("Telegram: {error:#}");
                     return Vec::new();
                 }
-                Err(error) => eprintln!("Telegram: {error:#}"),
-            }
-            if attempt < 3 {
-                sleep(wait_after(attempt)).await;
+                Err(error) => {
+                    eprintln!("Telegram: {error:#}");
+                    if attempt < 3 {
+                        let wait = error.downcast_ref::<RateLimited>().map_or_else(
+                            || wait_after(attempt),
+                            |r| r.after.min(Duration::from_secs(60)),
+                        );
+                        sleep(wait).await;
+                    }
+                }
             }
         }
         Vec::new()
+    }
+
+    fn record_pending_stop(&self, id: i64, at: StopTime) {
+        lock(&self.pending_stops).insert(id, at);
+        self.save_pending_stops();
+        self.inbox_ready.notify_one();
+    }
+
+    fn clear_pending_stop(&self, id: i64, at: StopTime) {
+        let mut stops = lock(&self.pending_stops);
+        if stops.get(&id) == Some(&at) {
+            stops.remove(&id);
+            drop(stops);
+            self.save_pending_stops();
+        }
+    }
+
+    fn save_pending_stops(&self) {
+        let map: BTreeMap<String, f64> = lock(&self.pending_stops)
+            .iter()
+            .map(|(id, at)| (id.to_string(), at.unix_secs()))
+            .collect();
+        let folder = self.setup.home.join(".local/state/zosima");
+        let path = folder.join("pending-stops.json");
+        if map.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let tmp = folder.join("pending-stops.json.tmp");
+        let saved = std::fs::create_dir_all(&folder)
+            .and_then(|()| {
+                let data = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+                std::fs::write(&tmp, data)
+            })
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(error) = saved {
+            eprintln!("cannot save pending stops: {error}");
+        }
     }
 
     async fn stop(&self, number: &str, reply_to: Option<i64>) {
@@ -537,10 +676,7 @@ impl Service {
                     self.say(text.trim()).await;
                 }
                 None => {
-                    lock(&self.pending_stops)
-                        .entry(id)
-                        .or_insert_with(Instant::now);
-                    self.inbox_ready.notify_one();
+                    self.record_pending_stop(id, StopTime::now());
                     let text = format!(
                         "PostgreSQL does not answer. Commands of task {id} are stopped, \
                          and it will stay stopped when PostgreSQL is back."
@@ -735,22 +871,24 @@ impl Service {
                 break;
             };
             let folder = self.setup.home.display().to_string();
-            let task = history
+            let outcome = history
                 .receive(&message, &folder, &self.setup.model)
                 .await?;
             lock(&self.inbox).pop_front();
             drained_inbox = true;
-            if message.new && message.text.is_empty() {
-                self.tell("What is the new task?".into());
-            }
-            if let Some(models) = &message.models {
-                let text = match task {
-                    Some(id) => format!("Task {id} and new tasks: {}", order(models)),
-                    None => format!("new tasks: {}", order(models)),
-                };
-                match task {
-                    Some(id) => self.tell_for(id, text),
-                    None => self.tell(text),
+            if let ReceiveOutcome::Saved(task) = outcome {
+                if message.new && message.text.is_empty() {
+                    self.tell("What is the new task?".into());
+                }
+                if let Some(models) = &message.models {
+                    let text = match task {
+                        Some(id) => format!("Task {id} and new tasks: {}", order(models)),
+                        None => format!("new tasks: {}", order(models)),
+                    };
+                    match task {
+                        Some(id) => self.tell_for(id, text),
+                        None => self.tell(text),
+                    }
                 }
             }
         }
@@ -772,9 +910,8 @@ impl Service {
             else {
                 break;
             };
-            history.mark(id, "waiting", since.elapsed()).await?;
-            history.stop_helpers(id).await?;
-            lock(&self.pending_stops).remove(&id);
+            history.stop_pending(id, since.elapsed()).await?;
+            self.clear_pending_stop(id, since);
         }
 
         let running: Vec<i64> = lock(&self.running).keys().copied().collect();
@@ -804,8 +941,22 @@ impl Service {
                 continue; // Its turn comes, and the user need not know.
             }
             if lock(&self.running).len() < MAX_TASKS {
+                let stop = Arc::new(Notify::new());
+                let running = Running {
+                    title: task.title.clone(),
+                    silent: task.silent,
+                    stop: stop.clone(),
+                };
+                // Register before marking `running` in PostgreSQL so a concurrent
+                // `/stop ID` always hits `stop` instead of racing with startup.
+                lock(&self.running).insert(task.id, running);
+                let mut guard = StartingGuard {
+                    running: &self.running,
+                    id: Some(task.id),
+                };
                 history.mark(task.id, "running", Duration::ZERO).await?;
-                self.start(task);
+                guard.disarm();
+                self.start(task, stop);
             } else if !waiting.contains(&task.id) {
                 waiting.push(task.id);
                 let text = format!(
@@ -818,15 +969,8 @@ impl Service {
         Ok(())
     }
 
-    fn start(self: &Arc<Self>, task: Ready) {
+    fn start(self: &Arc<Self>, task: Ready, stop: Arc<Notify>) {
         let id = task.id;
-        let stop = Arc::new(Notify::new());
-        let running = Running {
-            title: task.title.clone(),
-            silent: task.silent,
-            stop: stop.clone(),
-        };
-        lock(&self.running).insert(id, running);
         let service = self.clone();
         tokio::spawn(async move {
             let worker = service.clone();
@@ -873,30 +1017,40 @@ impl Service {
                 Instant::now()
             } => (None, Some(at)),
         };
-        let end = match result {
-            Some(Ok(())) => "Done",
+        match result {
+            Some(Ok(())) => finish_progress.finish("Done"),
+            Some(Err(error)) if error.is::<Stopped>() => {
+                stop_commands(id).await;
+                finish_progress.finish("Stopped");
+                if let Ok(history) = self.setup.history().await {
+                    let _ = history.stop_helpers(id).await;
+                }
+                self.tell_for(id, format!("Task {id} is stopped."));
+            }
             Some(Err(error)) if is_database_down(&error) => {
                 eprintln!("task {id} pauses: {error:#}");
-                "Paused"
+                finish_progress.finish("Paused");
             }
             Some(Err(error)) => {
                 eprintln!("task {id}: {error:#}");
+                finish_progress.finish("Stopped by a problem");
                 self.pause(id, Some(&format!("{error:#}")), Instant::now())
                     .await;
-                "Stopped by a problem"
             }
             None => {
                 let at = stopped_at.unwrap_or_else(Instant::now);
+                let stop_time = StopTime::Monotonic(at);
+                self.record_pending_stop(id, stop_time);
                 stop_commands(id).await;
+                finish_progress.finish("Stopped");
                 self.tell_for(id, format!("Task {id} is stopped."));
                 self.pause(id, None, at).await;
-                "Stopped"
+                self.clear_pending_stop(id, stop_time);
             }
-        };
-        finish_progress.finish(end);
+        }
     }
 
-    async fn run(&self, ready: &Ready, progress: &Mutex<Progress>) -> Result<()> {
+    async fn run(self: &Arc<Self>, ready: &Ready, progress: &Mutex<Progress>) -> Result<()> {
         let history = self.setup.history().await?;
         let task = history.open_task(ready.id).await?;
         let report = Report {
@@ -924,15 +1078,16 @@ impl Service {
                 let _ = news.send(format!("Task {}{start}: {line}", task.id));
             }
         };
-        let tell = async {
+        // Spawned separately so in-flight switch/retry notices are not cancelled
+        // when `agent.run` exits quickly on a fallback model.
+        let service = self.clone();
+        let task_id = task.id;
+        tokio::spawn(async move {
             while let Some(text) = unsaid.recv().await {
-                self.say_for(task.id, &text).await;
+                service.say_for(task_id, &text).await;
             }
-        };
-        tokio::select! {
-            result = agent.run(&task, None, &show) => result.map(|_| ()),
-            () = tell => Ok(()),
-        }
+        });
+        agent.run(&task, None, &show).await.map(|_| ())
     }
 
     /// Saves that the task does not run, however long PostgreSQL needs. Until
@@ -1001,14 +1156,18 @@ impl Service {
                 }
                 (Some(_), None) => Ok(()),
             };
+            let mut wait = Duration::from_secs(3);
             if let Err(error) = result {
                 eprintln!("Telegram: {error:#}");
+                if let Some(rate) = error.downcast_ref::<RateLimited>() {
+                    wait = rate.after.max(wait);
+                }
             }
             if lock(final_line).is_some() {
                 continue;
             }
             tokio::select! {
-                _ = sleep(Duration::from_secs(3)) => {}
+                _ = sleep(wait) => {}
                 _ = ended.notified() => {}
             }
         }
@@ -1022,24 +1181,37 @@ impl Service {
                     eprintln!("Telegram: {error:#}");
                     return;
                 }
-                Err(error) => eprintln!("Telegram: {error:#}"),
-            }
-            if attempt < 3 {
-                sleep(wait_after(attempt)).await;
+                Err(error) => {
+                    eprintln!("Telegram: {error:#}");
+                    if attempt < 3 {
+                        let wait = error.downcast_ref::<RateLimited>().map_or_else(
+                            || wait_after(attempt),
+                            |r| r.after.min(Duration::from_secs(60)),
+                        );
+                        sleep(wait).await;
+                    }
+                }
             }
         }
     }
 
     /// Sends what waits in PostgreSQL, in order.
-    async fn send(&self) {
+    async fn send(self: &Arc<Self>) {
         let mut history = None;
         let mut failures = 0;
-        let mut stuck = None;
+        let mut deferred: BTreeMap<i64, (u32, Instant)> = BTreeMap::new();
         loop {
-            match self.send_once(&mut history, &mut stuck).await {
+            match self.send_once(&mut history, &mut deferred).await {
                 Ok(()) => failures = 0,
                 Err(error) => {
-                    history = None;
+                    if is_database_down(&error) {
+                        history = None;
+                    }
+                    if let Some(rate) = error.downcast_ref::<RateLimited>() {
+                        eprintln!("sending: {error:#}");
+                        sleep(rate.after).await;
+                        continue;
+                    }
                     failures += 1;
                     if !is_database_down(&error) {
                         eprintln!("sending: {error:#}");
@@ -1052,9 +1224,9 @@ impl Service {
     }
 
     async fn send_once(
-        &self,
+        self: &Arc<Self>,
         history: &mut Option<History>,
-        stuck: &mut Option<(i64, u32)>,
+        deferred: &mut BTreeMap<i64, (u32, Instant)>,
     ) -> Result<()> {
         if history.is_none() {
             *history = Some(self.setup.history().await?);
@@ -1062,48 +1234,62 @@ impl Service {
         let Some(history) = history else {
             return Ok(());
         };
-        for mut message in history.unsent().await? {
+        let messages = history.unsent().await?;
+        deferred.retain(|id, _| messages.iter().any(|m| m.id == *id));
+        let now = Instant::now();
+        for mut message in messages {
+            if let Some((_, retry_at)) = deferred.get(&message.id)
+                && *retry_at > now
+            {
+                continue;
+            }
             if let Some(file) = message.file.clone() {
                 match self.telegram.send_file(Path::new(&file)).await {
                     Ok(number) if message.text.trim().is_empty() => {
                         history.sent(message.id, Ok(number)).await?;
-                        if stuck.is_some_and(|(id, _)| id == message.id) {
-                            *stuck = None;
-                        }
+                        deferred.remove(&message.id);
                         continue;
                     }
                     // Save the sent file before sending the text so a retry does not upload it twice.
                     Ok(number) => {
                         history.file_sent(message.id, message.task, number).await?;
-                        if stuck.is_some_and(|(id, _)| id == message.id) {
-                            *stuck = None;
-                        }
+                        deferred.remove(&message.id);
                     }
                     Err(error) => {
-                        let give_up = error.is::<Refused>()
-                            || self.should_skip_stuck(message.id, stuck).await;
-                        if !give_up {
-                            bail!(error);
+                        match self.classify_send_error(message.id, &error, deferred).await {
+                            SendAction::RetryNow => bail!(error),
+                            SendAction::Defer { stop_batch } => {
+                                eprintln!("message {} (retrying later): {error:#}", message.id);
+                                if stop_batch {
+                                    break;
+                                }
+                                continue;
+                            }
+                            SendAction::Abandon { notify_user } => {
+                                let reason = format!("{error:#}");
+                                eprintln!("message {}: {reason}", message.id);
+                                deferred.remove(&message.id);
+                                let name = Path::new(&file)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or(file);
+                                let note =
+                                    format!("[The file \"{name}\" could not be sent: {reason}]");
+                                if message.text.trim().is_empty() {
+                                    history.sent(message.id, Err(reason)).await?;
+                                    if notify_user {
+                                        self.notify_abandoned(message.task, note);
+                                    }
+                                    continue;
+                                }
+                                message.text = format!("{}\n\n{note}", message.text.trim());
+                                let partial_error =
+                                    format!("file not sent (sent text only): {reason}");
+                                history
+                                    .file_refused(message.id, &message.text, &partial_error)
+                                    .await?;
+                            }
                         }
-                        let reason = format!("{error:#}");
-                        eprintln!("message {}: {reason}", message.id);
-                        if stuck.is_some_and(|(id, _)| id == message.id) {
-                            *stuck = None;
-                        }
-                        if message.text.trim().is_empty() {
-                            history.sent(message.id, Err(reason)).await?;
-                            continue;
-                        }
-                        let name = Path::new(&file)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or(file);
-                        let note = format!("[The file \"{name}\" could not be sent: {reason}]");
-                        message.text = format!("{}\n\n{note}", message.text.trim());
-                        let partial_error = format!("file not sent (sent text only): {reason}");
-                        history
-                            .file_refused(message.id, &message.text, &partial_error)
-                            .await?;
                     }
                 }
             }
@@ -1116,48 +1302,137 @@ impl Service {
                             history.add_sent(task, *number).await?;
                         }
                     }
-                    if stuck.is_some_and(|(id, _)| id == message.id) {
-                        *stuck = None;
-                    }
+                    deferred.remove(&message.id);
                 }
-                Err(error) => {
-                    let give_up =
-                        error.is::<Refused>() || self.should_skip_stuck(message.id, stuck).await;
-                    if !give_up {
-                        bail!(error);
+                Err(error) => match self.classify_send_error(message.id, &error, deferred).await {
+                    SendAction::RetryNow => bail!(error),
+                    SendAction::Defer { stop_batch } => {
+                        eprintln!("message {} (retrying later): {error:#}", message.id);
+                        if stop_batch {
+                            break;
+                        }
+                        continue;
                     }
-                    let reason = format!("{error:#}");
-                    eprintln!("message {}: {reason}", message.id);
-                    if stuck.is_some_and(|(id, _)| id == message.id) {
-                        *stuck = None;
+                    SendAction::Abandon { notify_user } => {
+                        let reason = format!("{error:#}");
+                        eprintln!("message {}: {reason}", message.id);
+                        deferred.remove(&message.id);
+                        history.sent(message.id, Err(reason.clone())).await?;
+                        if notify_user {
+                            let note = format!(
+                                "A message could not be sent to Telegram after several tries \
+                                 ({reason}). It is still saved in PostgreSQL (message {}).",
+                                message.id
+                            );
+                            self.notify_abandoned(message.task, note);
+                        }
                     }
-                    history.sent(message.id, Err(reason)).await?;
-                }
+                },
             }
         }
         Ok(())
     }
 
-    /// Counts consecutive transient failures for the first unsent message.
-    /// Once it reaches `MAX_SEND_FAILURES`, checks whether Telegram itself is up:
-    /// if so, returns true so this message is skipped instead of blocking all others.
-    async fn should_skip_stuck(&self, id: i64, stuck: &mut Option<(i64, u32)>) -> bool {
-        let count = match *stuck {
-            Some((prev, n)) if prev == id => n + 1,
-            _ => 1,
-        };
-        *stuck = Some((id, count));
-        if count < MAX_SEND_FAILURES {
-            return false;
-        }
-        if self.telegram.check().await.is_ok() {
-            true
-        } else {
-            // Telegram itself is down: give this message fresh retries once it returns.
-            *stuck = None;
-            false
+    fn notify_abandoned(self: &Arc<Self>, task: Option<i64>, note: String) {
+        match task {
+            Some(id) => self.tell_for(id, note),
+            None => self.tell(note),
         }
     }
+
+    /// Decides what to do when sending a message fails:
+    /// - `Refused`: permanently rejected by Telegram (or unreadable file); abandon immediately.
+    /// - `RateLimited` or network/timeout errors: never blame the message; retry after waiting.
+    /// - `ServerError` (5xx): defer this message with backoff so later messages are not blocked,
+    ///   and only abandon after `MAX_SEND_FAILURES` consecutive 5xxs while Telegram is reachable.
+    async fn classify_send_error(
+        &self,
+        id: i64,
+        error: &anyhow::Error,
+        deferred: &mut BTreeMap<i64, (u32, Instant)>,
+    ) -> SendAction {
+        if error.is::<Refused>() {
+            return SendAction::Abandon { notify_user: false };
+        }
+        if !error.is::<ServerError>() {
+            return SendAction::RetryNow;
+        }
+        let count = deferred.get(&id).map_or(1, |(n, _)| n + 1);
+        if count >= MAX_SEND_FAILURES {
+            if self.telegram.check().await.is_ok() {
+                return SendAction::Abandon { notify_user: true };
+            }
+            deferred.remove(&id);
+            return SendAction::RetryNow;
+        }
+        deferred.insert(id, (count, Instant::now() + wait_after(count)));
+        SendAction::Defer {
+            stop_batch: count == 1,
+        }
+    }
+}
+
+enum SendAction {
+    RetryNow,
+    Defer { stop_batch: bool },
+    Abandon { notify_user: bool },
+}
+
+fn load_pending_stops(home: &Path) -> BTreeMap<i64, StopTime> {
+    let path = home.join(".local/state/zosima/pending-stops.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<BTreeMap<String, f64>>(&text) else {
+        return BTreeMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, secs)| {
+            let id = k.parse::<i64>().ok()?;
+            let secs = if secs.is_finite() && secs >= 0.0 {
+                secs
+            } else {
+                0.0
+            };
+            let wall = UNIX_EPOCH
+                .checked_add(Duration::from_secs_f64(secs))
+                .unwrap_or(UNIX_EPOCH);
+            Some((id, StopTime::Wall(wall)))
+        })
+        .collect()
+}
+
+/// Sanitizes a downloaded Telegram attachment filename and keeps `{message}-{name}`
+/// within Linux's 255-byte filename limit on a UTF-8 boundary, preserving a short extension.
+fn safe_filename(message: i64, name: &str) -> String {
+    let prefix = format!("{message}-");
+    let max_name = 255usize.saturating_sub(prefix.len());
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim();
+    let clean = if clean.is_empty() { "file" } else { clean };
+    if clean.len() <= max_name {
+        return format!("{prefix}{clean}");
+    }
+    let (stem, ext) = match clean.rfind('.') {
+        Some(dot) if dot > 0 && clean.len() - dot <= 20 => (&clean[..dot], &clean[dot..]),
+        _ => (clean, ""),
+    };
+    let stem_limit = max_name.saturating_sub(ext.len());
+    let cut = stem
+        .char_indices()
+        .take_while(|(i, c)| i + c.len_utf8() <= stem_limit)
+        .last()
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    format!("{prefix}{}{ext}", &stem[..cut])
 }
 
 /// Stops all commands of a task, also those from before a restart.
@@ -1293,5 +1568,51 @@ impl Progress {
         let lines: Vec<&str> = self.lines.iter().map(String::as_str).collect();
         let text = format!("Task {id}, step {}\n{}\n\n", self.steps, self.note);
         Some(format!("{}\n{}", text.trim(), lines.join("\n")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_and_truncates_filenames() {
+        assert_eq!(safe_filename(42, "notes.txt"), "42-notes.txt");
+        assert_eq!(safe_filename(42, ""), "42-file");
+        assert_eq!(safe_filename(42, "   "), "42-file");
+        assert_eq!(safe_filename(42, "../a/b\0c\nd.txt"), "42-.._a_b_c_d.txt");
+
+        let long_ascii = format!("{}.pdf", "a".repeat(300));
+        let out = safe_filename(12345, &long_ascii);
+        assert!(out.len() <= 255, "len={}", out.len());
+        assert!(out.starts_with("12345-"));
+        assert!(out.ends_with(".pdf"), "{out}");
+
+        let long_utf8 = format!("{}.png", "🦀".repeat(100));
+        let out = safe_filename(99, &long_utf8);
+        assert!(out.len() <= 255, "len={}", out.len());
+        assert!(out.ends_with(".png"), "{out}");
+    }
+
+    #[test]
+    fn loads_pending_stops_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_pending_stops(dir.path()).is_empty());
+
+        let state = dir.path().join(".local/state/zosima");
+        std::fs::create_dir_all(&state).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        std::fs::write(
+            state.join("pending-stops.json"),
+            format!(r#"{{"7": {}, "bad": 1.0}}"#, now - 5.0),
+        )
+        .unwrap();
+        let stops = load_pending_stops(dir.path());
+        assert_eq!(stops.len(), 1);
+        let elapsed = stops[&7].elapsed();
+        assert!(elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(30));
     }
 }

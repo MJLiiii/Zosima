@@ -20,6 +20,9 @@ struct Chat {
     broken: bool,
     fail_commands: bool,
     fail_rich: u32,
+    rate_limit_send: u32,
+    delay_send_message: Duration,
+    flaky_502_upload: u32,
     fail_plain_after: Option<u32>,
     plain_sent: u32,
     fail_edit: u32,
@@ -160,6 +163,26 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
         "sendMessage" | "sendRichMessage" => {
             assert_eq!(json["chat_id"], USER);
             let rich = method == "sendRichMessage";
+            if !rich {
+                let delay = chat.lock().unwrap().delay_send_message;
+                if delay > Duration::ZERO {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            {
+                let mut chat = chat.lock().unwrap();
+                if chat.rate_limit_send > 0 {
+                    chat.rate_limit_send -= 1;
+                    return (
+                        "429 Too Many Requests",
+                        json!({
+                            "ok": false,
+                            "description": "Too Many Requests: retry after 1",
+                            "parameters": {"retry_after": 1}
+                        }),
+                    );
+                }
+            }
             if rich {
                 let mut chat = chat.lock().unwrap();
                 if chat.fail_rich > 0 {
@@ -240,6 +263,16 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
                     "502 Bad Gateway",
                     json!({"ok": false, "description": "upload broken"}),
                 );
+            }
+            if body.contains("FLAKY 502") {
+                let mut chat = chat.lock().unwrap();
+                if chat.flaky_502_upload > 0 {
+                    chat.flaky_502_upload -= 1;
+                    return (
+                        "502 Bad Gateway",
+                        json!({"ok": false, "description": "temporary upload glitch"}),
+                    );
+                }
             }
             if method != "sendDocument" && body.contains("BAD MEDIA") || body.contains("BAD FILE") {
                 return (
@@ -1143,28 +1176,201 @@ async fn stuck_message_does_not_block_later_messages() {
     let world = World::new().await;
     let t = &world.telegram;
     std::fs::write(world.path("poison.txt"), b"ALWAYS 502").unwrap();
-    // Queue a permanently-502 upload directly, followed by a normal answer.
+    std::fs::write(world.path("flaky.txt"), b"FLAKY 502").unwrap();
+    t.chat.lock().unwrap().flaky_502_upload = 2;
+    // Queue a permanently-502 upload and a temporarily-502 upload, followed by a normal answer.
     let history = zosima::history::History::open(&world.place.database("zosima"), "")
         .await
         .unwrap();
-    let poison_id = history
+    history
         .send(None, "", Some(world.path("poison.txt").to_str().unwrap()))
         .await
         .unwrap();
-    t.user("after poison");
-    t.gets("HEARD after poison").await;
-    let err = world
-        .place
-        .sql(
-            "zosima",
-            &format!("select error from messages where id = {poison_id}"),
-        )
+    let flaky_id = history
+        .send(None, "", Some(world.path("flaky.txt").to_str().unwrap()))
         .await
         .unwrap();
-    assert!(
-        err.first().is_some_and(|e| e.contains("502")),
-        "expected error recorded for poison message: {err:?}"
+    t.user("after poison");
+    // Later messages bypass the deferred 502 message quickly.
+    t.gets("HEARD after poison").await;
+    // The temporarily-502 upload is not dropped: once 502 clears, it is delivered.
+    let start = Instant::now();
+    loop {
+        if history.was_sent(flaky_id).await.unwrap() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "flaky upload was not delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_429_does_not_drop_answer() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    // More consecutive 429s than the old 4-failure cap, while getMe keeps returning 200 OK.
+    t.chat.lock().unwrap().rate_limit_send = 5;
+    t.user("rate limited answer");
+    t.gets("HEARD rate limited answer").await;
+}
+
+#[tokio::test]
+async fn switch_notice_survives_fast_fallback_model() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("start");
+    t.gets("HEARD start").await;
+    t.user("/model bad, big");
+    t.gets("Task 1 and new tasks: x-bad, then x-big").await;
+
+    // Delay plain sendMessage (used for Event::Switch) so x-big finishes before Telegram replies.
+    t.chat.lock().unwrap().delay_send_message = Duration::from_millis(400);
+    t.user("trigger switch");
+    t.gets("HEARD start | trigger switch").await;
+    let (notice_id, _) = t.gets("Task 1: x-bad does not work:").await;
+    t.chat.lock().unwrap().delay_send_message = Duration::ZERO;
+
+    // The switch notice was also registered in `shown`, so replying to it routes to task 1.
+    t.user("/new other");
+    t.gets("HEARD other").await;
+    t.write(
+        USER,
+        "reply to switch",
+        json!({"reply_to_message": {"message_id": notice_id}}),
     );
+    let (_, reply) = t.gets("reply to switch").await;
+    assert!(reply.contains("[task 1 · "), "{reply}");
+}
+
+#[tokio::test]
+async fn duplicate_new_and_model_do_not_send_duplicate_confirmations() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    let new_id = t.user("/new");
+    t.gets("What is the new task?").await;
+    let model_id = t.user("/model Mini");
+    t.gets("new tasks: x-mini").await;
+
+    // Redeliver both with the same Telegram message_id (as on unconfirmed offset replay).
+    t.write(USER, "/new", json!({"message_id": new_id}));
+    t.write(USER, "/model Mini", json!({"message_id": model_id}));
+    t.user("after dupes");
+    t.gets("HEARD after dupes").await;
+
+    let texts = t.texts();
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|s| *s == "What is the new task?")
+            .count(),
+        1,
+        "{texts:#?}"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|s| s.contains("new tasks: x-mini"))
+            .count(),
+        1,
+        "{texts:#?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_during_postgres_outage_handles_queued_message_restart_and_finished_task() {
+    let mut world = World::new().await;
+    // Task 1 finishes cleanly.
+    world.telegram.user("done task");
+    world.telegram.gets("HEARD done task").await;
+    world.is_state(1, "finished").await;
+
+    // Task 2 runs and waits on `go2`.
+    world
+        .telegram
+        .user("/new run: touch s2; while [ ! -e go2 ]; do sleep 0.1; done");
+    wait_for(|| world.path("s2").exists()).await;
+
+    world.place.stop_postgres();
+    world
+        .telegram
+        .gets("PostgreSQL does not work, so all tasks pause")
+        .await;
+    std::fs::write(world.path("go2"), "").unwrap();
+    world.telegram.gets("Paused. Task 2").await;
+
+    // User sends a follow-up message to task 2, then stops task 2, and also stops finished task 1.
+    world.telegram.user("also do Y");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    world.telegram.user("/stop 2");
+    world
+        .telegram
+        .gets("PostgreSQL does not answer. Commands of task 2 are stopped")
+        .await;
+    world.telegram.user("/stop 1");
+    world
+        .telegram
+        .gets("PostgreSQL does not answer. Commands of task 1 are stopped")
+        .await;
+
+    world.place.start_postgres();
+    world.telegram.gets("PostgreSQL is back").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.state(2).await, "waiting");
+    assert_eq!(world.state(1).await, "finished");
+
+    // Second outage: /stop survives a service restart while PostgreSQL stays down.
+    world
+        .telegram
+        .user("/new run: touch s3; while [ ! -e go3 ]; do sleep 0.1; done");
+    wait_for(|| world.path("s3").exists()).await;
+    world.telegram.gets("Task 3, step 1").await;
+    world.place.stop_postgres();
+    std::fs::write(world.path("go3"), "").unwrap();
+    world.telegram.gets("Paused. Task 3").await;
+    // Wait until manage() also sees PostgreSQL down so /stop 3 queues a pending stop.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    world.telegram.user("/stop 3");
+    world
+        .telegram
+        .gets("PostgreSQL does not answer. Commands of task 3 are stopped")
+        .await;
+    world.stop_service();
+    world.start();
+
+    world.place.start_postgres();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(world.state(3).await, "waiting");
+}
+
+#[tokio::test]
+async fn long_and_empty_attachment_filenames_download_cleanly() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    let long_name = format!("{}.txt", "a".repeat(300));
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_LONG", "file_name": long_name}, "caption": "longfile"}),
+    );
+    let (_, text) = t.gets("longfile").await;
+    let path = text.rsplit("[The user sent this file: ").next().unwrap();
+    let path = path.split(']').next().unwrap();
+    assert!(path.ends_with(".txt"), "{path}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "NOTES");
+
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_EMPTY", "file_name": ""}, "caption": "emptyname"}),
+    );
+    let (_, text) = t.gets("emptyname").await;
+    let path = text.rsplit("[The user sent this file: ").next().unwrap();
+    let path = path.split(']').next().unwrap();
+    assert!(path.ends_with("-file"), "{path}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "NOTES");
 }
 
 #[tokio::test]

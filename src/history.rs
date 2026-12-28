@@ -58,6 +58,18 @@ pub struct Received {
     /// Chooses these models. Then the text is "/model NAMES" or "/model auto".
     pub models: Option<String>,
     pub text: String,
+    /// When the service received the message, so messages queued during a PostgreSQL
+    /// outage keep their true order relative to `/stop`.
+    pub received_at: Option<Instant>,
+}
+
+/// The result of saving a message from Telegram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveOutcome {
+    /// Already saved earlier (Telegram redelivered the update).
+    Duplicate,
+    /// Saved; contains the task it went to, if any.
+    Saved(Option<i64>),
 }
 
 /// A task that the service must start.
@@ -383,16 +395,18 @@ impl History {
     }
 
     /// Saves a message of the user, and creates a task when it starts one.
-    /// Returns the task, or nothing when there is none or the message is known.
     /// `models` are for a new task when the user has chosen none.
     pub async fn receive(
         &mut self,
         message: &Received,
         folder: &str,
         models: &str,
-    ) -> Result<Option<i64>> {
+    ) -> Result<ReceiveOutcome> {
         let text = clean(message.text.trim());
         let only_new = message.new && text.is_empty();
+        let ago = message
+            .received_at
+            .map_or(0.0, |at| at.elapsed().as_secs_f64());
         let change = self.db.transaction().await?;
         // Telegram sends a message again when we stopped before we confirmed it.
         // The number alone is not enough: another bot starts again at 1.
@@ -407,18 +421,18 @@ impl History {
             )
             .await?;
         if known.is_some() {
-            return Ok(None);
+            return Ok(ReceiveOutcome::Duplicate);
         }
         if only_new {
             change
                 .execute(
-                    "insert into messages (from_user, text, telegram_id, done)
-                     values (true, '/new', $1, true)",
-                    &[&message.telegram_id],
+                    "insert into messages (from_user, text, telegram_id, done, created_at)
+                     values (true, '/new', $1, true, now() - make_interval(secs => $2))",
+                    &[&message.telegram_id, &ago],
                 )
                 .await?;
             change.commit().await?;
-            return Ok(None);
+            return Ok(ReceiveOutcome::Saved(None));
         }
         let mut task: Option<i64> = None;
         if !message.new {
@@ -435,11 +449,13 @@ impl History {
         if let Some(models) = &message.models {
             let sql = "update tasks set model = $2 where id = $1";
             change.execute(sql, &[&task, models]).await?;
-            let sql = "insert into messages (from_user, text, telegram_id, done)
-                       values (true, $1, $2, true)";
-            change.execute(sql, &[&text, &message.telegram_id]).await?;
+            let sql = "insert into messages (from_user, text, telegram_id, done, created_at)
+                       values (true, $1, $2, true, now() - make_interval(secs => $3))";
+            change
+                .execute(sql, &[&text, &message.telegram_id, &ago])
+                .await?;
             change.commit().await?;
-            return Ok(task);
+            return Ok(ReceiveOutcome::Saved(task));
         }
         let task: i64 = match task {
             Some(id) => id,
@@ -450,8 +466,9 @@ impl History {
                 let models = chosen.as_deref().unwrap_or(models);
                 change
                     .query_one(
-                        "insert into tasks (title, folder, model) values ($1, $2, $3) returning id",
-                        &[&title, &folder, &models],
+                        "insert into tasks (title, folder, model, created_at)
+                         values ($1, $2, $3, now() - make_interval(secs => $4)) returning id",
+                        &[&title, &folder, &models, &ago],
                     )
                     .await?
                     .get(0)
@@ -459,13 +476,13 @@ impl History {
         };
         change
             .execute(
-                "insert into messages (task_id, from_user, text, telegram_id)
-                 values ($1, true, $2, $3)",
-                &[&task, &text, &message.telegram_id],
+                "insert into messages (task_id, from_user, text, telegram_id, created_at)
+                 values ($1, true, $2, $3, now() - make_interval(secs => $4))",
+                &[&task, &text, &message.telegram_id, &ago],
             )
             .await?;
         change.commit().await?;
-        Ok(Some(task))
+        Ok(ReceiveOutcome::Saved(Some(task)))
     }
 
     /// The task that a message on Telegram belongs to.
@@ -619,6 +636,23 @@ impl History {
                 &[&id, &state, &ago.as_secs_f64()],
             )
             .await?;
+        Ok(())
+    }
+
+    /// Applies a stop that arrived while PostgreSQL was down. Does not turn an
+    /// already-finished task into `waiting` unless it has an unread user message
+    /// that would otherwise restart it.
+    pub async fn stop_pending(&self, id: i64, ago: Duration) -> Result<()> {
+        self.db
+            .execute(
+                "update tasks set state = 'waiting', updated_at = now() - make_interval(secs => $2)
+                 where id = $1 and (state = 'running' or exists (
+                     select 1 from messages m
+                     where m.task_id = tasks.id and m.from_user and not m.done))",
+                &[&id, &ago.as_secs_f64()],
+            )
+            .await?;
+        self.stop_helpers(id).await?;
         Ok(())
     }
 

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use zosima::Event;
-use zosima::agent::{Agent, ContextLimits};
+use zosima::agent::{Agent, ContextLimits, Stopped};
 use zosima::gateway::{Gateway, read_key};
 use zosima::history::{History, Report, Task};
 use zosima::tools::{self, Tools};
@@ -179,11 +179,12 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut stopped = false;
     let result = tokio::select! {
         result = agent.run(&task, message, &show) => result,
-        _ = tokio::signal::ctrl_c() => { stopped = true; Err(anyhow::anyhow!("stopped")) }
-        _ = terminate.recv() => { stopped = true; Err(anyhow::anyhow!("stopped")) }
-        _ = hangup.recv() => { stopped = true; Err(anyhow::anyhow!("stopped")) }
-        _ = watcher.stop_requested(task.id) => { stopped = true; Err(anyhow::anyhow!("stopped")) }
+        _ = tokio::signal::ctrl_c() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+        _ = terminate.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+        _ = hangup.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+        _ = watcher.stop_requested(task.id) => { stopped = true; Err(anyhow::Error::new(Stopped)) }
     };
+    let is_stopped = stopped || result.as_ref().is_err_and(|e| e.is::<Stopped>());
     match &result {
         Ok(answer) => {
             if is_helper {
@@ -193,7 +194,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             println!("{answer}");
         }
         Err(_) => {
-            if stopped || agent.history.is_running(&task).await.unwrap_or(true) {
+            if is_stopped || agent.history.is_running(&task).await.unwrap_or(true) {
                 tools::stop_all(task.id);
                 if let Err(error) = agent.history.set_state(&task, "waiting").await {
                     eprintln!("task {}: {error:#}", task.id);
@@ -211,7 +212,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             task.id, u.input, u.cached, u.output, task.id
         );
     }
-    if stopped {
+    if is_stopped {
         // Exit right away so a stuck blocking read (such as a pipe) cannot hang shutdown.
         eprintln!("Error: task {}: stopped", task.id);
         std::process::exit(1);
@@ -242,6 +243,14 @@ impl Setup {
             ),
             max_context: ContextLimits::parse(&setting("ZOSIMA_CONTEXT", "1000000"))?,
         })
+    }
+
+    async fn open_history() -> Result<History> {
+        let database = setting(
+            "ZOSIMA_DATABASE",
+            "host=/run/postgresql user=zosima dbname=zosima",
+        );
+        History::open(&database, &setting("USER", "")).await
     }
 
     async fn history(&self) -> Result<History> {
@@ -317,7 +326,7 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
         }
         Ok(value) => Some(value.parse().with_context(|| format!("wrong {PARENT}"))?),
     };
-    let history = Setup::read()?.history().await?;
+    let history = Setup::open_history().await?;
     let id = history.send(task, &text, file.as_deref()).await?;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -345,7 +354,7 @@ async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
         Ok(value) => Some(value.parse().with_context(|| format!("wrong {PARENT}"))?),
     };
     let rest = args.collect::<Vec<_>>().join(" ");
-    let history = Setup::read()?.history().await?;
+    let history = Setup::open_history().await?;
     match first.as_deref() {
         None => {
             for wake in history.planned().await? {

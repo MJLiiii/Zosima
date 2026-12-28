@@ -53,19 +53,55 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Telegram asked us to wait before sending again (HTTP 429).
+#[derive(Debug)]
+pub struct RateLimited {
+    pub after: Duration,
+    pub reason: String,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Telegram asked us to wait {} s: {}",
+            self.after.as_secs(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// Telegram answered with a server error (HTTP 5xx) or non-JSON body.
+#[derive(Debug)]
+pub struct ServerError(pub String);
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
 impl Telegram {
     /// Reads `telegram-token` and `telegram-user` in `folder`.
     pub fn open(address: &str, folder: &Path) -> Result<Self> {
         let token = folder.join("telegram-token");
         let token = std::fs::read_to_string(&token)
             .with_context(|| format!("cannot read the bot's token in {}", token.display()))?;
-        let user = match std::fs::read_to_string(folder.join("telegram-user")) {
+        let user_path = folder.join("telegram-user");
+        let user = match std::fs::read_to_string(&user_path) {
             Ok(text) => Some(
                 text.trim()
                     .parse()
                     .context("telegram-user must contain only the number of your account")?,
             ),
-            Err(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", user_path.display()));
+            }
         };
         Ok(Self {
             http: reqwest::Client::builder()
@@ -165,7 +201,10 @@ impl Telegram {
             quote,
             text: text.unwrap_or_default().to_string(),
             file: file.and_then(|(file, name)| {
-                let name = file["file_name"].as_str().unwrap_or(name);
+                let name = file["file_name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(name);
                 Some((file["file_id"].as_str()?.to_string(), name.to_string()))
             }),
         })
@@ -181,6 +220,7 @@ impl Telegram {
         let mut sent = Vec::new();
         for part in split(text) {
             let mut attempt = 0u32;
+            let mut rate_limits = 0u32;
             let message = loop {
                 match self
                     .call(
@@ -197,10 +237,19 @@ impl Telegram {
                     Ok(message) => break message,
                     // Once an earlier part has been sent, retry here so the caller
                     // does not resend parts that already arrived.
-                    Err(error) if !sent.is_empty() && !error.is::<Refused>() && attempt < 5 => {
+                    Err(error)
+                        if !sent.is_empty() && error.is::<RateLimited>() && rate_limits < 20 =>
+                    {
+                        rate_limits += 1;
+                        let wait = error.downcast_ref::<RateLimited>().unwrap().after;
+                        eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
+                        tokio::time::sleep(wait).await;
+                    }
+                    Err(error) if !sent.is_empty() && !error.is::<Refused>() && attempt < 8 => {
                         attempt += 1;
                         eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
-                        tokio::time::sleep(Duration::from_secs(1u64 << (attempt - 1))).await;
+                        let secs = 1u64 << (attempt - 1).min(5);
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
                     }
                     Err(error) => return Err(error),
                 }
@@ -260,16 +309,23 @@ impl Telegram {
     /// Sends a file in the way that Telegram shows best. If Telegram refuses that,
     /// tries simpler ways down to a normal document.
     pub async fn send_file(&self, path: &Path) -> Result<i64> {
-        let meta = std::fs::metadata(path).map_err(|error| unreadable(path, error))?;
-        if !meta.is_file() {
-            bail!(Refused(format!("{}: not a regular file", path.display())));
-        }
-        let size = meta.len();
-        if size > MAX_FILE {
-            bail!(Refused("the file is larger than 50 MB".into()));
-        }
-        let methods = upload_methods(media_type(path).unwrap_or_default(), size);
-        let content = std::fs::read(path).map_err(|error| unreadable(path, error))?;
+        let owned = path.to_path_buf();
+        let (size, kind) =
+            tokio::task::spawn_blocking(move || -> Result<(u64, Option<&'static str>)> {
+                let meta = std::fs::metadata(&owned).map_err(|error| unreadable(&owned, error))?;
+                if !meta.is_file() {
+                    bail!(Refused(format!("{}: not a regular file", owned.display())));
+                }
+                let size = meta.len();
+                if size > MAX_FILE {
+                    bail!(Refused("the file is larger than 50 MB".into()));
+                }
+                let kind = media_type(&owned).unwrap_or_default();
+                Ok((size, kind))
+            })
+            .await
+            .context("reading file metadata failed")??;
+        let methods = upload_methods(kind, size);
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -277,12 +333,19 @@ impl Telegram {
             .into_owned();
         let mut iter = methods.iter().peekable();
         while let Some(&(method, field)) = iter.next() {
-            let bytes = if iter.peek().is_some() {
-                content.clone()
-            } else {
+            let read_path = path.to_path_buf();
+            let content = tokio::task::spawn_blocking(move || {
+                std::fs::read(&read_path).map_err(|error| unreadable(&read_path, error))
+            })
+            .await
+            .context("reading file failed")??;
+            if content.len() as u64 > MAX_FILE {
+                bail!(Refused("the file is larger than 50 MB".into()));
+            }
+            if iter.peek().is_none() {
                 return self.upload(&name, content, method, field).await;
-            };
-            match self.upload(&name, bytes, method, field).await {
+            }
+            match self.upload(&name, content, method, field).await {
                 Ok(id) => return Ok(id),
                 Err(error) if error.is::<Refused>() => {
                     let next = iter.peek().map_or("sendDocument", |(m, _)| *m);
@@ -359,19 +422,27 @@ async fn answer(request: reqwest::RequestBuilder) -> Result<Value> {
     let answer = request.send().await.map_err(|e| e.without_url())?;
     let status = answer.status().as_u16();
     let text = answer.text().await.map_err(|e| e.without_url())?;
-    let mut json: Value = serde_json::from_str(&text)
-        .map_err(|_| anyhow!("Telegram answered with status {status} and no JSON"))?;
+    let mut json: Value = serde_json::from_str(&text).map_err(|_| {
+        ServerError(format!(
+            "Telegram answered with status {status} and no JSON"
+        ))
+    })?;
     if json["ok"] == true {
         return Ok(json["result"].take());
     }
     let reason = json["description"].as_str().unwrap_or("no reason");
-    if let Some(seconds) = json["parameters"]["retry_after"].as_u64() {
-        tokio::time::sleep(Duration::from_secs(seconds.min(60))).await;
-        bail!("Telegram asked us to wait: {reason}");
+    if status == 429 || json["parameters"]["retry_after"].is_u64() {
+        let seconds = json["parameters"]["retry_after"].as_u64().unwrap_or(5);
+        bail!(RateLimited {
+            after: Duration::from_secs(seconds),
+            reason: reason.into(),
+        });
     }
     match status {
         400 | 403 | 413 => bail!(Refused(reason.into())),
-        _ => bail!("Telegram answered with status {status}: {reason}"),
+        _ => bail!(ServerError(format!(
+            "Telegram answered with status {status}: {reason}"
+        ))),
     }
 }
 
@@ -476,14 +547,16 @@ fn split(text: &str) -> Vec<String> {
         let Some((end, _)) = end else { break };
         let line = rest[..end].rfind('\n').filter(|n| *n > end / 2);
         let (part, more) = rest.split_at(line.unwrap_or(end));
-        parts.push(part.to_string());
+        if !part.trim().is_empty() {
+            parts.push(part.to_string());
+        }
         rest = more.trim_start_matches('\n');
     }
-    if rest.is_empty() && parts.is_empty() {
-        rest = "(empty)";
-    }
-    if !rest.is_empty() {
+    if !rest.trim().is_empty() {
         parts.push(rest.to_string());
+    }
+    if parts.is_empty() {
+        parts.push("(empty)".into());
     }
     parts
 }
@@ -555,6 +628,14 @@ mod tests {
             (
                 json!({ "sticker": { "file_id": "F", "is_video": false, "is_animated": true } }),
                 "sticker.tgs",
+            ),
+            (
+                json!({ "document": { "file_id": "F", "file_name": "" } }),
+                "file",
+            ),
+            (
+                json!({ "document": { "file_id": "F", "file_name": "   " } }),
+                "file",
             ),
             (json!({ "document": file }), "file"),
             (json!({ "voice": file }), "voice.ogg"),
@@ -638,6 +719,7 @@ mod tests {
     fn splits_long_texts() {
         assert_eq!(split(" hello\n"), ["hello"]);
         assert_eq!(split(""), ["(empty)"]);
+        assert_eq!(split("   \n\t  "), ["(empty)"]);
         let line = "🦀".repeat(100);
         let text = vec![line.as_str(); 45].join("\n");
         let parts = split(&text);
@@ -646,5 +728,22 @@ mod tests {
         assert_eq!(parts.join("\n"), text);
         let long = "x".repeat(9000);
         assert_eq!(split(&long).concat(), long);
+        // Whitespace-only middle chunks are skipped so Telegram never rejects them with 400.
+        let padded = format!("start\n{}\nend", " ".repeat(9000));
+        let parts = split(&padded);
+        assert!(parts.iter().all(|p| !p.trim().is_empty()), "{parts:?}");
+        assert!(parts.first().unwrap().contains("start"));
+        assert!(parts.last().unwrap().contains("end"));
+    }
+
+    #[test]
+    fn open_propagates_non_not_found_user_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("telegram-token"), "TOKEN\n").unwrap();
+        // Missing telegram-user is allowed.
+        assert!(Telegram::open("http://127.0.0.1:1", dir.path()).is_ok());
+        // A directory at telegram-user fails with IsADirectory instead of being ignored.
+        std::fs::create_dir(dir.path().join("telegram-user")).unwrap();
+        assert!(Telegram::open("http://127.0.0.1:1", dir.path()).is_err());
     }
 }

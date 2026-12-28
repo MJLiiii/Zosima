@@ -77,6 +77,18 @@ fn parse_limit(text: &str) -> Result<i64> {
     Ok(limit)
 }
 
+/// The task was stopped by another process (its state in PostgreSQL changed from `running`).
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 pub struct Agent {
     pub gateway: Gateway,
     pub history: History,
@@ -229,7 +241,7 @@ impl Agent {
                 .join("\n\n");
             if of_type("function_call").next().is_none() {
                 if !self.history.is_running(task).await? {
-                    bail!("stopped");
+                    bail!(Stopped);
                 }
                 if self
                     .history
@@ -278,7 +290,7 @@ impl Agent {
                     }
                 };
                 if !self.history.is_running(task).await? {
-                    bail!("stopped");
+                    bail!(Stopped);
                 }
                 on(Event::ToolEnd {
                     ok: output.ok,
