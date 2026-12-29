@@ -103,19 +103,25 @@ impl Gateway {
             .body(encode_request(request)?);
 
         let mut failed = 0;
+        let mut limit_hits: u32 = 0;
         loop {
             let attempt_req = base.try_clone().context("request is not reusable")?;
             let (reason, wait) = match self.attempt(attempt_req).await {
                 Ok(reply) => return Ok(reply),
                 Err(Failure::ContextTooLong(reason)) => return Err(ContextTooLong(reason).into()),
+                Err(Failure::BadRequest(reason)) => return Err(BadRequest(reason).into()),
                 Err(Failure::Final(reason)) => bail!("the model request failed: {reason}"),
                 Err(Failure::Limit(_)) if request.replaceable => {
                     bail!("the usage limit is reached")
                 }
-                Err(Failure::Limit(reset)) => (
-                    "the usage limit is reached".to_string(),
-                    reset.unwrap_or(UNKNOWN_LIMIT),
-                ),
+                Err(Failure::Limit(reset)) => {
+                    limit_hits = limit_hits.saturating_add(1);
+                    let min_wait = self.first_wait * 2u32.pow((limit_hits - 1).min(5));
+                    (
+                        "the usage limit is reached".to_string(),
+                        reset.unwrap_or(UNKNOWN_LIMIT).max(min_wait),
+                    )
+                }
                 Err(Failure::Timeout(reason)) if request.replaceable => bail!("{reason}"),
                 Err(Failure::Timeout(reason)) => {
                     failed += 1;
@@ -129,10 +135,8 @@ impl Gateway {
                     if failed == ATTEMPTS {
                         bail!("the model request failed {ATTEMPTS} times: {reason}");
                     }
-                    (
-                        reason,
-                        wait.unwrap_or(self.first_wait * 2u32.pow(failed - 1)),
-                    )
+                    let backoff = self.first_wait * 2u32.pow(failed - 1);
+                    (reason, wait.map_or(backoff, |w| w.max(backoff)))
                 }
             };
             if request.replaceable && wait > PATIENCE {
@@ -247,14 +251,19 @@ fn handle_sse_line(line: &[u8], items: &mut Vec<Value>) -> Option<Result<Reply, 
         "response.failed" | "error" => {
             Some(Err(Failure::from_answer(None, &event.to_string(), None)))
         }
+        _ if event["error"].is_object() => {
+            Some(Err(Failure::from_answer(None, &event.to_string(), None)))
+        }
         _ => None,
     }
 }
 
 fn complete(mut items: Vec<Value>, mut response: Value) -> Result<Reply, Failure> {
     let has_reply = |list: &[Value]| {
-        list.iter()
-            .any(|i| i["type"] == "message" || i["type"] == "function_call")
+        list.iter().any(|i| {
+            i["type"] == "function_call"
+                || (i["type"] == "message" && !item_text(i).trim().is_empty())
+        })
     };
     if !has_reply(&items)
         && let Value::Array(output) = response["output"].take()
@@ -300,6 +309,23 @@ pub fn is_context_too_long(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<ContextTooLong>())
 }
 
+#[derive(Debug)]
+struct BadRequest(String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the model request failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for BadRequest {}
+
+/// True when the provider rejected the request format (e.g. unsupported media or
+/// foreign tool history after switching models).
+pub fn is_bad_request(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<BadRequest>())
+}
+
 enum Failure {
     /// The same request may work a little later.
     Temporary(String, Option<Duration>),
@@ -309,6 +335,8 @@ enum Failure {
     Limit(Option<Duration>),
     /// The conversation exceeded the model's context limit.
     ContextTooLong(String),
+    /// The provider rejected the request structure (HTTP 400 or invalid_request_error).
+    BadRequest(String),
     Final(String),
 }
 
@@ -390,12 +418,15 @@ impl Failure {
         if is_context_limit(is, status, message) {
             return Self::ContextTooLong(reason);
         }
-        let fatal_sse = is("invalid_prompt")
-            || is("invalid_request_error")
-            || is("authentication_error")
+        let non_compat_fatal = is("authentication_error")
             || is("permission_error")
             || is("model_not_found")
-            || is("not_found_error");
+            || is("not_found_error")
+            || is("insufficient_quota");
+        if (status == Some(400) || is("invalid_request_error")) && !non_compat_fatal {
+            return Self::BadRequest(reason);
+        }
+        let fatal_sse = is("invalid_prompt") || non_compat_fatal;
         let temporary = match status {
             Some(status) => matches!(status, 408 | 409 | 429) || status >= 500,
             None => !fatal_sse,
@@ -426,12 +457,16 @@ pub fn item_text(item: &Value) -> String {
     let parts = |list: &Value| -> String {
         let texts = list.as_array().into_iter().flatten();
         texts
-            .map(|part| match (&part["text"], &part["filename"]) {
-                (Value::String(text), _) => text.clone(),
-                (_, Value::String(name)) => format!("[file: {name}]"),
-                _ if part["type"] == "input_file" => "[file]".into(),
-                _ => "[image]".into(),
-            })
+            .filter_map(
+                |part| match (&part["text"], &part["refusal"], &part["filename"]) {
+                    (Value::String(text), _, _) => Some(text.clone()),
+                    (_, Value::String(refusal), _) => Some(refusal.clone()),
+                    (_, _, Value::String(name)) => Some(format!("[file: {name}]")),
+                    _ if part["type"] == "input_file" => Some("[file]".into()),
+                    _ if part["type"] == "input_image" => Some("[image]".into()),
+                    _ => None,
+                },
+            )
             .collect::<Vec<_>>()
             .join("\n")
     };

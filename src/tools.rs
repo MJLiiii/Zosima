@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getgid, getuid, kill_process_group, test_kill_process_group};
 use serde_json::{Value, json};
@@ -24,6 +24,8 @@ const MAX_OUTPUT: usize = 30_000;
 const MAX_KEPT_LOG: u64 = 16 * 1024 * 1024;
 /// How much of the start and end to keep when trimming an oversized finished log.
 const TRIM_LOG_KEEP: u64 = 1024 * 1024;
+/// Largest log file a running command may produce before Zosima stops it early.
+const MAX_LIVE_LOG: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE: u64 = 10_000_000;
 /// For audio, video and PDF.
 const MAX_FILE: u64 = 20_000_000;
@@ -76,6 +78,7 @@ pub struct Tools {
     env: Vec<(&'static str, String)>,
     grace: Duration,
     read_timeout: Duration,
+    max_live_log: u64,
     /// The start of the names of systemd units and output files.
     name: String,
 }
@@ -213,6 +216,7 @@ impl Tools {
             env: Vec::new(),
             grace: Duration::from_secs(5),
             read_timeout: READ_TIMEOUT,
+            max_live_log: MAX_LIVE_LOG,
             name: names(),
         }
     }
@@ -245,6 +249,12 @@ impl Tools {
     /// How long `read` waits on a pipe before failing.
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
+        self
+    }
+
+    /// Largest output file a running command may produce before it is stopped early.
+    pub fn with_max_live_log(mut self, bytes: u64) -> Self {
+        self.max_live_log = bytes;
         self
     }
 
@@ -285,24 +295,32 @@ impl Tools {
             .with_context(|| format!("cannot create {}", path.display()))?;
 
         let unit = has_units().then_some(name);
-        let child = self
-            .command("bash", true, unit.as_deref())?
-            .arg("-c")
-            .arg(command)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            // Its own process group, so that everything it starts can be stopped.
-            .process_group(0)
-            .envs([
-                ("PAGER", "cat"),
-                ("GIT_PAGER", "cat"),
-                ("SYSTEMD_PAGER", "cat"),
-            ])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env_remove("NOTIFY_SOCKET")
-            .spawn()
-            .context("cannot start the command")?;
+        let child = match self
+            .command("bash", true, unit.as_deref())
+            .and_then(|mut cmd| {
+                cmd.arg("-c")
+                    .arg(command)
+                    .stdin(Stdio::null())
+                    .stdout(log.try_clone()?)
+                    .stderr(log)
+                    // Its own process group, so that everything it starts can be stopped.
+                    .process_group(0)
+                    .envs([
+                        ("PAGER", "cat"),
+                        ("GIT_PAGER", "cat"),
+                        ("SYSTEMD_PAGER", "cat"),
+                    ])
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env_remove("NOTIFY_SOCKET")
+                    .spawn()
+                    .context("cannot start the command")
+            }) {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+        };
         let pid = child.id().and_then(|id| Pid::from_raw(id as i32));
         let pid = pid.context("bash has no process number")?;
 
@@ -312,10 +330,30 @@ impl Tools {
             grace: self.grace,
             unit: unit.clone(),
         };
-        let status = tokio::time::timeout(Duration::from_secs(timeout), group.wait()).await;
-        let finished = status.is_ok();
-        let (ok, mut head) = match status {
-            Ok(status) => {
+        enum WaitOutcome {
+            Finished(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            LogExceeded,
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(timeout));
+        tokio::pin!(deadline);
+        let mut check_log = tokio::time::interval(Duration::from_millis(500));
+        check_log.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        check_log.tick().await;
+        let outcome = loop {
+            tokio::select! {
+                status = group.wait() => break WaitOutcome::Finished(status),
+                () = &mut deadline => break WaitOutcome::TimedOut,
+                _ = check_log.tick() => {
+                    if std::fs::metadata(&path).is_ok_and(|m| m.len() > self.max_live_log) {
+                        break WaitOutcome::LogExceeded;
+                    }
+                }
+            }
+        };
+        let finished = matches!(outcome, WaitOutcome::Finished(_));
+        let (ok, mut head) = match outcome {
+            WaitOutcome::Finished(status) => {
                 let status = status?;
                 group.disarm(); // Finished: leave what it started on purpose.
                 let mut head = format!("[{status}]");
@@ -324,14 +362,29 @@ impl Tools {
                 }
                 (status.success(), head)
             }
-            Err(_) => {
+            WaitOutcome::TimedOut => {
                 // Stop the process group off the async worker threads, and wait
                 // so the log file is complete before reading it.
                 let _ = tokio::task::spawn_blocking(move || group.stop()).await;
                 (false, format!("[stopped after {timeout} s: time limit]"))
             }
+            WaitOutcome::LogExceeded => {
+                let _ = tokio::task::spawn_blocking(move || group.stop()).await;
+                let limit = if self.max_live_log >= 1024 * 1024 {
+                    format!("{} MB", self.max_live_log / (1024 * 1024))
+                } else {
+                    format!("{} bytes", self.max_live_log)
+                };
+                (false, format!("[stopped: output exceeded {limit}]"))
+            }
         };
-        let (output, shortened) = shorten(&path)?;
+        let (output, shortened) = match shorten(&path) {
+            Ok(res) => res,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ("[the output file was removed]".into(), false)
+            }
+            Err(error) => return Err(error.into()),
+        };
         let still_running = finished
             && match &unit {
                 Some(unit) => unit_has_processes(&format!("{unit}.scope")),
@@ -361,19 +414,37 @@ impl Tools {
     /// With `unit`, it runs in its own systemd unit with a memory limit.
     fn command(&self, program: &str, internet: bool, unit: Option<&str>) -> Result<Command> {
         let start = |program: &str| {
-            let Some(unit) = unit else {
-                return Command::new(program);
+            let mut command = match unit {
+                None => Command::new(program),
+                Some(unit) => {
+                    let mut command = Command::new("systemd-run");
+                    command.args(["--user", "--scope", "--quiet", "--collect"]);
+                    // Otherwise it changes `$$` and `${NAME}` before bash sees them.
+                    command.arg("--expand-environment=no");
+                    command.args(["--slice=zosima", &format!("--unit={unit}")]);
+                    command.args(["-p", MEMORY, "-p", "MemorySwapMax=0"]);
+                    // All of it at once. Otherwise the rest of a pipe could still succeed.
+                    command.args(["-p", "OOMPolicy=kill"]);
+                    command.args(["-p", &format!("TimeoutStopSec={}", self.grace.as_secs())]);
+                    command.args(["--", program]);
+                    command
+                }
             };
-            let mut command = Command::new("systemd-run");
-            command.args(["--user", "--scope", "--quiet", "--collect"]);
-            // Otherwise it changes `$$` and `${NAME}` before bash sees them.
-            command.arg("--expand-environment=no");
-            command.args(["--slice=zosima", &format!("--unit={unit}")]);
-            command.args(["-p", MEMORY, "-p", "MemorySwapMax=0"]);
-            // All of it at once. Otherwise the rest of a pipe could still succeed.
-            command.args(["-p", "OOMPolicy=kill"]);
-            command.args(["-p", &format!("TimeoutStopSec={}", self.grace.as_secs())]);
-            command.args(["--", program]);
+            // Do not inherit zosima.service's OOMScoreAdjust=-500 so a runaway command
+            // is killed before the service or system daemons.
+            // SAFETY: open, write and close are async-signal-safe and do not allocate.
+            unsafe {
+                command.pre_exec(|| {
+                    if let Ok(fd) = rustix::fs::open(
+                        c"/proc/self/oom_score_adj",
+                        OFlags::WRONLY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        let _ = rustix::io::write(&fd, b"0\n");
+                    }
+                    Ok(())
+                });
+            }
             command
         };
         let Some(this_program) = &self.sandbox else {
@@ -555,8 +626,8 @@ impl Tools {
             n => bail!("old_text is in the file {n} times; include more text around it"),
         }
         let updated = content.replacen(old, new, 1);
-        if meta.nlink() > 1 {
-            // Preserve hard links instead of replacing only this directory entry.
+        if meta.nlink() > 1 || meta.uid() != getuid().as_raw() || meta.gid() != getgid().as_raw() {
+            // Preserve hard links and file ownership instead of replacing the inode.
             std::fs::write(&real, updated.as_bytes())
                 .with_context(|| format!("cannot write {}", real.display()))?;
         } else {
@@ -606,10 +677,14 @@ fn write_atomic(
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = std::fs::remove_file(&tmp);
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            return std::fs::write(path, content);
+        }
+        return Err(error);
     }
-    result
+    Ok(())
 }
 
 /// Stops the process group when dropped, also when the work is cancelled. First
@@ -647,6 +722,8 @@ impl Drop for Group {
         let child = self.child.take();
         let unit = self.unit.take();
         let grace = self.grace;
+        // Send SIGTERM synchronously so even an immediate process exit signals the group.
+        let _ = kill_process_group(pid, Signal::TERM);
         let stop = move || stop_group(child, pid, grace, unit);
         if tokio::runtime::Handle::try_current().is_ok() {
             if std::thread::Builder::new()
@@ -1062,7 +1139,7 @@ fn trim_utf8_start(bytes: &[u8]) -> &[u8] {
 
 /// The output of a command: all of it, or its start and end. Reads no more than
 /// it returns, because a log can be larger than memory.
-fn shorten(path: &Path) -> Result<(String, bool)> {
+fn shorten(path: &Path) -> std::io::Result<(String, bool)> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let mut start = Vec::new();
@@ -1143,7 +1220,8 @@ fn stop_units(pattern: &str) {
 }
 
 /// Keeps the first `keep_head` and last `keep_tail` bytes of an oversized finished
-/// command log so a runaway command does not consume gigabytes on disk.
+/// command log so a runaway command does not consume gigabytes on disk. Aligns both
+/// cuts to UTF-8 boundaries so the trimmed log stays readable as text.
 fn trim_log(path: &Path, max_bytes: u64, keep_head: u64, keep_tail: u64) -> std::io::Result<bool> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
@@ -1153,11 +1231,43 @@ fn trim_log(path: &Path, max_bytes: u64, keep_head: u64, keep_tail: u64) -> std:
     let tmp_path = path.with_extension("log.tmp");
     let mut tmp = std::fs::File::create(&tmp_path)?;
     let result = (|| -> std::io::Result<()> {
-        let head = std::io::copy(&mut (&file).take(keep_head), &mut tmp)?;
-        let omitted = size.saturating_sub(head.saturating_add(keep_tail));
-        writeln!(tmp, "\n[... {omitted} bytes trimmed from log ...]")?;
+        let head_prefix = keep_head.saturating_sub(4);
+        let head_copied = std::io::copy(&mut (&file).take(head_prefix), &mut tmp)?;
+        let mut head_edge = [0u8; 4];
+        let head_edge_want = (keep_head - head_prefix) as usize;
+        let mut head_edge_len = 0;
+        while head_edge_len < head_edge_want {
+            let n = file.read(&mut head_edge[head_edge_len..head_edge_want])?;
+            if n == 0 {
+                break;
+            }
+            head_edge_len += n;
+        }
+        let head_aligned = trim_utf8_end(&head_edge[..head_edge_len]);
+        tmp.write_all(head_aligned)?;
+        let actual_head = head_copied + head_aligned.len() as u64;
+
         file.seek(SeekFrom::Start(size - keep_tail))?;
-        std::io::copy(&mut (&file).take(keep_tail), &mut tmp)?;
+        let mut tail_edge = [0u8; 4];
+        let tail_edge_want = keep_tail.min(4) as usize;
+        let mut tail_edge_len = 0;
+        while tail_edge_len < tail_edge_want {
+            let n = file.read(&mut tail_edge[tail_edge_len..tail_edge_want])?;
+            if n == 0 {
+                break;
+            }
+            tail_edge_len += n;
+        }
+        let tail_aligned = trim_utf8_start(&tail_edge[..tail_edge_len]);
+        let tail_skipped = (tail_edge_len - tail_aligned.len()) as u64;
+        let actual_tail = keep_tail.saturating_sub(tail_skipped);
+        let omitted = size.saturating_sub(actual_head.saturating_add(actual_tail));
+        writeln!(tmp, "\n[... {omitted} bytes trimmed from log ...]")?;
+        tmp.write_all(tail_aligned)?;
+        std::io::copy(
+            &mut (&file).take(keep_tail.saturating_sub(tail_edge_len as u64)),
+            &mut tmp,
+        )?;
         tmp.flush()?;
         drop(tmp);
         std::fs::rename(&tmp_path, path)
@@ -1190,5 +1300,20 @@ mod tests {
         assert!(trimmed.ends_with(&"Z".repeat(60)), "{trimmed}");
         assert!(trimmed.contains("590 bytes trimmed from log"), "{trimmed}");
         assert!(!path.with_extension("log.tmp").exists());
+    }
+
+    #[test]
+    fn trim_log_aligns_utf8_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utf8.log");
+        // 4-byte emoji repeated 100 times = 400 bytes; cut offsets 17 and 19 fall mid-codepoint.
+        let content = "😀".repeat(100);
+        std::fs::write(&path, &content).unwrap();
+
+        assert!(trim_log(&path, 100, 17, 19).unwrap());
+        let trimmed = std::fs::read_to_string(&path).expect("trimmed log must be valid UTF-8");
+        assert!(trimmed.starts_with(&"😀".repeat(4)), "{trimmed}");
+        assert!(trimmed.ends_with(&"😀".repeat(4)), "{trimmed}");
+        assert!(trimmed.contains("368 bytes trimmed from log"), "{trimmed}");
     }
 }

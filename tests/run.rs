@@ -2453,3 +2453,316 @@ async fn unsent_reply_note_is_persisted_in_steps() {
     assert!(turn2.contains("previous reply was not sent"), "{turn2}");
     assert!(turn2.contains("concurrent follow-up"), "{turn2}");
 }
+
+#[tokio::test]
+async fn multi_model_fallback_compat_flattens_foreign_tools_and_media() {
+    let place = Place::new().await;
+    std::fs::write(place.folder.path().join("clip.ogg"), "OggS1234").unwrap();
+    std::fs::write(
+        place.folder.path().join("pic.png"),
+        b"\x89PNG\r\n\x1a\n1234567",
+    )
+    .unwrap();
+    let reasoning_a =
+        json!({"type": "reasoning", "id": "ra", "summary": [], "encrypted_content": "BLOB-A"});
+    let bad_req = error(
+        "400 Bad Request",
+        "",
+        json!({"error": {"type": "invalid_request_error", "message": "unsupported item"}}),
+    );
+    let fake = serve(vec![
+        // model-a reads an audio file and an image.
+        stream(&reply(&[
+            reasoning_a,
+            call("1", "read", json!({"path": "clip.ogg"})),
+            call("2", "read", json!({"path": "pic.png"})),
+        ])),
+        // model-a hits usage limit -> switches to model-b.
+        error(
+            "429 Too Many Requests",
+            "",
+            json!({"error": {"type": "usage_limit_reached", "resets_in_seconds": 3600}}),
+        ),
+        // model-b rejects level 0 (foreign tool calls + input_file) -> retries at level 1.
+        bad_req.clone(),
+        // model-b rejects level 1 (simulating text-only model rejecting input_image) -> level 2.
+        bad_req,
+        // model-b runs a tool and finishes; level 2 stays remembered on next request.
+        shell("3", "echo ok"),
+        answer("compat-done"),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    assert!(
+        agent
+            .history
+            .change_models(&task, "gpt-test", "model-a,model-b")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        agent
+            .run(&task, Some("check media"), &|_| {})
+            .await
+            .unwrap(),
+        "compat-done"
+    );
+    assert_eq!(fake.count(), 6);
+
+    // Request 2 (model-b level 0) had foreign function_call + input_file + input_image.
+    let req2 = fake.body(2).to_string();
+    assert!(!req2.contains("BLOB-A"), "{req2}");
+    assert!(
+        req2.contains("function_call") && req2.contains("input_file"),
+        "{req2}"
+    );
+
+    // Request 3 (model-b level 1) flattened foreign calls & replaced input_file, kept input_image.
+    let req3 = fake.body(3).to_string();
+    assert!(!req3.contains("function_call"), "{req3}");
+    assert!(!req3.contains("input_file"), "{req3}");
+    assert!(req3.contains("[file: clip.ogg]"), "{req3}");
+    assert!(req3.contains("[tool call: read"), "{req3}");
+    assert!(req3.contains("input_image"), "{req3}");
+
+    // Request 4 (model-b level 2) also replaced input_image with text placeholder.
+    let req4 = fake.body(4).to_string();
+    assert!(!req4.contains("input_image"), "{req4}");
+    assert!(req4.contains("[image]"), "{req4}");
+
+    // Request 5 remembered level 2 without another 400 retry.
+    let req5 = fake.body(5).to_string();
+    assert!(
+        !req5.contains("input_image") && !req5.contains("input_file"),
+        "{req5}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_hardening_blank_reply_sse_error_refusal_and_backoffs() {
+    let place = Place::new().await;
+
+    // 1. Blank assistant message is rejected as empty and retried; refusal text is rendered.
+    let blank_msg = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "   "}]});
+    let refusal_msg = json!({"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": "Cannot comply."}]});
+    let fake = serve(vec![
+        stream(&reply(&[blank_msg])),
+        stream(&reply(&[refusal_msg])),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    assert_eq!(
+        agent.run(&task, Some("ask"), &|_| {}).await.unwrap(),
+        "Cannot comply."
+    );
+    assert_eq!(fake.count(), 2);
+
+    // 2. SSE `data: {"error": {...}}` without top-level `type` fails immediately on fatal error.
+    let sse_error = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                     data: {\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}\n\n"
+        .to_string();
+    let fake_err = serve(vec![sse_error]).await;
+    let (mut agent2, task2) = place.agent(&fake_err).await;
+    let err = agent2
+        .run(&task2, Some("ask"), &|_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bad key"), "{err}");
+    assert_eq!(fake_err.count(), 1);
+
+    // 3. Retry-After: 0 is floored by exponential backoff, and consecutive expired Limit waits grow.
+    let retry_zero = error(
+        "429 Too Many Requests",
+        "Retry-After: 0\r\n",
+        json!({"error": {"message": "slow"}}),
+    );
+    let expired_limit = error(
+        "429 Too Many Requests",
+        "",
+        json!({"error": {"type": "usage_limit_reached", "resets_at": 1}}),
+    );
+    let fake_waits = serve(vec![
+        retry_zero.clone(),
+        retry_zero,
+        expired_limit.clone(),
+        expired_limit,
+        answer("finally"),
+    ])
+    .await;
+    let (mut agent3, task3) = place.agent(&fake_waits).await;
+    agent3.gateway = agent3.gateway.with_first_wait(Duration::from_millis(20));
+    let waits = Mutex::new(Vec::new());
+    let answer = agent3
+        .run(&task3, Some("go"), &|event| {
+            if let zosima::Event::Retry { wait, .. } = event {
+                waits.lock().unwrap().push(wait);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer, "finally");
+    let waits = waits.into_inner().unwrap();
+    assert_eq!(waits.len(), 4, "{waits:?}");
+    assert!(waits[0] >= Duration::from_millis(20), "{waits:?}");
+    assert!(waits[1] >= Duration::from_millis(40), "{waits:?}");
+    assert!(waits[2] >= Duration::from_secs(1), "{waits:?}");
+    // With first_wait=20ms, limit wait floor is 40ms vs resets_at+1s (1s); check both succeeded.
+    assert!(waits[3] >= Duration::from_secs(1), "{waits:?}");
+}
+
+#[tokio::test]
+async fn agent_reconnects_after_postgres_disconnect_mid_task() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let task_id_slot = std::sync::Arc::new(Mutex::new(0i64));
+    let slot_for_fake = task_id_slot.clone();
+    let db_for_fake = db.clone();
+    let calls = std::sync::Arc::new(Mutex::new(0u32));
+    let calls_for_fake = calls.clone();
+    // Terminate the agent's PostgreSQL backend during the model call so the connection
+    // drops while waiting for the reply; Agent::run must reconnect and save the reply.
+    let fake = think(move |_| {
+        let mut n = calls_for_fake.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            let tid = *slot_for_fake.lock().unwrap();
+            let status = std::process::Command::new("psql")
+                .args([
+                    &db_for_fake,
+                    "-c",
+                    &format!(
+                        "select pg_terminate_backend(pid) from pg_locks \
+                         where locktype = 'advisory' and objid = {tid}"
+                    ),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            shell("1", "echo RECONNECTED-OK")
+        } else {
+            answer("Survived PG blip.")
+        }
+    })
+    .await;
+
+    let (mut agent, task) = place.agent(&fake).await;
+    *task_id_slot.lock().unwrap() = task.id;
+    assert_eq!(
+        agent.run(&task, Some("start"), &|_| {}).await.unwrap(),
+        "Survived PG blip."
+    );
+    assert!(outputs(&fake.body(1))[0].contains("RECONNECTED-OK"));
+
+    // Safety check: if another session takes the advisory lock while disconnected,
+    // reconnect refuses to continue without the lock (`AlreadyRunning`).
+    let mut history = History::open(&db, "").await.unwrap();
+    let task2 = history
+        .new_task("lock-test", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    let status = std::process::Command::new("psql")
+        .args([
+            &db,
+            "-c",
+            &format!(
+                "select pg_terminate_backend(pid) from pg_locks \
+                 where locktype = 'advisory' and objid = {}",
+                task2.id
+            ),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // Wait briefly for client to observe closed socket, then grab lock from another client.
+    for _ in 0..50 {
+        if history.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(history.is_closed());
+    let rival = History::open(&db, "").await.unwrap();
+    let _rival_task = rival.open_task(task2.id).await.unwrap();
+    let err = history.ensure_connected(Some(task2.id)).await.unwrap_err();
+    assert!(
+        err.is::<zosima::history::AlreadyRunning>(),
+        "expected AlreadyRunning, got {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_rejects_protected_ancestors_send_validates_dash_and_nohup_ignores_sighup() {
+    let place = Place::new().await;
+    let fake = serve(vec![answer("ok")]).await;
+
+    // Ancestors of protected home dirs (~/.config, ~/.local, ~/.local/state) are rejected.
+    for rel in [".config", ".local", ".local/state"] {
+        let dir = place.folder.path().join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = place.program(&fake, &["run", "--sandbox", "test"]);
+        cmd.current_dir(&dir);
+        let out = tokio::process::Command::from(cmd).output().await.unwrap();
+        assert!(!out.status.success(), "sandbox allowed {}", dir.display());
+    }
+
+    // `zosima send - --file f` and `zosima send - extra` are rejected cleanly.
+    let f = place.folder.path().join("attach.txt");
+    std::fs::write(&f, "hi").unwrap();
+    for args in [
+        vec!["send", "-", "--file", f.to_str().unwrap()],
+        vec!["send", "-", "extra"],
+    ] {
+        let out = tokio::process::Command::from(place.program(&fake, &args))
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success(), "accepted {args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("put options like --file before '-'"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `zosima run` started with SIGHUP ignored (`trap '' HUP`) survives SIGHUP.
+    let flag = place.folder.path().join("started");
+    let fake_hup = serve(vec![
+        shell(
+            "1",
+            &format!("touch {}; sleep 1; echo survived", flag.display()),
+        ),
+        answer("hup-ok"),
+    ])
+    .await;
+    let mut cmd = tokio::process::Command::new("bash");
+    cmd.args([
+        "-c",
+        &format!(
+            "trap '' HUP; exec {} run hup-test",
+            env!("CARGO_BIN_EXE_zosima")
+        ),
+    ]);
+    cmd.current_dir(place.folder.path())
+        .env("HOME", place.folder.path())
+        .env("ZOSIMA_GATEWAY", &fake_hup.url)
+        .env("ZOSIMA_DATABASE", place.database("zosima"))
+        .env("ZOSIMA_MODEL", "gpt-test")
+        .env("ZOSIMA_DAILY", "no")
+        .env_remove("ZOSIMA_CONTEXT")
+        .env_remove("ZOSIMA_PARENT")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let pid = rustix::process::Pid::from_raw(child.id().unwrap() as i32).unwrap();
+    wait_for(|| flag.exists()).await;
+    rustix::process::kill_process(pid, rustix::process::Signal::HUP).unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "stopped on ignored SIGHUP: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hup-ok\n");
+}

@@ -173,7 +173,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         }
     };
     // The agent uses its own connection all the time.
-    let watcher = setup.history().await?;
+    let mut watcher = setup.history().await?;
     // Mark `running` before starting the watcher whenever this run is guaranteed
     // to execute, so a `/stop` arriving in the first second cannot be missed.
     let already_running = if old_task.is_none() || message.is_some() {
@@ -183,13 +183,22 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         agent.history.is_running(&task).await?
     };
     let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
+    let mut hangup = if sighup_ignored() {
+        None
+    } else {
+        Some(signal(SignalKind::hangup())?)
+    };
     let mut stopped = false;
     let result = tokio::select! {
         result = agent.run(&task, message, &show) => result,
         _ = tokio::signal::ctrl_c() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
         _ = terminate.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-        _ = hangup.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+        _ = async {
+            match hangup.as_mut() {
+                Some(sig) => { sig.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => { stopped = true; Err(anyhow::Error::new(Stopped)) }
         _ = watcher.stop_requested(task.id, already_running) => {
             stopped = true;
             Err(anyhow::Error::new(Stopped))
@@ -205,6 +214,9 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             println!("{answer}");
         }
         Err(_) => {
+            if agent.history.is_closed() {
+                let _ = agent.history.reconnect_once(None).await;
+            }
             if is_stopped || agent.history.is_running(&task).await.unwrap_or(true) {
                 tools::stop_all(task.id);
                 if let Err(error) = agent.history.set_state(&task, "waiting").await {
@@ -301,9 +313,13 @@ impl Setup {
 async fn send(args: impl Iterator<Item = String>) -> Result<()> {
     let mut args = args.peekable();
     let mut file = None;
+    let mut literal = false;
     while let Some(option) = args.next_if(|arg| arg.starts_with('-') && arg != "-") {
         match option.as_str() {
-            "--" => break,
+            "--" => {
+                literal = true;
+                break;
+            }
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
@@ -323,10 +339,18 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
             other => bail!("unknown option {other}\n\n{HELP}"),
         }
     }
-    let mut text = args.collect::<Vec<_>>().join(" ");
-    if text == "-" {
-        text = std::io::read_to_string(std::io::stdin())?;
-    }
+    let rest: Vec<String> = args.collect();
+    let text = if !literal && rest.first().map(String::as_str) == Some("-") {
+        if rest.len() > 1 {
+            bail!(
+                "'-' reads the message from standard input; put options like --file before '-' \
+                 and do not pass extra text"
+            );
+        }
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        rest.join(" ")
+    };
     if text.trim().is_empty() && file.is_none() {
         bail!("what is the message?\n\n{HELP}");
     }
@@ -407,6 +431,19 @@ fn notes(home: &Path) -> String {
     }
 }
 
+/// True when the parent process ignored SIGHUP (for example via `nohup`), so we
+/// should not override `SIG_IGN` with a handler that stops the task.
+fn sighup_ignored() -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .is_some_and(|mask| (mask & 1) != 0)
+}
+
 fn check_sandbox_folder(folder: &Path, home: &Path) -> Result<()> {
     let real_folder = folder
         .canonicalize()
@@ -439,9 +476,10 @@ fn is_protected_dir(path: &Path, home: &Path) -> bool {
         ".local/state/zosima",
         "Notes",
     ];
-    HOME_PROTECTED
-        .iter()
-        .any(|sub| path.starts_with(home.join(sub)))
+    HOME_PROTECTED.iter().any(|sub| {
+        let dir = home.join(sub);
+        path.starts_with(&dir) || dir.starts_with(path)
+    })
 }
 
 fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {

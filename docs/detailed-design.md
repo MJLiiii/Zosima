@@ -145,7 +145,10 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
 - **The models have an order**, for example `one,two,three`. A task starts with the first one. When
   that has reached its limit or is blocked, the next one goes on at once, with the whole
   conversation (except reasoning items from other models, which are tied to the model that made
-  them and stay in PostgreSQL). After other errors, Zosima first tries again for about a minute.
+  them and stay in PostgreSQL). If the new model still rejects the request format (for example,
+  foreign tool calls without its reasoning, or unsupported file/image attachments), Zosima retries
+  with foreign tool history flattened into plain messages and unsupported media replaced with text
+  placeholders. After other errors, Zosima first tries again for about a minute.
   - The task stays with the new model. The next new task starts with the first one again.
   - You get a message when this happens, and each answer shows its model.
   - The table `usage` has the model and the tokens of each reply. `/tasks` adds them up for today,
@@ -205,9 +208,9 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
   provider receives them too.
 - To keep PostgreSQL and `~/.local/state/zosima/` from growing without bound, inline base64 media
   payloads are replaced with compact placeholders once a step leaves the active conversation (or
-  after a finished task has been inactive for three days), oversized finished command logs (> 16 MB)
-  have their middle trimmed, and old logs, sandbox folders and downloaded Telegram attachments are
-  removed after 14 days.
+  after a finished task has been inactive for three days), a running command is stopped early if its
+  output log exceeds 512 MB, oversized finished command logs (> 16 MB) have their middle trimmed,
+  and old logs, sandbox folders and downloaded Telegram attachments are removed after 14 days.
 
 ## 8. System changes
 

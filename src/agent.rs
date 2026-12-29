@@ -6,7 +6,8 @@ use crate::tools::{self, Output, Tools};
 use crate::{Event, OnEvent};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::task::JoinSet;
 
 /// Tell the model when the same call failed in the same way this many times.
@@ -185,7 +186,9 @@ impl Agent {
         let conversation = format!("zosima-{}", task.id);
         let mut last_failure = (String::new(), 0);
         let mut compacted = false;
+        let mut compat_level: HashMap<String, u8> = HashMap::new();
         loop {
+            self.history.ensure_connected(Some(task.id)).await?;
             items.extend(
                 self.history
                     .take_messages(task)
@@ -199,7 +202,9 @@ impl Agent {
                 None => (models.as_str(), None),
             };
             let instructions = self.instructions.replacen("{model}", model, 1);
-            let sent_items = items_for_model(&items, model);
+            let level = compat_level.get(model).copied().unwrap_or(0);
+            let prepared = prepare_items(&items, model, level);
+            let sent_items: Vec<&Value> = prepared.iter().map(Cow::as_ref).collect();
             let request = Request {
                 model,
                 instructions: &instructions,
@@ -227,6 +232,7 @@ impl Agent {
                         && !compacted
                         && can_compact(&items) =>
                 {
+                    self.history.ensure_connected(Some(task.id)).await?;
                     let start = self.history.compact_overflow(task, &items).await?;
                     items = vec![Item::plain(start)];
                     compacted = true;
@@ -235,8 +241,35 @@ impl Agent {
                     ));
                     continue;
                 }
+                Err(error) if gateway::is_bad_request(&error) && level < 2 => {
+                    let next = ((level + 1)..=2).find(|&next_level| {
+                        let candidate = prepare_items(&items, model, next_level);
+                        candidate.len() != sent_items.len()
+                            || candidate
+                                .iter()
+                                .zip(sent_items.iter())
+                                .any(|(a, b)| a.as_ref() != *b)
+                    });
+                    if let Some(next_level) = next {
+                        compat_level.insert(model.to_string(), next_level);
+                        continue;
+                    }
+                    if let Some(others) = others {
+                        self.history.ensure_connected(Some(task.id)).await?;
+                        if self.history.change_models(task, &models, others).await? {
+                            on(Event::Switch {
+                                reason: &format!("{error:#}"),
+                                from: model,
+                                to: first(others),
+                            });
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
                 Err(error) => {
                     if let Some(others) = others {
+                        self.history.ensure_connected(Some(task.id)).await?;
                         if self.history.change_models(task, &models, others).await? {
                             on(Event::Switch {
                                 reason: &format!("{error:#}"),
@@ -249,6 +282,7 @@ impl Agent {
                     return Err(error);
                 }
             };
+            self.history.ensure_connected(Some(task.id)).await?;
             // Saved before the tools run. After a crash, a call without a result
             // shows what was going on.
             let reply_items = self
@@ -317,6 +351,7 @@ impl Agent {
                         "Error: use context alone, not together with other tools".into(),
                     )
                 } else {
+                    self.history.ensure_connected(Some(task.id)).await?;
                     match self.shorten(task, arguments).await {
                         Ok(start) => {
                             if !self.history.is_running(task).await? {
@@ -333,6 +368,7 @@ impl Agent {
                         Err(error) => Output::text(false, format!("Error: {error:#}")),
                     }
                 };
+                self.history.ensure_connected(Some(task.id)).await?;
                 if !self.history.is_running(task).await? {
                     bail!(Stopped);
                 }
@@ -451,15 +487,115 @@ fn trailing_answer(items: &[Item]) -> String {
     parts.join("\n\n")
 }
 
-/// Reasoning items are encrypted or formatted for the model that made them.
-/// Another model cannot use them and may reject the request, so drop foreign ones.
-fn items_for_model<'a>(items: &'a [Item], model: &str) -> Vec<&'a Value> {
-    items
+/// Prepares conversation items for `model` at compatibility level `level`:
+/// - `0`: drop foreign reasoning items only (preserves prompt cache and full tool history).
+/// - `1`: also flatten foreign/unattributed tool calls and their outputs into plain messages,
+///   and replace `input_file` parts with text placeholders.
+/// - `2`: drop all reasoning, flatten all tool calls/outputs, and replace both `input_file`
+///   and `input_image` parts with text placeholders.
+fn prepare_items<'a>(items: &'a [Item], model: &str, level: u8) -> Vec<Cow<'a, Value>> {
+    if level == 0 {
+        return items
+            .iter()
+            .filter(|item| {
+                item.value["type"] != "reasoning" || item.model.is_empty() || item.model == model
+            })
+            .map(|item| Cow::Borrowed(&item.value))
+            .collect();
+    }
+
+    let strip_images = level >= 2;
+    let mut flattened_calls: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let kind = item.value["type"].as_str().unwrap_or_default();
+        if kind == "reasoning" {
+            if !strip_images && !item.model.is_empty() && item.model == model {
+                out.push(Cow::Borrowed(&item.value));
+            }
+            continue;
+        }
+        if kind == "function_call" && (strip_images || item.model != model) {
+            if let Some(call_id) = item.value["call_id"].as_str() {
+                flattened_calls.insert(call_id);
+            }
+            out.push(Cow::Owned(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": format!("[tool call: {}]", item_text(&item.value))
+                }]
+            })));
+            continue;
+        }
+        if kind == "function_call_output"
+            && (strip_images
+                || item.value["call_id"]
+                    .as_str()
+                    .is_some_and(|id| flattened_calls.contains(id)))
+        {
+            out.push(Cow::Owned(flatten_output(&item.value, strip_images)));
+            continue;
+        }
+        out.push(sanitize_item(&item.value, strip_images));
+    }
+    out
+}
+
+fn flatten_output(item: &Value, strip_images: bool) -> Value {
+    let content = match &item["output"] {
+        Value::String(text) => vec![json!({
+            "type": "input_text",
+            "text": format!("[tool result]\n{text}")
+        })],
+        Value::Array(parts) => {
+            let mut out = Vec::with_capacity(parts.len() + 1);
+            out.push(json!({ "type": "input_text", "text": "[tool result]" }));
+            out.extend(sanitize_parts(parts, strip_images));
+            out
+        }
+        _ => vec![json!({ "type": "input_text", "text": "[tool result]" })],
+    };
+    json!({ "type": "message", "role": "user", "content": content })
+}
+
+fn sanitize_item<'a>(item: &'a Value, strip_images: bool) -> Cow<'a, Value> {
+    let field = match item["type"].as_str() {
+        Some("message") => "content",
+        Some("function_call_output") => "output",
+        _ => return Cow::Borrowed(item),
+    };
+    let Some(parts) = item[field].as_array() else {
+        return Cow::Borrowed(item);
+    };
+    let needs_change = parts
         .iter()
-        .filter(|item| {
-            item.value["type"] != "reasoning" || item.model.is_empty() || item.model == model
+        .any(|p| p["type"] == "input_file" || (strip_images && p["type"] == "input_image"));
+    if !needs_change {
+        return Cow::Borrowed(item);
+    }
+    let mut cloned = item.clone();
+    cloned[field] = Value::Array(sanitize_parts(parts, strip_images));
+    Cow::Owned(cloned)
+}
+
+fn sanitize_parts(parts: &[Value], strip_images: bool) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|part| match part["type"].as_str() {
+            Some("input_file") => {
+                let text = match part["filename"].as_str() {
+                    Some(name) if !name.is_empty() => format!("[file: {name}]"),
+                    _ => "[file]".to_string(),
+                };
+                json!({ "type": "input_text", "text": text })
+            }
+            Some("input_image") if strip_images => {
+                json!({ "type": "input_text", "text": "[image]" })
+            }
+            _ => part.clone(),
         })
-        .map(|item| &item.value)
         .collect()
 }
 

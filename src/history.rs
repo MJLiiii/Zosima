@@ -14,6 +14,7 @@ const DAILY: &str = "Daily look";
 
 pub struct History {
     db: Client,
+    address: String,
 }
 
 pub struct Task {
@@ -236,9 +237,66 @@ impl History {
                 db.batch_execute("commit").await?;
             }
         }
-        let history = Self { db };
+        let history = Self {
+            db,
+            address: address.to_string(),
+        };
         history.use_time_zone().await;
         Ok(history)
+    }
+
+    /// True when the underlying PostgreSQL connection has closed (for example,
+    /// after a brief PostgreSQL restart).
+    pub fn is_closed(&self) -> bool {
+        self.db.is_closed()
+    }
+
+    /// Opens a fresh PostgreSQL connection once, restoring the time zone and
+    /// (when `task` is set) re-acquiring the task's advisory lock.
+    pub async fn reconnect_once(&mut self, task: Option<i64>) -> Result<()> {
+        let (db, connection) = tokio_postgres::connect(&self.address, NoTls)
+            .await
+            .context("cannot reconnect to the PostgreSQL database")?;
+        tokio::spawn(connection);
+        self.db = db;
+        self.use_time_zone().await;
+        if let Some(id) = task {
+            let lock = self
+                .db
+                .query_one("select pg_try_advisory_lock($1)", &[&id])
+                .await?;
+            if !lock.get::<_, bool>(0) {
+                bail!(AlreadyRunning(id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures the PostgreSQL connection is open, retrying briefly if PostgreSQL
+    /// restarted mid-task so completed model replies and tool outputs are not lost.
+    pub async fn ensure_connected(&mut self, task: Option<i64>) -> Result<()> {
+        if !self.db.is_closed() {
+            return Ok(());
+        }
+        let delays = [
+            Duration::from_millis(100),
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ];
+        let mut last = None;
+        for (i, delay) in std::iter::once(Duration::ZERO).chain(delays).enumerate() {
+            if i > 0 {
+                tokio::time::sleep(delay).await;
+            }
+            match self.reconnect_once(task).await {
+                Ok(()) => return Ok(()),
+                Err(error) if is_database_down(&error) => last = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("cannot reconnect to the PostgreSQL database")))
     }
 
     /// PostgreSQL has its own time zone, but "09:00" means the time of this machine.
@@ -1100,9 +1158,12 @@ impl History {
     /// Returns when another program changed the running task to waiting.
     /// `already_running` is true when the caller has already marked the task `running`
     /// before starting this watcher, preventing a first-second stop race.
-    pub async fn stop_requested(&self, id: i64, already_running: bool) {
+    pub async fn stop_requested(&mut self, id: i64, already_running: bool) {
         let mut was_running = already_running;
         loop {
+            if self.db.is_closed() {
+                let _ = self.reconnect_once(None).await;
+            }
             let state = self
                 .db
                 .query_one("select state from tasks where id = $1", &[&id])

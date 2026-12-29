@@ -753,3 +753,48 @@ async fn edit_refuses_readonly_and_preserves_hard_links() {
     assert_eq!(a.metadata().unwrap().ino(), b.metadata().unwrap().ino());
     assert_eq!(a.metadata().unwrap().nlink(), 2);
 }
+
+#[tokio::test]
+async fn shell_resets_oom_score_caps_live_log_and_handles_deleted_log() {
+    let folder = tempfile::tempdir().unwrap();
+    let logs = folder.path().join("logs");
+
+    // 1. Child process never inherits a negative oom_score_adj (e.g. -500 from zosima.service).
+    let tools = Tools::new(folder.path().into(), logs.clone());
+    let out = tools
+        .run(
+            "shell",
+            &json!({"command": "cat /proc/self/oom_score_adj"}).to_string(),
+        )
+        .await;
+    assert!(out.ok, "{}", out.text);
+    let score: i32 = out.text.lines().last().unwrap().trim().parse().unwrap();
+    assert!(score >= 0, "expected oom_score_adj >= 0, got {score}");
+
+    // 2. Runaway output exceeding max_live_log is stopped early before timeout.
+    let capped = Tools::new(folder.path().into(), logs.clone()).with_max_live_log(64 * 1024);
+    let start = Instant::now();
+    let out = capped
+        .run(
+            "shell",
+            &json!({"command": "yes 0123456789abcdef", "timeout_seconds": 30}).to_string(),
+        )
+        .await;
+    assert!(!out.ok, "{}", out.text);
+    assert!(out.text.contains("output exceeded"), "{}", out.text);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        start.elapsed()
+    );
+
+    // 3. A command that removes its own log file does not fail shell with ENOENT.
+    let out = tools
+        .run(
+            "shell",
+            &json!({"command": format!("rm -f {}/*.log", logs.display())}).to_string(),
+        )
+        .await;
+    assert!(out.ok, "{}", out.text);
+    assert!(out.text.contains("output file was removed"), "{}", out.text);
+}
