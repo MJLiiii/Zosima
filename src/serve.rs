@@ -285,8 +285,18 @@ impl Service {
             "start" | "help" => self.tell(HELLO.into()),
             "rollback" => {
                 // Not in the menu of the bot, where a wrong touch would send it.
-                if !self.is_new_update("last-rollback", update) {
-                    return;
+                let saved = match self.is_new_update("last-rollback", update) {
+                    SeenUpdate::Duplicate => return,
+                    SeenUpdate::New { saved } => saved,
+                };
+                if !saved && self.earliest_unsaved().is_none_or(|first| first > update) {
+                    // Best-effort confirm on Telegram when no earlier unsaved messages
+                    // would be dropped, so a storage failure cannot replay `/rollback`.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.telegram.confirm(update + 1),
+                    )
+                    .await;
                 }
                 tokio::spawn(async move {
                     let text = match crate::switch::rollback().await {
@@ -297,7 +307,10 @@ impl Service {
                 });
             }
             "stop" => {
-                if !self.is_new_update("last-stop", update) {
+                if matches!(
+                    self.is_new_update("last-stop", update),
+                    SeenUpdate::Duplicate
+                ) {
                     return;
                 }
                 tokio::spawn(
@@ -430,16 +443,25 @@ impl Service {
 
     /// Guards immediate commands (`/rollback`, `/stop`) against Telegram replaying
     /// an earlier update after a restart while an older message was unsaved.
-    fn is_new_update(&self, name: &str, update: i64) -> bool {
-        let folder = self.setup.home.join(".local/state/zosima");
-        let file = folder.join(name);
-        let mut seen: Vec<i64> = std::fs::read_to_string(&file)
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
+    fn is_new_update(&self, name: &str, update: i64) -> SeenUpdate {
+        let state_dir = self.setup.home.join(".local/state/zosima");
+        let primary = state_dir.join(name);
+        let fallback = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| std::path::PathBuf::from(dir).join(format!("zosima-{name}")));
+        let mut seen: Vec<i64> = Vec::new();
+        for path in std::iter::once(&primary).chain(fallback.as_ref()) {
+            for id in std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|s| s.parse::<i64>().ok())
+            {
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+        }
         if seen.contains(&update) {
-            return false;
+            return SeenUpdate::Duplicate;
         }
         seen.push(update);
         if seen.len() > 16 {
@@ -450,11 +472,31 @@ impl Service {
             .map(i64::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        let saved = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(file, content));
-        if let Err(error) = saved {
-            eprintln!("cannot remember {name}: {error}");
+        let write_atomic_file = |path: &Path| -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_extension("tmp");
+            let res = std::fs::write(&tmp, &content).and_then(|()| std::fs::rename(&tmp, path));
+            if res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            res
+        };
+        let mut saved = match write_atomic_file(&primary) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("cannot remember {name}: {error}");
+                false
+            }
+        };
+        if !saved && let Some(path) = fallback.as_ref() {
+            match write_atomic_file(path) {
+                Ok(()) => saved = true,
+                Err(error) => eprintln!("cannot remember {name} in runtime dir: {error}"),
+            }
         }
-        true
+        SeenUpdate::New { saved }
     }
 
     async fn save_file(&self, message: i64, file: &str, name: &str) -> String {
@@ -922,8 +964,12 @@ impl Service {
         }
 
         let running: Vec<i64> = lock(&self.running).keys().copied().collect();
-        for id in history.waiting(&running).await? {
+        for (id, ago) in history.waiting(&running).await? {
             if let Some(task) = lock(&self.running).get(&id) {
+                let mut stop_at = lock(&task.stop_at);
+                if stop_at.is_none() {
+                    *stop_at = Some(EventTime::from_ago(ago));
+                }
                 task.stop.notify_one();
             }
         }
@@ -963,9 +1009,10 @@ impl Service {
                     running: &self.running,
                     id: Some(task.id),
                 };
-                history.mark(task.id, "running", Duration::ZERO).await?;
-                guard.disarm();
-                self.start(task, stop, stop_at);
+                if history.start_ready(task.id).await? {
+                    guard.disarm();
+                    self.start(task, stop, stop_at);
+                }
             } else if !waiting.contains(&task.id) {
                 waiting.push(task.id);
                 let text = format!(
@@ -1038,7 +1085,7 @@ impl Service {
         };
         match result {
             Some(Ok(())) => finish_progress.finish("Done"),
-            Some(Err(error)) if error.is::<AlreadyRunning>() => {
+            Some(Err(error)) if error.chain().any(|c| c.is::<AlreadyRunning>()) => {
                 // Another process (such as `zosima run --continue`) grabbed the
                 // advisory lock first. Exit quietly without pausing or killing it.
                 eprintln!("task {id}: {error:#}");
@@ -1449,6 +1496,11 @@ impl Service {
         }
         Ok(())
     }
+}
+
+enum SeenUpdate {
+    Duplicate,
+    New { saved: bool },
 }
 
 enum SendAction {

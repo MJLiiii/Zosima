@@ -145,6 +145,21 @@ impl Telegram {
         Ok(())
     }
 
+    /// Confirms all updates before `first` without waiting.
+    pub async fn confirm(&self, first: i64) -> Result<()> {
+        self.call(
+            "getUpdates",
+            json!({
+                "offset": first,
+                "limit": 1,
+                "timeout": 0,
+                "allowed_updates": ["message"],
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Everything new from `first` on. Telegram forgets what comes before it.
     pub async fn updates(&self, first: i64, wait: bool) -> Result<Vec<Incoming>> {
         let updates = self

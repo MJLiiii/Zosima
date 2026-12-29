@@ -13,7 +13,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use zosima::Event;
 use zosima::agent::{Agent, ContextLimits, Stopped};
 use zosima::gateway::{Gateway, read_key};
-use zosima::history::{History, Report, Task};
+use zosima::history::{AlreadyRunning, History, Report, Task, is_database_down};
 use zosima::tools::{self, Tools};
 
 /// The variable that tells a run which task started it as a helper.
@@ -127,7 +127,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         ),
     };
 
-    let history = setup.history().await?;
+    let mut history = setup.history().await?;
     let task = match (old_task, message) {
         (Some(id), _) => {
             let task = history.open_task(id).await?;
@@ -212,6 +212,10 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 tools::stop_all(task.id);
             }
             println!("{answer}");
+        }
+        Err(error) if error.chain().any(|c| c.is::<AlreadyRunning>()) => {
+            // Another process (for example, `zosima serve` after a PostgreSQL restart)
+            // now holds this task's advisory lock. Exit without disturbing it.
         }
         Err(_) => {
             if agent.history.is_closed() {
@@ -361,13 +365,26 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
         }
         Ok(value) => Some(value.parse().with_context(|| format!("wrong {PARENT}"))?),
     };
-    let history = Setup::open_history().await?;
+    let mut history = Setup::open_history().await?;
     let id = history.send(task, &text, file.as_deref()).await?;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if history.was_sent(id).await? {
-            println!("sent");
-            return Ok(());
+        if history.is_closed()
+            && let Err(error) = history.reconnect_once(None).await
+        {
+            if is_database_down(&error) {
+                continue;
+            }
+            return Err(error);
+        }
+        match history.was_sent(id).await {
+            Ok(true) => {
+                println!("sent");
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) if is_database_down(&error) => continue,
+            Err(error) => return Err(error),
         }
     }
     println!("not sent yet; the service sends it as soon as it can");

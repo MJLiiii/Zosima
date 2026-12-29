@@ -14,7 +14,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
@@ -115,8 +115,9 @@ pub fn definitions() -> Value {
             "name": "shell",
             "description": "Run a command with bash. Each call is a new shell: `cd` and variables do \
                 not carry over. There is no terminal, so the command cannot ask questions. Long \
-                output is shortened, and the full output is kept in a file. To leave something \
-                running, end the command with `&`.",
+                output is shortened, and the output is kept in a file (very large finished logs \
+                are trimmed to their first and last 1 MB). To leave something running, end the \
+                command with `&`.",
             "strict": false,
             "parameters": {
                 "type": "object",
@@ -291,7 +292,11 @@ impl Tools {
         let number = COMMANDS.fetch_add(1, Ordering::Relaxed);
         let name = format!("{}-{}-{number}", self.name, std::process::id());
         let path = self.logs.join(format!("{name}.log"));
-        let log = std::fs::File::create(&path)
+        let _ = std::fs::remove_file(&path);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
 
         let unit = has_units().then_some(name);
@@ -378,18 +383,21 @@ impl Tools {
                 (false, format!("[stopped: output exceeded {limit}]"))
             }
         };
-        let (output, shortened) = match shorten(&path) {
+        let still_running = finished
+            && match &unit {
+                Some(unit) => unit_has_processes(&format!("{unit}.scope")),
+                None => !matches!(test_kill_process_group(pid), Err(Errno::SRCH)),
+            };
+        let orig_size = std::fs::metadata(&path).ok().map(|m| m.len());
+        let trimmed = !still_running
+            && trim_log(&path, MAX_KEPT_LOG, TRIM_LOG_KEEP, TRIM_LOG_KEEP).unwrap_or(false);
+        let (output, shortened) = match shorten(&path, trimmed, orig_size) {
             Ok(res) => res,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ("[the output file was removed]".into(), false)
             }
             Err(error) => return Err(error.into()),
         };
-        let still_running = finished
-            && match &unit {
-                Some(unit) => unit_has_processes(&format!("{unit}.scope")),
-                None => !matches!(test_kill_process_group(pid), Err(Errno::SRCH)),
-            };
         if still_running {
             let stop = match &unit {
                 Some(unit) => format!("systemctl --user stop {unit}.scope"),
@@ -401,8 +409,6 @@ impl Tools {
             );
         } else if !shortened {
             let _ = std::fs::remove_file(&path);
-        } else {
-            let _ = trim_log(&path, MAX_KEPT_LOG, TRIM_LOG_KEEP, TRIM_LOG_KEEP);
         }
         Ok(Output::text(
             ok,
@@ -620,12 +626,24 @@ impl Tools {
             );
         }
         let content = read_text(&real)?;
-        match content.matches(old).count() {
-            1 => {}
-            0 => bail!("old_text is not in the file"),
-            n => bail!("old_text is in the file {n} times; include more text around it"),
+        let Some(first) = content.find(old) else {
+            bail!("old_text is not in the file");
+        };
+        let step = old.chars().next().map_or(1, char::len_utf8);
+        if content[first + step..].contains(old) {
+            let non_overlapping = content.matches(old).count();
+            if non_overlapping > 1 {
+                bail!(
+                    "old_text is in the file {non_overlapping} times; include more text around it"
+                );
+            }
+            bail!("old_text matches overlapping places in the file; include more text around it");
         }
-        let updated = content.replacen(old, new, 1);
+        let updated = format!(
+            "{}{new}{}",
+            &content[..first],
+            &content[first + old.len()..]
+        );
         if meta.nlink() > 1 || meta.uid() != getuid().as_raw() || meta.gid() != getgid().as_raw() {
             // Preserve hard links and file ownership instead of replacing the inode.
             std::fs::write(&real, updated.as_bytes())
@@ -660,15 +678,28 @@ fn write_atomic(
     let Some(parent) = path.parent() else {
         return std::fs::write(path, content);
     };
-    let n = COMMANDS.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".zosima-edit-{}-{n}", std::process::id()));
-    let mut file = match std::fs::File::create_new(&tmp) {
-        Ok(file) => file,
-        // Writable file in a directory we cannot create files in.
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return std::fs::write(path, content);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let (tmp, mut file) = {
+        let mut attempt = 0;
+        loop {
+            let n = COMMANDS.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".zosima-edit-{pid}-{stamp:x}-{n}"));
+            match std::fs::File::create_new(&tmp) {
+                Ok(file) => break (tmp, file),
+                // Writable file in a directory we cannot create files in.
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return std::fs::write(path, content);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Err(error) => return Err(error),
     };
     let result = (|| {
         file.set_permissions(permissions)?;
@@ -1139,7 +1170,7 @@ fn trim_utf8_start(bytes: &[u8]) -> &[u8] {
 
 /// The output of a command: all of it, or its start and end. Reads no more than
 /// it returns, because a log can be larger than memory.
-fn shorten(path: &Path) -> std::io::Result<(String, bool)> {
+fn shorten(path: &Path, trimmed: bool, orig_size: Option<u64>) -> std::io::Result<(String, bool)> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let mut start = Vec::new();
@@ -1154,10 +1185,20 @@ fn shorten(path: &Path) -> std::io::Result<(String, bool)> {
     file.take(last).read_to_end(&mut end)?;
     let start = trim_utf8_end(&start);
     let end = trim_utf8_start(&end);
-    let omitted = size.saturating_sub(start.len() as u64 + end.len() as u64);
+    let reported_size = if trimmed {
+        orig_size.unwrap_or(size).max(size)
+    } else {
+        size
+    };
+    let omitted = reported_size.saturating_sub(start.len() as u64 + end.len() as u64);
+    let label = if trimmed {
+        "trimmed output (first and last 1 MB)"
+    } else {
+        "full output"
+    };
     Ok((
         format!(
-            "{}\n[... {omitted} bytes left out; full output: {} ...]\n{}",
+            "{}\n[... {omitted} bytes left out; {label}: {} ...]\n{}",
             String::from_utf8_lossy(start),
             path.display(),
             String::from_utf8_lossy(end)
@@ -1315,5 +1356,57 @@ mod tests {
         assert!(trimmed.starts_with(&"😀".repeat(4)), "{trimmed}");
         assert!(trimmed.ends_with(&"😀".repeat(4)), "{trimmed}");
         assert!(trimmed.contains("368 bytes trimmed from log"), "{trimmed}");
+    }
+
+    #[test]
+    fn shorten_reports_trimmed_log_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        let content = format!("{}{}", "A".repeat(20_000), "Z".repeat(25_000));
+        std::fs::write(&path, &content).unwrap();
+
+        let (out_full, shortened) = shorten(&path, false, Some(45_000)).unwrap();
+        assert!(shortened);
+        assert!(
+            out_full.contains("15000 bytes left out; full output:"),
+            "{out_full}"
+        );
+
+        let (out_trimmed, shortened) = shorten(&path, true, Some(20_000_000)).unwrap();
+        assert!(shortened);
+        assert!(
+            out_trimmed.contains("19970000 bytes left out; trimmed output (first and last 1 MB):"),
+            "{out_trimmed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_overlapping_matches_and_write_atomic_avoids_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("overlap.txt");
+        std::fs::write(&file, "aaa\n").unwrap();
+        let tools = Tools::new(dir.path().into(), dir.path().join("logs"));
+        let res = tools
+            .run(
+                "edit",
+                &json!({"path": "overlap.txt", "old_text": "aa", "new_text": "bb"}).to_string(),
+            )
+            .await;
+        assert!(!res.ok, "overlapping edit should fail: {}", res.text);
+        assert!(
+            res.text.contains("overlapping"),
+            "unexpected error: {}",
+            res.text
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "aaa\n");
+
+        // Pre-existing leftover temp file does not block write_atomic.
+        let leftover = dir
+            .path()
+            .join(format!(".zosima-edit-{}-0", std::process::id()));
+        std::fs::write(&leftover, "stale").unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        write_atomic(&file, b"updated\n", meta.permissions()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "updated\n");
     }
 }

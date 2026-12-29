@@ -16,6 +16,8 @@ const SAME_FAILURES: u32 = 5;
 const DEFAULT_CONTEXT: i64 = 1_000_000;
 /// Maximum number of `read` calls started at the same time.
 const MAX_PARALLEL_READS: usize = 16;
+/// Highest compatibility fallback level tried on HTTP 400 / invalid_request_error.
+const MAX_COMPAT_LEVEL: u8 = 3;
 /// Persisted into `steps` when `finish()` suppresses a reply because a new user
 /// message arrived first, so a crash or restart before the next reply preserves it.
 const UNSENT_NOTE: &str = "[Note: your previous reply was not sent to the user because a new \
@@ -138,7 +140,7 @@ impl Agent {
                     if !self.history.is_running(task).await? {
                         bail!(Stopped);
                     }
-                    if self.report.is_some() {
+                    if self.report.is_some() || self.history.took_telegram() {
                         items.push(Item::plain(
                             self.history.add_message(task, UNSENT_NOTE).await?,
                         ));
@@ -241,8 +243,8 @@ impl Agent {
                     ));
                     continue;
                 }
-                Err(error) if gateway::is_bad_request(&error) && level < 2 => {
-                    let next = ((level + 1)..=2).find(|&next_level| {
+                Err(error) if gateway::is_bad_request(&error) && level < MAX_COMPAT_LEVEL => {
+                    let next = ((level + 1)..=MAX_COMPAT_LEVEL).find(|&next_level| {
                         let candidate = prepare_items(&items, model, next_level);
                         candidate.len() != sent_items.len()
                             || candidate
@@ -252,6 +254,14 @@ impl Agent {
                     });
                     if let Some(next_level) = next {
                         compat_level.insert(model.to_string(), next_level);
+                        let note = match next_level {
+                            1 => {
+                                "Retrying with foreign tool history flattened and file attachments omitted."
+                            }
+                            2 => "Retrying with image and file attachments omitted.",
+                            _ => "Retrying with tool history flattened and media omitted.",
+                        };
+                        on(Event::Note(note));
                         continue;
                     }
                     if let Some(others) = others {
@@ -315,7 +325,7 @@ impl Agent {
                 if !self.history.is_running(task).await? {
                     bail!(Stopped);
                 }
-                if self.report.is_some() {
+                if self.report.is_some() || self.history.took_telegram() {
                     items.push(Item::plain(
                         self.history.add_message(task, UNSENT_NOTE).await?,
                     ));
@@ -491,7 +501,9 @@ fn trailing_answer(items: &[Item]) -> String {
 /// - `0`: drop foreign reasoning items only (preserves prompt cache and full tool history).
 /// - `1`: also flatten foreign/unattributed tool calls and their outputs into plain messages,
 ///   and replace `input_file` parts with text placeholders.
-/// - `2`: drop all reasoning, flatten all tool calls/outputs, and replace both `input_file`
+/// - `2`: same as level 1, plus replace `input_image` parts with text placeholders while
+///   keeping the current model's own reasoning and tool calls.
+/// - `3`: drop all reasoning, flatten all tool calls/outputs, and replace both `input_file`
 ///   and `input_image` parts with text placeholders.
 fn prepare_items<'a>(items: &'a [Item], model: &str, level: u8) -> Vec<Cow<'a, Value>> {
     if level == 0 {
@@ -505,17 +517,18 @@ fn prepare_items<'a>(items: &'a [Item], model: &str, level: u8) -> Vec<Cow<'a, V
     }
 
     let strip_images = level >= 2;
+    let flatten_all = level >= 3;
     let mut flattened_calls: HashSet<&str> = HashSet::new();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let kind = item.value["type"].as_str().unwrap_or_default();
         if kind == "reasoning" {
-            if !strip_images && !item.model.is_empty() && item.model == model {
+            if !flatten_all && !item.model.is_empty() && item.model == model {
                 out.push(Cow::Borrowed(&item.value));
             }
             continue;
         }
-        if kind == "function_call" && (strip_images || item.model != model) {
+        if kind == "function_call" && (flatten_all || item.model != model) {
             if let Some(call_id) = item.value["call_id"].as_str() {
                 flattened_calls.insert(call_id);
             }
@@ -530,7 +543,7 @@ fn prepare_items<'a>(items: &'a [Item], model: &str, level: u8) -> Vec<Cow<'a, V
             continue;
         }
         if kind == "function_call_output"
-            && (strip_images
+            && (flatten_all
                 || item.value["call_id"]
                     .as_str()
                     .is_some_and(|id| flattened_calls.contains(id)))
@@ -586,13 +599,15 @@ fn sanitize_parts(parts: &[Value], strip_images: bool) -> Vec<Value> {
         .map(|part| match part["type"].as_str() {
             Some("input_file") => {
                 let text = match part["filename"].as_str() {
-                    Some(name) if !name.is_empty() => format!("[file: {name}]"),
-                    _ => "[file]".to_string(),
+                    Some(name) if !name.is_empty() => {
+                        format!("[file omitted: not accepted by this model: {name}]")
+                    }
+                    _ => "[file omitted: not accepted by this model]".to_string(),
                 };
                 json!({ "type": "input_text", "text": text })
             }
             Some("input_image") if strip_images => {
-                json!({ "type": "input_text", "text": "[image]" })
+                json!({ "type": "input_text", "text": "[image omitted: not accepted by this model]" })
             }
             _ => part.clone(),
         })

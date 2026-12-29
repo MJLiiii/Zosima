@@ -423,15 +423,19 @@ impl Failure {
             || is("model_not_found")
             || is("not_found_error")
             || is("insufficient_quota");
+        let retryable_status = status.is_some_and(|s| matches!(s, 408 | 409 | 429) || s >= 500);
+        let retryable_error = is("rate_limit_exceeded")
+            || is("overloaded_error")
+            || is("server_error")
+            || is("timeout");
+        if (retryable_status || retryable_error) && !non_compat_fatal {
+            return Self::Temporary(reason, wait);
+        }
         if (status == Some(400) || is("invalid_request_error")) && !non_compat_fatal {
             return Self::BadRequest(reason);
         }
         let fatal_sse = is("invalid_prompt") || non_compat_fatal;
-        let temporary = match status {
-            Some(status) => matches!(status, 408 | 409 | 429) || status >= 500,
-            None => !fatal_sse,
-        };
-        if temporary && !is("insufficient_quota") {
+        if status.is_none() && !fatal_sse {
             Self::Temporary(reason, wait)
         } else {
             Self::Final(reason)
@@ -525,5 +529,43 @@ mod tests {
                 "include": ["reasoning.encrypted_content"],
             })
         );
+    }
+
+    #[test]
+    fn from_answer_prioritizes_retryable_status_and_codes_over_invalid_request_type() {
+        let retry_429 = Failure::from_answer(
+            Some(429),
+            r#"{"error":{"type":"invalid_request_error","message":"rate limited"}}"#,
+            Some(Duration::from_secs(3)),
+        );
+        assert!(matches!(retry_429, Failure::Temporary(_, Some(d)) if d == Duration::from_secs(3)));
+
+        let retry_409 = Failure::from_answer(
+            Some(409),
+            r#"{"error":{"type":"invalid_request_error","message":"conflict"}}"#,
+            None,
+        );
+        assert!(matches!(retry_409, Failure::Temporary(_, None)));
+
+        let retry_sse_rate_limit = Failure::from_answer(
+            None,
+            r#"{"error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"slow down"}}"#,
+            None,
+        );
+        assert!(matches!(retry_sse_rate_limit, Failure::Temporary(_, None)));
+
+        let bad_400 = Failure::from_answer(
+            Some(400),
+            r#"{"error":{"type":"invalid_request_error","message":"unsupported attachment"}}"#,
+            None,
+        );
+        assert!(matches!(bad_400, Failure::BadRequest(_)));
+
+        let quota_429 = Failure::from_answer(
+            Some(429),
+            r#"{"error":{"code":"insufficient_quota","message":"out of credit"}}"#,
+            None,
+        );
+        assert!(matches!(quota_429, Failure::Final(_)));
     }
 }

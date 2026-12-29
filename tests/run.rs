@@ -845,11 +845,11 @@ async fn limits_the_number_of_helpers() {
     let database = place.database("zosima");
     let mut helpers = Vec::new();
     for _ in 0..3 {
-        let helper = History::open(&database, "").await.unwrap();
+        let mut helper = History::open(&database, "").await.unwrap();
         helper.take_helper_place(7).await.unwrap();
         helpers.push(helper);
     }
-    let fourth = History::open(&database, "").await.unwrap();
+    let mut fourth = History::open(&database, "").await.unwrap();
     assert!(fourth.take_helper_place(7).await.is_err());
     fourth.take_helper_place(8).await.unwrap(); // Another task has its own places.
     helpers.pop();
@@ -2486,9 +2486,11 @@ async fn multi_model_fallback_compat_flattens_foreign_tools_and_media() {
         // model-b rejects level 0 (foreign tool calls + input_file) -> retries at level 1.
         bad_req.clone(),
         // model-b rejects level 1 (simulating text-only model rejecting input_image) -> level 2.
-        bad_req,
-        // model-b runs a tool and finishes; level 2 stays remembered on next request.
+        bad_req.clone(),
+        // model-b runs a tool; level 2 stays remembered and keeps model-b's OWN tool call!
         shell("3", "echo ok"),
+        // If model-b STILL rejects its own tool call on the next turn, level 3 flattens all calls.
+        bad_req,
         answer("compat-done"),
     ])
     .await;
@@ -2500,14 +2502,29 @@ async fn multi_model_fallback_compat_flattens_foreign_tools_and_media() {
             .await
             .unwrap()
     );
+    let notes = Mutex::new(Vec::new());
     assert_eq!(
         agent
-            .run(&task, Some("check media"), &|_| {})
+            .run(&task, Some("check media"), &|event| {
+                if let zosima::Event::Note(text) = event {
+                    notes.lock().unwrap().push(text.to_string());
+                }
+            })
             .await
             .unwrap(),
         "compat-done"
     );
-    assert_eq!(fake.count(), 6);
+    assert_eq!(fake.count(), 7);
+
+    let notes = notes.into_inner().unwrap();
+    assert!(
+        notes.iter().any(|n| n.contains("foreign tool history"))
+            && notes
+                .iter()
+                .any(|n| n.contains("image and file attachments"))
+            && notes.iter().any(|n| n.contains("tool history flattened")),
+        "{notes:?}"
+    );
 
     // Request 2 (model-b level 0) had foreign function_call + input_file + input_image.
     let req2 = fake.body(2).to_string();
@@ -2521,21 +2538,36 @@ async fn multi_model_fallback_compat_flattens_foreign_tools_and_media() {
     let req3 = fake.body(3).to_string();
     assert!(!req3.contains("function_call"), "{req3}");
     assert!(!req3.contains("input_file"), "{req3}");
-    assert!(req3.contains("[file: clip.ogg]"), "{req3}");
+    assert!(
+        req3.contains("[file omitted: not accepted by this model: clip.ogg]"),
+        "{req3}"
+    );
     assert!(req3.contains("[tool call: read"), "{req3}");
     assert!(req3.contains("input_image"), "{req3}");
 
-    // Request 4 (model-b level 2) also replaced input_image with text placeholder.
+    // Request 4 (model-b level 2) also replaced input_image with honest placeholder.
     let req4 = fake.body(4).to_string();
     assert!(!req4.contains("input_image"), "{req4}");
-    assert!(req4.contains("[image]"), "{req4}");
+    assert!(
+        req4.contains("[image omitted: not accepted by this model]"),
+        "{req4}"
+    );
 
-    // Request 5 remembered level 2 without another 400 retry.
+    // Request 5 remembered level 2: strips media, but PRESERVES model-b's own function_call!
     let req5 = fake.body(5).to_string();
     assert!(
         !req5.contains("input_image") && !req5.contains("input_file"),
         "{req5}"
     );
+    assert!(
+        req5.contains("function_call") && req5.contains("echo ok"),
+        "{req5}"
+    );
+
+    // Request 6 escalated to level 3: flattened model-b's own tool call too.
+    let req6 = fake.body(6).to_string();
+    assert!(!req6.contains("function_call"), "{req6}");
+    assert!(req6.contains("[tool call: shell"), "{req6}");
 }
 
 #[tokio::test]
@@ -2756,7 +2788,9 @@ async fn sandbox_rejects_protected_ancestors_send_validates_dash_and_nohup_ignor
         .stderr(std::process::Stdio::piped());
     let child = cmd.spawn().unwrap();
     let pid = rustix::process::Pid::from_raw(child.id().unwrap() as i32).unwrap();
+    eprintln!("STEP1 waiting flag");
     wait_for(|| flag.exists()).await;
+    eprintln!("STEP2 got flag");
     rustix::process::kill_process(pid, rustix::process::Signal::HUP).unwrap();
     let out = child.wait_with_output().await.unwrap();
     assert!(
@@ -2765,4 +2799,258 @@ async fn sandbox_rejects_protected_ancestors_send_validates_dash_and_nohup_ignor
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hup-ok\n");
+}
+
+#[tokio::test]
+async fn plan_rejects_infinity_and_history_handles_continue_telegram_waiting_and_start_ready() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let mut history = History::open(&db, "").await.unwrap();
+
+    // 1. `plan` rejects non-finite timestamps ("infinity", "+inf"), and `planned` survives
+    // a manually injected non-finite due_at via coalesce(to_char(...), due_at::text).
+    for bad in ["infinity", "+infinity", "-infinity", "inf"] {
+        assert!(
+            history.plan(bad, "never", None).await.is_err(),
+            "plan accepted {bad}"
+        );
+    }
+    place
+        .sql(
+            "zosima",
+            "insert into messages (from_user, text, due_at) values (true, 'legacy-inf', 'infinity')",
+        )
+        .await
+        .unwrap();
+    let wakes = history.planned().await.unwrap();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].time, "infinity");
+    place
+        .sql("zosima", "delete from messages where text = 'legacy-inf'")
+        .await
+        .unwrap();
+
+    // 2. Helper advisory lock is re-acquired across reconnect_once.
+    let mut helper = History::open(&db, "").await.unwrap();
+    helper.take_helper_place(42).await.unwrap();
+    let status = std::process::Command::new("psql")
+        .args([
+            &db,
+            "-c",
+            "select pg_terminate_backend(pid) from pg_locks \
+             where locktype = 'advisory' and classid = 42",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for _ in 0..50 {
+        if helper.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(helper.is_closed());
+    helper.ensure_connected(None).await.unwrap();
+    // Two more helpers fill the remaining 2 slots; a 4th must fail because `helper` re-acquired its slot.
+    let mut h2 = History::open(&db, "").await.unwrap();
+    let mut h3 = History::open(&db, "").await.unwrap();
+    let mut h4 = History::open(&db, "").await.unwrap();
+    h2.take_helper_place(42).await.unwrap();
+    h3.take_helper_place(42).await.unwrap();
+    assert!(
+        h4.take_helper_place(42).await.is_err(),
+        "helper slot was not re-acquired on reconnect"
+    );
+    drop((helper, h2, h3, h4));
+
+    // 3. `finish` with `report: None` queues a Telegram reply when `take_messages` consumed
+    // a Telegram message, and stays silent when no Telegram message was consumed.
+    let task = history
+        .new_task("cli-continue", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    history.set_state(&task, "running").await.unwrap();
+    // Plain CLI run (no Telegram message): no outgoing row.
+    assert!(history.finish(&task, "cli only", None).await.unwrap());
+    assert!(
+        place
+            .sql(
+                "zosima",
+                &format!(
+                    "select text from messages where task_id = {} and not from_user",
+                    task.id
+                ),
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Telegram message arrives while CLI continues the task: outgoing row IS queued.
+    place
+        .sql(
+            "zosima",
+            &format!(
+                "insert into messages (task_id, from_user, text, telegram_id) \
+                 values ({}, true, 'hello from tg', 12345)",
+                task.id
+            ),
+        )
+        .await
+        .unwrap();
+    history.set_state(&task, "running").await.unwrap();
+    let taken = history.take_messages(&task).await.unwrap();
+    assert_eq!(taken.len(), 1);
+    assert!(history.took_telegram());
+    assert!(
+        history
+            .finish(&task, "answered cli+tg", None)
+            .await
+            .unwrap()
+    );
+    assert!(!history.took_telegram());
+    let outgoing = place
+        .sql(
+            "zosima",
+            &format!(
+                "select text from messages where task_id = {} and not from_user",
+                task.id
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outgoing.len(), 1);
+    assert!(outgoing[0].contains("answered cli+tg"), "{outgoing:?}");
+
+    // 4. `waiting` returns the DB updated_at age, and `start_ready` refuses stopped tasks.
+    let t2 = history
+        .new_task("race-test", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    place
+        .sql(
+            "zosima",
+            &format!(
+                "insert into messages (task_id, from_user, text) values ({}, true, 'go')",
+                t2.id
+            ),
+        )
+        .await
+        .unwrap();
+    // Unlock t2 by dropping `history`, then open a separate check handle.
+    let t2_id = t2.id;
+    drop(history);
+    let check = History::open(&db, "").await.unwrap();
+    // Ready while finished with unread message, or stopped after updated_at.
+    check
+        .mark_stopped(t2_id, Duration::from_secs(0))
+        .await
+        .unwrap();
+    assert!(
+        !check.start_ready(t2_id).await.unwrap(),
+        "start_ready must not overwrite a stopped task"
+    );
+    place
+        .sql(
+            "zosima",
+            &format!(
+                "update tasks set state = 'waiting', updated_at = now() - interval '3 seconds' \
+                 where id = {t2_id}"
+            ),
+        )
+        .await
+        .unwrap();
+    let waited = check.waiting(&[t2_id]).await.unwrap();
+    assert_eq!(waited.len(), 1);
+    assert_eq!(waited[0].0, t2_id);
+    assert!(
+        waited[0].1 >= Duration::from_secs(2),
+        "expected >= 2s age, got {:?}",
+        waited[0].1
+    );
+}
+
+#[tokio::test]
+async fn already_running_on_cli_reconnect_does_not_kill_new_owner() {
+    use tokio::io::AsyncWriteExt;
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let in_model = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let in_model_srv = in_model.clone();
+    let release_srv = release.clone();
+    let db_srv = db.clone();
+    tokio::spawn(async move {
+        let mut post_count = 0u32;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let (head, _) = receive(&mut socket).await;
+            if head.starts_with("GET") {
+                let names = error("200 OK", "", json!({ "data": [{"id": "gpt-test"}] }));
+                let _ = socket.write_all(names.as_bytes()).await;
+                let _ = socket.shutdown().await;
+                continue;
+            }
+            post_count += 1;
+            let response = if post_count == 1 {
+                answer("initial")
+            } else {
+                let db_kill = db_srv.clone();
+                tokio::task::spawn_blocking(move || {
+                    let status = std::process::Command::new("psql")
+                        .args([
+                            &db_kill,
+                            "-c",
+                            "select pg_terminate_backend(pid) from pg_locks \
+                             where locktype = 'advisory' and objid = 1",
+                        ])
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                })
+                .await
+                .unwrap();
+                in_model_srv.notify_one();
+                release_srv.notified().await;
+                answer("stale reply")
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let fake = Fake {
+        url,
+        requests: Default::default(),
+    };
+
+    let first = tokio::process::Command::from(place.program(&fake, &["run", "hello"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success());
+
+    let mut cont = place
+        .program(&fake, &["run", "--continue", "1", "follow up"])
+        .spawn()
+        .unwrap();
+    in_model.notified().await;
+
+    // Rival process takes ownership of task 1 and sets it running.
+    let rival = History::open(&db, "").await.unwrap();
+    let rival_task = rival.open_task(1).await.unwrap();
+    rival.set_state(&rival_task, "running").await.unwrap();
+
+    // Release the stale CLI run; it must fail with AlreadyRunning WITHOUT marking task 1 waiting.
+    release.notify_one();
+    let status = tokio::task::spawn_blocking(move || cont.wait().unwrap())
+        .await
+        .unwrap();
+    assert!(!status.success());
+    assert!(
+        rival.is_running(&rival_task).await.unwrap(),
+        "stale CLI run overwrote new owner's running state"
+    );
 }

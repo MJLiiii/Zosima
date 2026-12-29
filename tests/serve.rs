@@ -1828,6 +1828,9 @@ async fn concurrent_continue_is_not_killed_by_service() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Because `ext` consumed the Telegram follow-up, its final answer was also queued to Telegram.
+    let (_, reply) = t.gets("from telegram while ext runs").await;
+    assert!(reply.contains("[task 1 · "), "{reply}");
 }
 
 #[tokio::test]
@@ -1847,4 +1850,29 @@ async fn send_rich_404_and_500_fall_back_to_plain_and_refused_text_notifies_user
     t.user("/new REFUSE me");
     t.gets("A message could not be sent to Telegram (Telegram refused it")
         .await;
+}
+
+#[tokio::test]
+async fn external_waiting_stop_uses_db_timestamp_and_preserves_newer_message() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("run: touch extwait; sleep 60");
+    wait_for(|| world.path("extwait").exists()).await;
+
+    // External program sets task 1 to `waiting` 2 seconds in the past, then a newer
+    // Telegram message arrives before `manage_once` notices the `waiting` state.
+    world
+        .place
+        .sql(
+            "zosima",
+            "update tasks set state = 'waiting', updated_at = now() - interval '2 seconds' \
+             where id = 1",
+        )
+        .await
+        .unwrap();
+    t.user("AFTER EXTERNAL STOP");
+
+    // Task 1 stops the old run, then immediately resumes and answers the newer message!
+    let (_, reply) = t.gets("AFTER EXTERNAL STOP").await;
+    assert!(reply.contains("[task 1 · "), "{reply}");
 }

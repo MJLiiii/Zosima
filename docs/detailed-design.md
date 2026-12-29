@@ -131,7 +131,8 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
 - Several calls in one reply run one after another, because a later one may need the effect of an
   earlier one. Only `read` calls that follow each other run at the same time. Their results keep the
   order of the calls.
-- When the model keeps such a result with `context`, it keeps the file too.
+- When the model keeps such a result with `context`, it keeps the file too (carrying it forward
+  across consecutive `context` calls; dropped media is removed from history and must be read again).
 - The model chooses time limits, and what runs in the background: it ends the command with `&`.
 
 ## 4. Models
@@ -143,12 +144,14 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
 - CLIProxyAPI is part of the health check after a system change. `/stop` and `/rollback` work
   without it.
 - **The models have an order**, for example `one,two,three`. A task starts with the first one. When
-  that has reached its limit or is blocked, the next one goes on at once, with the whole
-  conversation (except reasoning items from other models, which are tied to the model that made
-  them and stay in PostgreSQL). If the new model still rejects the request format (for example,
-  foreign tool calls without its reasoning, or unsupported file/image attachments), Zosima retries
-  with foreign tool history flattened into plain messages and unsupported media replaced with text
-  placeholders. After other errors, Zosima first tries again for about a minute.
+  that has reached its limit, timed out (after 10 minutes without output), or is blocked, the next
+  one goes on at once, with the whole conversation (except reasoning items from other models, which
+  are tied to the model that made them and stay in PostgreSQL). If the new model still rejects the
+  request format (for example, foreign tool calls without its reasoning, or unsupported file/image
+  attachments), Zosima retries step by step: first flattening foreign tool history and omitting
+  `input_file` parts, then also omitting `input_image` parts (keeping the current model's own tool
+  calls and reasoning), and finally flattening all tool history as a last resort. After other
+  errors, Zosima first tries again for about a minute.
   - The task stays with the new model. The next new task starts with the first one again.
   - You get a message when this happens, and each answer shows its model.
   - The table `usage` has the model and the tokens of each reply. `/tasks` adds them up for today,

@@ -15,6 +15,8 @@ const DAILY: &str = "Daily look";
 pub struct History {
     db: Client,
     address: String,
+    helper_place: Option<(i32, i32)>,
+    took_telegram: bool,
 }
 
 pub struct Task {
@@ -60,6 +62,13 @@ pub enum EventTime {
 impl EventTime {
     pub fn now() -> Self {
         Self::Monotonic(Instant::now())
+    }
+
+    pub fn from_ago(ago: Duration) -> Self {
+        match Instant::now().checked_sub(ago) {
+            Some(at) => Self::Monotonic(at),
+            None => Self::Wall(SystemTime::now().checked_sub(ago).unwrap_or(UNIX_EPOCH)),
+        }
     }
 
     /// Uses Telegram's message timestamp for messages created before `started_at`
@@ -240,9 +249,16 @@ impl History {
         let history = Self {
             db,
             address: address.to_string(),
+            helper_place: None,
+            took_telegram: false,
         };
         history.use_time_zone().await;
         Ok(history)
+    }
+
+    /// True when this run consumed at least one unread message sent from Telegram.
+    pub fn took_telegram(&self) -> bool {
+        self.took_telegram
     }
 
     /// True when the underlying PostgreSQL connection has closed (for example,
@@ -251,8 +267,9 @@ impl History {
         self.db.is_closed()
     }
 
-    /// Opens a fresh PostgreSQL connection once, restoring the time zone and
-    /// (when `task` is set) re-acquiring the task's advisory lock.
+    /// Opens a fresh PostgreSQL connection once, restoring the time zone,
+    /// re-acquiring the task's advisory lock (when `task` is set), and
+    /// best-effort re-acquiring any helper concurrency slot held by this run.
     pub async fn reconnect_once(&mut self, task: Option<i64>) -> Result<()> {
         let (db, connection) = tokio_postgres::connect(&self.address, NoTls)
             .await
@@ -267,6 +284,26 @@ impl History {
                 .await?;
             if !lock.get::<_, bool>(0) {
                 bail!(AlreadyRunning(id));
+            }
+        }
+        if let Some((parent, preferred)) = self.helper_place {
+            let mut order = Vec::with_capacity(MAX_HELPERS as usize);
+            order.push(preferred);
+            for place in 1..=MAX_HELPERS {
+                if place != preferred {
+                    order.push(place);
+                }
+            }
+            for place in order {
+                if let Ok(row) = self
+                    .db
+                    .query_one("select pg_try_advisory_lock($1, $2)", &[&parent, &place])
+                    .await
+                    && row.get::<_, bool>(0)
+                {
+                    self.helper_place = Some((parent, place));
+                    break;
+                }
             }
         }
         Ok(())
@@ -446,26 +483,40 @@ impl History {
             )
             .await?
             == 1;
-        if finished && let Some(report) = report {
-            let text = format!(
-                "{}{answer}\n\n[task {} · {} · {} · {}k tokens in total]",
-                report.start,
-                task.id,
-                first(&models),
-                duration(report.started.elapsed()),
-                (usage.input + usage.output + 500) / 1000
-            );
-            change
-                .execute(
-                    "insert into messages (task_id, from_user, text)
-                     select $1, false, $2 where exists (
-                         select 1 from messages where task_id = $1 and from_user and done
-                             and due_at is null)",
-                    &[&task.id, &clean(&text)],
-                )
-                .await?;
+        if finished {
+            if let Some(report) = report {
+                let text = format!(
+                    "{}{answer}\n\n[task {} · {} · {} · {}k tokens in total]",
+                    report.start,
+                    task.id,
+                    first(&models),
+                    duration(report.started.elapsed()),
+                    (usage.input + usage.output + 500) / 1000
+                );
+                change
+                    .execute(
+                        "insert into messages (task_id, from_user, text)
+                         select $1, false, $2 where exists (
+                             select 1 from messages where task_id = $1 and from_user and done
+                                 and due_at is null)",
+                        &[&task.id, &clean(&text)],
+                    )
+                    .await?;
+            } else if self.took_telegram {
+                let text = format!("{answer}\n\n[task {} · {}]", task.id, first(&models));
+                change
+                    .execute(
+                        "insert into messages (task_id, from_user, text)
+                         values ($1, false, $2)",
+                        &[&task.id, &clean(&text)],
+                    )
+                    .await?;
+            }
         }
         change.commit().await?;
+        if finished {
+            self.took_telegram = false;
+        }
         Ok(finished)
     }
 
@@ -520,7 +571,7 @@ impl History {
         let change = self.db.transaction().await?;
         let new = change
             .query(
-                "select id, text, due_at is not null from messages
+                "select id, text, due_at is not null, telegram_id is not null from messages
                  where task_id = $1 and from_user and not done order by id for update",
                 &[&task.id],
             )
@@ -528,6 +579,7 @@ impl History {
         if new.is_empty() {
             return Ok(Vec::new());
         }
+        let saw_telegram = new.iter().any(|row| row.get::<_, bool>(3));
         let others_sql = format!(
             "select t.id, t.title, t.folder from tasks t
              where t.state = 'running' and t.parent is null and t.id <> $1
@@ -577,6 +629,9 @@ impl History {
             items.push(item);
         }
         change.commit().await?;
+        if saw_telegram {
+            self.took_telegram = true;
+        }
         Ok(items)
     }
 
@@ -716,6 +771,24 @@ impl History {
             .collect())
     }
 
+    /// Marks a ready task as `running` only if it is still ready and unlocked.
+    /// Returns false if another process started or stopped it in the meantime.
+    pub async fn start_ready(&self, id: i64) -> Result<bool> {
+        let sql = format!(
+            "update tasks t set state = 'running', updated_at = now()
+             where t.id = $1
+                 and t.parent is null
+                 and exists (select 1 from messages m where m.task_id = t.id and m.from_user)
+                 and (t.state = 'running' or exists (
+                     select 1 from messages m
+                     where m.task_id = t.id and m.from_user and not m.done
+                         and (t.state = 'finished' or m.created_at > t.updated_at)))
+                 and not {}",
+            is_locked("t")
+        );
+        Ok(self.db.execute(&sql, &[&id]).await? == 1)
+    }
+
     /// Plans a wake-up. PostgreSQL reads the time, like "2 hours" or "tomorrow
     /// 09:00".
     pub async fn plan(&self, time: &str, text: &str, task: Option<i64>) -> Result<Wake> {
@@ -723,6 +796,14 @@ impl History {
         let trimmed = time.trim();
         // PostgreSQL would read a bare time like "09:00" as an interval ("in nine hours").
         if trimmed.contains(':') && trimmed.chars().all(|c| c.is_ascii_digit() || c == ':') {
+            bail!("{help}");
+        }
+        // Reject non-finite timestamps like "infinity" before PostgreSQL accepts them.
+        if trimmed
+            .trim_start_matches(['+', '-'])
+            .to_ascii_lowercase()
+            .starts_with("inf")
+        {
             bail!("{help}");
         }
         let mut text = clean(text);
@@ -735,7 +816,8 @@ impl History {
         let insert = |expr: &str| {
             format!(
                 "insert into messages (from_user, text, due_at)
-                 select true, $2, due from ({expr} as due) as time where due > now()
+                 select true, $2, due from ({expr} as due) as time
+                 where isfinite(due) and due > now()
                  returning id, {TIME}, text"
             )
         };
@@ -825,16 +907,29 @@ impl History {
         Ok(())
     }
 
-    /// Which of these tasks another program changed to waiting, to stop them.
-    pub async fn waiting(&self, tasks: &[i64]) -> Result<Vec<i64>> {
+    /// Which of these tasks another program changed to waiting, to stop them,
+    /// together with how long ago `updated_at` was set.
+    pub async fn waiting(&self, tasks: &[i64]) -> Result<Vec<(i64, Duration)>> {
         let rows = self
             .db
             .query(
-                "select id from tasks where id = any($1) and state = 'waiting'",
+                "select id, extract(epoch from greatest(now() - updated_at, interval '0'))::float8
+                 from tasks where id = any($1) and state = 'waiting'",
                 &[&tasks],
             )
             .await?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let secs: f64 = row.get(1);
+                let ago = if secs.is_finite() && secs >= 0.0 {
+                    Duration::from_secs_f64(secs)
+                } else {
+                    Duration::ZERO
+                };
+                (row.get(0), ago)
+            })
+            .collect())
     }
 
     /// Changes the state of a task that this program may not have open. It
@@ -1127,16 +1222,15 @@ impl History {
 
     /// Fails when the task already has the most helpers it may have. The place is
     /// held until this program ends.
-    pub async fn take_helper_place(&self, parent: i64) -> Result<()> {
+    pub async fn take_helper_place(&mut self, parent: i64) -> Result<()> {
+        let parent = i32::try_from(parent)?;
         for place in 1..=MAX_HELPERS {
             let taken = self
                 .db
-                .query_one(
-                    "select pg_try_advisory_lock($1, $2)",
-                    &[&i32::try_from(parent)?, &place],
-                )
+                .query_one("select pg_try_advisory_lock($1, $2)", &[&parent, &place])
                 .await?;
             if taken.get(0) {
+                self.helper_place = Some((parent, place));
                 return Ok(());
             }
         }
@@ -1489,7 +1583,9 @@ impl History {
                 |_| json!({ "type": "message", "role": "user", "content": content }),
             )
             .await?;
-        self.prune_media_before(task.id, id).await?;
+        if let Err(error) = self.prune_media_before(task.id, id).await {
+            eprintln!("task {}: pruning old media failed: {error:#}", task.id);
+        }
         Ok(item)
     }
 
@@ -1586,7 +1682,9 @@ impl History {
                 |_| json!({ "type": "message", "role": "user", "content": content }),
             )
             .await?;
-        self.prune_media_before(task.id, id).await?;
+        if let Err(error) = self.prune_media_before(task.id, id).await {
+            eprintln!("task {}: pruning old media failed: {error:#}", task.id);
+        }
         Ok(item)
     }
 
@@ -1645,7 +1743,7 @@ const CHOSEN_MODELS: &str = "select nullif(substr(text, 8), 'auto') from message
     where from_user and task_id is null and due_at is null and text like '/model %' order by id desc limit 1";
 
 /// The time of a wake-up, for people.
-const TIME: &str = "to_char(due_at, 'YYYY-MM-DD HH24:MI TZ')";
+const TIME: &str = "coalesce(to_char(due_at, 'YYYY-MM-DD HH24:MI TZ'), due_at::text)";
 
 fn wake(row: &tokio_postgres::Row) -> Wake {
     Wake {
