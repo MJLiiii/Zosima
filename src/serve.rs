@@ -733,16 +733,18 @@ impl Service {
                 return;
             }
         }
+        let default_running = |running: &BTreeMap<i64, Running>| {
+            // Without a choice, the task that a plain message would reach.
+            running
+                .iter()
+                .rev()
+                .find(|(_, task)| !task.silent)
+                .or_else(|| running.iter().next_back())
+                .map(|(&id, _)| id)
+        };
         // Snapshot after any DB lookup above so newly started or finished tasks are seen.
-        let running = lock(&self.running).clone();
-        // Without a choice, the task that a plain message would reach.
-        let default = running
-            .iter()
-            .rev()
-            .find(|(_, task)| !task.silent)
-            .or_else(|| running.iter().next_back())
-            .map(|(&id, _)| id);
-        let mut id = task.or(default);
+        let mut running = lock(&self.running).clone();
+        let mut id = task.or_else(|| default_running(&running));
         if id.is_none() {
             let has_arriving = !lock(&self.pending).is_empty() || !lock(&self.inbox).is_empty();
             if has_arriving {
@@ -752,14 +754,18 @@ impl Service {
                 self.setup.history().await?.ready_tasks().await
             })
             .await;
+            // Re-snapshot after the async DB lookup so tasks started in the meantime are seen.
+            running = lock(&self.running).clone();
             match ready_lookup {
                 Ok(Ok(ready)) => {
-                    id = ready
-                        .iter()
-                        .rev()
-                        .find(|t| !t.silent)
-                        .or_else(|| ready.last())
-                        .map(|t| t.id);
+                    id = default_running(&running).or_else(|| {
+                        ready
+                            .iter()
+                            .rev()
+                            .find(|t| !t.silent)
+                            .or_else(|| ready.last())
+                            .map(|t| t.id)
+                    });
                     if id.is_none() {
                         let text = if has_arriving {
                             "No task is running. Any message still arriving will be stopped."
@@ -771,16 +777,19 @@ impl Service {
                     }
                 }
                 _ => {
-                    let text = if has_arriving {
-                        "PostgreSQL does not answer, so I do not know which tasks are paused. \
-                         Any message still arriving will be stopped. Use /stop NUMBER for an \
-                         existing task."
-                    } else {
-                        "PostgreSQL does not answer, so I do not know which tasks are paused. \
-                         Use /stop NUMBER."
-                    };
-                    self.say(text).await;
-                    return;
+                    id = default_running(&running);
+                    if id.is_none() {
+                        let text = if has_arriving {
+                            "PostgreSQL does not answer, so I do not know which tasks are paused. \
+                             Any message still arriving will be stopped. Use /stop NUMBER for an \
+                             existing task."
+                        } else {
+                            "PostgreSQL does not answer, so I do not know which tasks are paused. \
+                             Use /stop NUMBER."
+                        };
+                        self.say(text).await;
+                        return;
+                    }
                 }
             }
         }
@@ -1207,13 +1216,17 @@ impl Service {
                     s.stopping = true;
                     s.stop_at
                 };
-                stop_commands(id).await;
-                service
-                    .pause(id, Some(&format!("{crash}")), EventTime::now())
-                    .await;
                 if let Some(at) = stop_time {
                     service.record_pending_stop(id, at);
                 }
+                stop_commands(id).await;
+                service
+                    .pause(
+                        id,
+                        Some(&format!("{crash}")),
+                        stop_time.unwrap_or_else(EventTime::now),
+                    )
+                    .await;
             }
             lock(&service.running).remove(&id);
         });
@@ -1281,10 +1294,11 @@ impl Service {
         match result {
             Some(Ok(())) => {
                 if let Some(at) = stopped_at {
-                    // A `/stop` raced right as the task finished: kill any background
-                    // commands and persist the stop so pre-stop unread messages stay cancelled.
-                    stop_commands(id).await;
+                    // A `/stop` raced right as the task finished: persist the stop
+                    // first, then kill any background commands so pre-stop unread
+                    // messages stay cancelled even across a restart.
                     self.record_pending_stop(id, at);
+                    stop_commands(id).await;
                 }
                 finish_progress.finish("Done");
             }
@@ -1295,13 +1309,13 @@ impl Service {
                 finish_progress.finish("Already running");
             }
             Some(Err(error)) if error.is::<Stopped>() => {
+                if let Some(at) = stopped_at {
+                    self.record_pending_stop(id, at);
+                }
                 stop_commands(id).await;
                 finish_progress.finish("Stopped");
                 if let Ok(history) = self.setup.history().await {
                     let _ = history.stop_helpers(id).await;
-                }
-                if let Some(at) = stopped_at {
-                    self.record_pending_stop(id, at);
                 }
                 self.tell_for(id, format!("Task {id} is stopped."));
             }
@@ -1315,13 +1329,17 @@ impl Service {
             }
             Some(Err(error)) => {
                 eprintln!("task {id}: {error:#}");
-                stop_commands(id).await;
-                finish_progress.finish("Stopped by a problem");
-                self.pause(id, Some(&format!("{error:#}")), EventTime::now())
-                    .await;
                 if let Some(at) = stopped_at {
                     self.record_pending_stop(id, at);
                 }
+                stop_commands(id).await;
+                finish_progress.finish("Stopped by a problem");
+                self.pause(
+                    id,
+                    Some(&format!("{error:#}")),
+                    stopped_at.unwrap_or_else(EventTime::now),
+                )
+                .await;
             }
             None => {
                 finish_stop(
@@ -2669,5 +2687,123 @@ mod tests {
         assert_eq!(first_chunk_count, 1, "chunk 1 must never be duplicated");
         let second_chunk_count = recorded.iter().filter(|t| t.starts_with("bbb")).count();
         assert_eq!(second_chunk_count, 5);
+    }
+
+    #[tokio::test]
+    async fn stop_resnapshots_running_after_ready_lookup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock PostgreSQL port: accepts connection, pauses briefly so a task can
+        // enter `service.running`, then closes so `ready_lookup` fails cleanly.
+        let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pg_addr = pg_listener.local_addr().unwrap();
+        let pg_connected = Arc::new(Notify::new());
+        let pg_connected_srv = pg_connected.clone();
+        let pg_release = Arc::new(Notify::new());
+        let pg_release_srv = pg_release.clone();
+        let pg_server = tokio::spawn(async move {
+            let (sock, _) = pg_listener.accept().await.unwrap();
+            pg_connected_srv.notify_one();
+            pg_release_srv.notified().await;
+            drop(sock);
+        });
+
+        // Mock Telegram API to capture the reply text.
+        let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tg_addr = tg_listener.local_addr().unwrap();
+        let sent_text = Arc::new(Mutex::new(String::new()));
+        let sent_text_srv = sent_text.clone();
+        let tg_server = tokio::spawn(async move {
+            let (mut sock, _) = tg_listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str)
+                && let Some(t) = v["text"].as_str()
+            {
+                *sent_text_srv.lock().unwrap() = t.to_string();
+            }
+            let body = r#"{"ok":true,"result":{"message_id":201}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join(".config/zosima");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("telegram-token"), "T\n").unwrap();
+        std::fs::write(cfg.join("telegram-user"), "1\n").unwrap();
+        let telegram = Telegram::open(&format!("http://{tg_addr}"), &cfg).unwrap();
+        let (downloads, _incoming) = mpsc::unbounded_channel();
+        let service = Arc::new(Service {
+            setup: Setup {
+                home: dir.path().to_path_buf(),
+                model: "m".into(),
+                gateway: "http://127.0.0.1:1".into(),
+                database: format!(
+                    "host=127.0.0.1 port={} user=zosima dbname=zosima",
+                    pg_addr.port()
+                ),
+                max_context: zosima::agent::ContextLimits::parse("100000").unwrap(),
+            },
+            telegram,
+            running: Mutex::default(),
+            pending: Mutex::default(),
+            downloads,
+            inbox: Mutex::default(),
+            shown: Mutex::default(),
+            pending_stops: Mutex::default(),
+            pending_cancellations: Mutex::default(),
+            recent_stops: Mutex::default(),
+            last_idle_stop: Mutex::default(),
+            saved: Notify::new(),
+            inbox_ready: Notify::new(),
+            started_at: SystemTime::now(),
+            daily: None,
+            works: Mutex::default(),
+        });
+
+        let stop_notify = Arc::new(Notify::new());
+        let state = Arc::new(Mutex::new(StopState {
+            started: true,
+            stopping: false,
+            stop_at: None,
+        }));
+        let svc_stop = service.clone();
+        let stop_handle = tokio::spawn(async move {
+            svc_stop.stop("", None, EventTime::now()).await;
+        });
+
+        // Wait until `ready_lookup` is actively connected to our mock PG, then insert task 42.
+        pg_connected.notified().await;
+        lock(&service.running).insert(
+            42,
+            Running {
+                title: "Just started".into(),
+                silent: false,
+                stop: stop_notify.clone(),
+                state: state.clone(),
+            },
+        );
+        pg_release.notify_one();
+
+        stop_handle.await.unwrap();
+        pg_server.await.unwrap();
+        tg_server.await.unwrap();
+
+        assert!(
+            lock(&state).stop_at.is_some(),
+            "re-snapshotted running task must receive stop_at"
+        );
+        let reply = sent_text.lock().unwrap().clone();
+        assert!(
+            reply.contains("Stopping task 42: Just started"),
+            "expected Stopping task 42 reply, got: {reply}"
+        );
     }
 }

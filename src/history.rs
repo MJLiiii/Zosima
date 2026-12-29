@@ -807,12 +807,12 @@ impl History {
     ) -> Result<(ReceiveOutcome, bool)> {
         let text = clean(message.text.trim());
         let only_new = message.new && text.is_empty();
-        let ago = || {
-            message
-                .received_at
-                .map_or(0.0, |at| at.elapsed().as_secs_f64())
-        };
         let change = self.db.transaction().await?;
+        // Compute elapsed age right as the transaction starts so
+        // `now() - make_interval(secs => secs)` matches PostgreSQL's transaction timestamp.
+        let secs = message
+            .received_at
+            .map_or(0.0, |at| at.elapsed().as_secs_f64());
         // Telegram sends a message again when we stopped before we confirmed it.
         // The number alone is not enough: another bot starts again at 1.
         let dedup_text = if only_new { "/new" } else { text.as_str() };
@@ -829,7 +829,6 @@ impl History {
             return Ok((ReceiveOutcome::Duplicate, false));
         }
         if only_new {
-            let secs = ago();
             change
                 .execute(
                     "insert into messages (from_user, text, telegram_id, done, created_at)
@@ -864,7 +863,6 @@ impl History {
                 Some(id) if reply_scoped => format!("reply:{id} {text}"),
                 _ => text,
             };
-            let secs = ago();
             let sql = "insert into messages (from_user, text, telegram_id, done, created_at)
                        values (true, $1, $2, true, now() - make_interval(secs => $3))";
             change
@@ -873,9 +871,6 @@ impl History {
             change.commit().await?;
             return Ok((ReceiveOutcome::Saved(task), false));
         }
-        // Compute elapsed age inside the transaction right before the INSERTs so
-        // `now() - make_interval(secs => secs)` matches PostgreSQL's transaction timestamp.
-        let secs = ago();
         let (task, superseded): (i64, bool) = match task {
             Some(id) => (id, superseded_all || superseded_tasks.contains(&id)),
             None => {
