@@ -85,6 +85,7 @@ or its provider is broken:
 
 | Command | Action |
 | --- | --- |
+| `/help` | Show usage and available commands (same as `/start`) |
 | `/new` | Start a new task |
 | `/tasks` | List tasks, also those Zosima started itself, and today's token use, in total and for each model |
 | `/stop` | Stop a task and its commands |

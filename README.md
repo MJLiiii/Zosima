@@ -2,8 +2,7 @@
 
 A general agent for NixOS, written in Rust. The design is in [docs/](docs/README.md).
 
-It is not finished. It works in a terminal and on Telegram, **with your full access, and no check in
-code stops it**.
+It works in a terminal and on Telegram, **with your full access, and no check in code stops it**.
 
 ## Use
 
@@ -32,7 +31,7 @@ nix run ~/Projects/Zosima -- run --continue 1 "now also do this"
 2. Save the token in `~/.config/zosima/telegram-token`. The command does not show what you paste:
 
    ```bash
-   (umask 077; read -rs "token?Token: " && printf %s "$token" > ~/.config/zosima/telegram-token)
+   (umask 077; read -rsp "Token: " token && printf %s "$token" > ~/.config/zosima/telegram-token && echo)
    ```
 
 3. Start the service (`zosima serve`), and send your bot any message. The bot ignores you, but the
@@ -40,10 +39,12 @@ nix run ~/Projects/Zosima -- run --continue 1 "now also do this"
 4. Save that number in `~/.config/zosima/telegram-user` and restart the service. Only this account
    can use the bot.
 
-Then write what you want done. `/new` starts another task, `/tasks` lists them, `/stop` stops one.
-`/model` shows and chooses the model, and `/wake` lists or cancels planned wake-ups. "Remind me
-tomorrow at 9" and "do this every Monday" work too. Zosima keeps notes in `~/Notes`, and looks at
-the machine once a day. `/rollback` goes back to the system before the last change.
+Then write what you want done. `/new` starts another task, `/tasks` lists them, `/stop` stops one,
+and `/help` shows the commands. `/model` shows and chooses the model, and `/wake` lists or cancels
+planned wake-ups. "Remind me tomorrow at 9" and "do this every Monday" work too. Zosima keeps notes
+in `~/Notes`, and looks at the machine once a day (`ZOSIMA_DAILY`). `/rollback` goes back to the
+system before the last change. Run `zosima --help` for all subcommands (`tasks`, `send`, `wake`)
+and settings (`ZOSIMA_CONTEXT`, `ZOSIMA_DAILY`, `ZOSIMA_MODEL`).
 
 ## System changes
 

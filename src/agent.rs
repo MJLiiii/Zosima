@@ -272,13 +272,16 @@ impl Agent {
                 Err(error) if gateway::is_payload_too_large(&error) => {
                     // HTTP 413 is a body-size limit: strip inline media first so a large
                     // attachment does not wipe conversation text, then compact if needed.
+                    // Compare against level.max(1) so foreign tool flattening alone does
+                    // not falsely match as media omission.
+                    let baseline = prepare_items(&items, model, level.max(1));
                     let media_level = ((level.max(1) + 1)..=3).find(|&next_level| {
                         let candidate = prepare_items(&items, model, next_level);
-                        candidate.len() != sent_items.len()
+                        candidate.len() != baseline.len()
                             || candidate
                                 .iter()
-                                .zip(sent_items.iter())
-                                .any(|(a, b)| a.as_ref() != *b)
+                                .zip(baseline.iter())
+                                .any(|(a, b)| a.as_ref() != b.as_ref())
                     });
                     if let Some(next_level) = media_level {
                         compat_level.insert(model.to_string(), next_level);

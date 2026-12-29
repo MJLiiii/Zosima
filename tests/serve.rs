@@ -2296,3 +2296,41 @@ async fn reply_stop_uses_shown_fallback_and_offline_plain_stop_does_not_drop_lat
     }
     world.is_state(3, "waiting").await;
 }
+
+#[tokio::test]
+async fn offline_stop_cancels_already_arriving_inbox_message_when_postgres_returns() {
+    let mut world = World::new().await;
+    world.telegram.user("seed task 1");
+    world.telegram.gets("HEARD seed task 1").await;
+
+    // Stop PostgreSQL, send a message (queues in `inbox`), then send plain `/stop`.
+    world.place.stop_postgres();
+    world
+        .telegram
+        .gets("PostgreSQL does not work, so all tasks pause")
+        .await;
+    world.telegram.user("/new CANCEL_ME_ON_RECOVERY");
+    // Give receive + download_worker a moment to queue the message into `inbox`.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    world.telegram.user("/stop");
+    world
+        .telegram
+        .gets("Any message still arriving will be stopped.")
+        .await;
+
+    // Bring PostgreSQL back and send a fresh message; the cancelled one must never run.
+    world.place.start_postgres();
+    world.telegram.gets("PostgreSQL is back").await;
+    world.telegram.user("/new AFTER_RECOVERY_OK");
+    let (_, reply) = world.telegram.gets("HEARD AFTER_RECOVERY_OK").await;
+    assert!(!reply.contains("CANCEL_ME_ON_RECOVERY"), "{reply}");
+    assert!(
+        !world
+            .telegram
+            .texts()
+            .iter()
+            .any(|t| t.contains("HEARD CANCEL_ME_ON_RECOVERY")),
+        "cancelled arriving message still ran: {:#?}",
+        world.telegram.texts()
+    );
+}

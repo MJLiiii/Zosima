@@ -3877,3 +3877,204 @@ async fn startup_gateway_error_does_not_leave_orphaned_running_task() {
         "startup error left an orphaned running task"
     );
 }
+
+#[tokio::test]
+async fn payload_too_large_413_strips_images_compacts_and_switches_model() {
+    let place = Place::new().await;
+    // Valid 1x1 PNG header so `read` attaches an `input_image` (no `input_file`).
+    std::fs::write(
+        place.folder.path().join("pic.png"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+    )
+    .unwrap();
+    let fake = serve(vec![
+        // 1. Model A reads pic.png -> attaches input_image.
+        stream(&reply(&[call("1", "read", json!({"path": "pic.png"}))])),
+        // 2. Request with input_image hits 413 -> should strip input_image (level 3).
+        error(
+            "413 Payload Too Large",
+            "",
+            json!({"error": {"message": "too large"}}),
+        ),
+        // 3. Even without input_image, hits 413 -> should compact_overflow.
+        error(
+            "413 Payload Too Large",
+            "",
+            json!({"error": {"message": "still too large"}}),
+        ),
+        // 4. Even after compaction, hits 413 -> should switch to model B.
+        error(
+            "413 Payload Too Large",
+            "",
+            json!({"error": {"message": "compacted still too large"}}),
+        ),
+        // 5. Model B succeeds.
+        answer("handled by model-b"),
+    ])
+    .await;
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let task = history
+        .new_task(
+            "413 full chain",
+            &place.folder.path().display().to_string(),
+            "model-a,model-b",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut agent = zosima::agent::Agent {
+        gateway: zosima::gateway::Gateway::new(&fake.url, "secret").unwrap(),
+        history,
+        tools: Tools::new(place.folder.path().into(), place.folder.path().join("logs")),
+        instructions: "Test".into(),
+        max_context: ContextLimits::parse("100000").unwrap(),
+        report: None,
+    };
+    let notes = Mutex::new(Vec::new());
+    let switched = Mutex::new(Vec::new());
+    let on = |event: Event<'_>| match event {
+        Event::Note(text) => notes.lock().unwrap().push(text.to_string()),
+        Event::Switch { from, to, .. } => switched
+            .lock()
+            .unwrap()
+            .push((from.to_string(), to.to_string())),
+        _ => {}
+    };
+    assert_eq!(
+        agent
+            .run(&task, Some("check the picture"), &on)
+            .await
+            .unwrap(),
+        "handled by model-b"
+    );
+
+    // Request 2 (0-indexed) stripped input_image without compacting text yet.
+    let req2 = fake.body(2)["input"].to_string();
+    assert!(!req2.contains("input_image"), "{req2}");
+    assert!(req2.contains("image omitted"), "{req2}");
+    assert!(req2.contains("check the picture"), "{req2}");
+
+    // Request 3 compacted the conversation.
+    let req3 = fake.body(3)["input"].to_string();
+    assert!(
+        req3.contains("exceeded the model's context limit"),
+        "{req3}"
+    );
+
+    // Request 4 switched to model-b.
+    assert_eq!(fake.body(4)["model"], "model-b");
+    assert_eq!(
+        *switched.lock().unwrap(),
+        vec![("model-a".to_string(), "model-b".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn payload_too_large_413_with_foreign_tools_only_does_not_claim_media_omitted() {
+    let place = Place::new().await;
+    let fake = serve(vec![
+        // Model A makes a tool call, then fails on next request so task switches to model B.
+        stream(&reply(&[call("1", "shell", json!({"command": "echo hi"}))])),
+        error(
+            "503 Service Unavailable",
+            "",
+            json!({"error": {"message": "down"}}),
+        ),
+        // Model B gets 413 with foreign tool history and NO media -> must go straight to compact.
+        error(
+            "413 Payload Too Large",
+            "",
+            json!({"error": {"message": "too large"}}),
+        ),
+        answer("compacted directly"),
+    ])
+    .await;
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let task = history
+        .new_task(
+            "413 foreign tools",
+            &place.folder.path().display().to_string(),
+            "model-a,model-b",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut agent = zosima::agent::Agent {
+        gateway: zosima::gateway::Gateway::new(&fake.url, "secret").unwrap(),
+        history,
+        tools: Tools::new(place.folder.path().into(), place.folder.path().join("logs")),
+        instructions: "Test".into(),
+        max_context: ContextLimits::parse("100000").unwrap(),
+        report: None,
+    };
+    let notes = Mutex::new(Vec::new());
+    let on = |event: Event<'_>| {
+        if let Event::Note(text) = event {
+            notes.lock().unwrap().push(text.to_string());
+        }
+    };
+    assert_eq!(
+        agent.run(&task, Some("run shell"), &on).await.unwrap(),
+        "compacted directly"
+    );
+    let notes = notes.lock().unwrap();
+    assert!(
+        !notes.iter().any(|n| n.contains("attachments omitted")),
+        "should not falsely claim media omission when no media exists: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("shortened the conversation")),
+        "should compact directly: {notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_pending_does_not_stop_helpers_when_task_is_already_finished() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let parent = history
+        .new_task(
+            "parent",
+            &place.folder.path().display().to_string(),
+            "model-a",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let helper = history
+        .new_task(
+            "helper",
+            &place.folder.path().display().to_string(),
+            "model-a",
+            Some(parent.id),
+            false,
+        )
+        .await
+        .unwrap();
+    history.set_state(&parent, "finished").await.unwrap();
+
+    // Delayed stop_pending on an already-finished parent with no pre-stop unread messages
+    // must be a no-op and leave its helper untouched.
+    history
+        .stop_pending(parent.id, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(history.is_running(&helper).await.unwrap());
+
+    // When the parent IS running, stop_pending stops both parent and helper atomically.
+    history.set_state(&parent, "running").await.unwrap();
+    history
+        .stop_pending(parent.id, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(!history.is_running(&parent).await.unwrap());
+    assert!(!history.is_running(&helper).await.unwrap());
+}

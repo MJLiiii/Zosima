@@ -364,7 +364,10 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         );
     }
     if is_stopped {
-        // Exit right away so a stuck blocking read (such as a pipe) cannot hang shutdown.
+        // Wait for any in-flight process-group kill threads before exiting right away
+        // so a TERM-ignoring child is not orphaned when user systemd is unavailable,
+        // while a stuck blocking read (such as a pipe) still cannot hang shutdown.
+        tools::wait_for_stops();
         eprintln!("Error: task {}: stopped", task.id);
         std::process::exit(1);
     }

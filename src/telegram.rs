@@ -2,8 +2,10 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::multipart::{Form, Part};
+use rustix::fs::OFlags;
 use serde_json::{Value, json};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 use zosima::tools::media_type_bytes;
@@ -177,6 +179,11 @@ impl Telegram {
 
     /// Everything new from `first` on. Telegram forgets what comes before it.
     pub async fn updates(&self, first: i64, wait: bool) -> Result<Vec<Incoming>> {
+        let timeout = if wait {
+            Duration::from_secs(LONG_POLL + 20)
+        } else {
+            Duration::from_secs(15)
+        };
         let updates = self
             .call_with_timeout(
                 "getUpdates",
@@ -185,7 +192,7 @@ impl Telegram {
                     "timeout": if wait { LONG_POLL } else { 0 },
                     "allowed_updates": ["message"],
                 }),
-                Duration::from_secs(LONG_POLL + 20),
+                timeout,
             )
             .await?;
         let updates = updates.as_array().context("no list of updates")?;
@@ -371,7 +378,12 @@ impl Telegram {
                         eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
                         tokio::time::sleep(wait).await;
                     }
-                    Err(error) if !sent.is_empty() && !error.is::<Refused>() && attempt < 3 => {
+                    Err(error)
+                        if !sent.is_empty()
+                            && !error.is::<Refused>()
+                            && !error.is::<RateLimited>()
+                            && attempt < 3 =>
+                    {
                         attempt += 1;
                         eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
                         let secs = 1u64 << (attempt - 1);
@@ -415,7 +427,11 @@ impl Telegram {
                             Err(error) => (Vec::new(), Some(error)),
                         };
                     }
-                    Err(error) if error.is::<Refused>() => {
+                    Err(error)
+                        if error
+                            .downcast_ref::<Refused>()
+                            .is_some_and(|r| !r.forbidden) =>
+                    {
                         eprintln!("sent without format: {error:#}");
                     }
                     Err(error) => return (Vec::new(), Some(error)),
@@ -461,8 +477,11 @@ impl Telegram {
         let owned = path.to_path_buf();
         let (content, kind) =
             tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<&'static str>)> {
-                let file =
-                    std::fs::File::open(&owned).map_err(|error| unreadable(&owned, error))?;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                    .open(&owned)
+                    .map_err(|error| unreadable(&owned, error))?;
                 let meta = file.metadata().map_err(|error| unreadable(&owned, error))?;
                 if !meta.is_file() {
                     bail!(Refused::new(format!(
@@ -498,7 +517,11 @@ impl Telegram {
             }
             match self.upload(&name, content.clone(), method, field).await {
                 Ok(id) => return Ok(id),
-                Err(error) if error.is::<Refused>() => {
+                Err(error)
+                    if error
+                        .downcast_ref::<Refused>()
+                        .is_some_and(|r| !r.forbidden) =>
+                {
                     let next = iter.peek().map_or("sendDocument", |(m, _)| *m);
                     eprintln!("{method} refused, trying {next}: {error:#}");
                 }
@@ -544,8 +567,15 @@ impl Telegram {
         let mut answer = request.send().await.map_err(|e| e.without_url())?;
         let status = answer.status().as_u16();
         if status == 429 {
+            let seconds = answer
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(5)
+                .max(1);
             bail!(RateLimited {
-                after: Duration::from_secs(5),
+                after: Duration::from_secs(seconds),
                 reason: "Too Many Requests".into(),
             });
         }
@@ -730,7 +760,7 @@ fn shorten_quote(text: &str, max: usize) -> String {
 }
 
 /// Cuts a text into parts that Telegram accepts, at the end of a line if possible.
-fn split(text: &str) -> Vec<String> {
+pub(crate) fn split(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut rest = text.trim();
     loop {
@@ -1112,5 +1142,207 @@ mod tests {
             ),
             "/stop"
         );
+    }
+
+    #[tokio::test]
+    async fn send_parts_does_not_retry_long_rate_limit_with_short_backoff() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = hits.clone();
+        let server = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let resp = if i == 0 {
+                    let body = r#"{"ok":true,"result":{"message_id":101}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":30}}"#;
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let telegram = Telegram {
+            http: reqwest::Client::new(),
+            address: format!("http://{addr}"),
+            token: "T".into(),
+            user: Some(1),
+        };
+        let parts = vec!["part1".to_string(), "part2".to_string()];
+        let (sent, err) = telegram.send_parts(&parts, false).await;
+        assert_eq!(sent, vec![101]);
+        let rate = err.unwrap().downcast::<RateLimited>().unwrap();
+        assert_eq!(rate.after, Duration::from_secs(30));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_text_and_send_file_skip_fallback_on_403_forbidden() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = hits.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"ok":false,"description":"Forbidden: bot was blocked by the user"}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let telegram = Telegram {
+            http: reqwest::Client::new(),
+            address: format!("http://{addr}"),
+            token: "T".into(),
+            user: Some(1),
+        };
+
+        let (sent, err) = telegram.send_text("**hi**", false, 0).await;
+        assert!(sent.is_empty());
+        assert!(err.unwrap().downcast_ref::<Refused>().unwrap().forbidden);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("pic.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n1234").unwrap();
+        let err = telegram.send_file(&png).await.unwrap_err();
+        assert!(err.downcast_ref::<Refused>().unwrap().forbidden);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_file_rejects_fifo_dir_and_oversized_as_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let telegram = Telegram {
+            http: reqwest::Client::new(),
+            address: "http://127.0.0.1:1".into(),
+            token: "T".into(),
+            user: Some(1),
+        };
+
+        // Directory -> Refused.
+        let err = telegram.send_file(dir.path()).await.unwrap_err();
+        assert!(err.is::<Refused>(), "dir: {err:#}");
+
+        // FIFO with no writer -> Refused immediately (does not block in open).
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = tokio::time::timeout(Duration::from_secs(2), telegram.send_file(&fifo))
+            .await
+            .expect("send_file hung on FIFO")
+            .unwrap_err();
+        assert!(err.is::<Refused>(), "fifo: {err:#}");
+
+        // Sparse file > MAX_FILE -> Refused without reading 50 MB into RAM.
+        let huge = dir.path().join("huge.bin");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(MAX_FILE + 1).unwrap();
+        let err = telegram.send_file(&huge).await.unwrap_err();
+        assert!(err.is::<Refused>(), "huge: {err:#}");
+    }
+
+    #[tokio::test]
+    async fn download_parses_retry_after_and_aborts_oversized_chunked_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("POST /botT/getFile") && req.contains("RL") {
+                    let body = r#"{"ok":true,"result":{"file_path":"docs/rl.bin"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.contains("GET /file/botT/docs/rl.bin") {
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 17\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.contains("POST /botT/getFile") && req.contains("CHUNKED") {
+                    let body = r#"{"ok":true,"result":{"file_path":"docs/stream.bin"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.contains("GET /file/botT/docs/stream.bin") {
+                    // Chunked response with no Content-Length exceeding MAX_DOWNLOAD.
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    let chunk = vec![b'x'; 1024 * 1024];
+                    let header = format!("{:x}\r\n", chunk.len());
+                    for _ in 0..22 {
+                        if sock.write_all(header.as_bytes()).await.is_err()
+                            || sock.write_all(&chunk).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let telegram = Telegram {
+            http: reqwest::Client::new(),
+            address: format!("http://{addr}"),
+            token: "T".into(),
+            user: Some(1),
+        };
+
+        let err = telegram.download("RL").await.unwrap_err();
+        let rate = err.downcast::<RateLimited>().unwrap();
+        assert_eq!(rate.after, Duration::from_secs(17));
+
+        let err = telegram.download("CHUNKED").await.unwrap_err();
+        assert!(
+            err.is::<Refused>(),
+            "chunked > 20 MB should be Refused: {err:#}"
+        );
+        server.await.unwrap();
     }
 }

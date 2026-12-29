@@ -6,7 +6,6 @@ use crate::{Setup, setting};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{SignalKind, signal};
@@ -34,8 +33,12 @@ const MAINTENANCE_DELAY: Duration = Duration::from_secs(60);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 /// Keep inline media payloads in finished/waiting tasks for this long before stripping them.
 const MEDIA_MAX_AGE: Duration = Duration::from_secs(3 * 86_400);
-/// Keep old command logs, sandbox folders, and received Telegram files for this long.
+/// Keep old command logs and sandbox folders for this long.
 const STATE_MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
+/// Keep received Telegram attachments for this long.
+const RECEIVED_MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
+/// How often the service re-checks the daily look schedule when idle.
+const DAILY_PLAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// How often the service checks background command logs for runaway disk growth.
 const LOG_WATCH_INTERVAL: Duration = Duration::from_secs(30);
 /// How long a per-task `/stop` cancels messages that were still downloading.
@@ -119,16 +122,21 @@ enum IncomingWork {
     },
 }
 
+#[derive(Default)]
+struct StopState {
+    /// False while `start_ready` is still in flight; true once `start()` spawns the worker.
+    started: bool,
+    /// True once `work()` exits `select!` (or panics) and enters shutdown cleanup.
+    stopping: bool,
+    stop_at: Option<EventTime>,
+}
+
 #[derive(Clone)]
 struct Running {
     title: String,
     silent: bool,
-    /// False while `start_ready` is still in flight; true once `start()` spawns the worker.
-    started: Arc<AtomicBool>,
-    /// True once `work()` received a stop and entered shutdown cleanup.
-    stopping: Arc<AtomicBool>,
     stop: Arc<Notify>,
-    stop_at: Arc<Mutex<Option<EventTime>>>,
+    state: Arc<Mutex<StopState>>,
 }
 
 /// Removes a provisionally inserted `running` entry if `manage_once` fails or times out
@@ -156,6 +164,11 @@ pub async fn serve(setup: Setup) -> Result<()> {
     let address = setting("ZOSIMA_TELEGRAM", "https://api.telegram.org");
     let telegram = Telegram::open(&address, &setup.home.join(".config/zosima"))?;
     let pending_stops = load_pending_stops(&setup.home);
+    let recent_stops: BTreeMap<i64, EventTime> = pending_stops
+        .iter()
+        .filter(|(_, at)| at.elapsed() < RECENT_STOP_WINDOW)
+        .map(|(&id, &at)| (id, at))
+        .collect();
     let (downloads, incoming) = mpsc::unbounded_channel();
     let service = Arc::new(Service {
         setup,
@@ -167,7 +180,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         shown: Mutex::default(),
         pending_stops: Mutex::new(pending_stops),
         pending_cancellations: Mutex::default(),
-        recent_stops: Mutex::default(),
+        recent_stops: Mutex::new(recent_stops),
         last_idle_stop: Mutex::default(),
         saved: Notify::new(),
         inbox_ready: Notify::new(),
@@ -544,16 +557,21 @@ impl Service {
         }
     }
 
-    /// Tells the user something directly, without PostgreSQL.
+    /// Tells the user something directly, without PostgreSQL. Splits once so
+    /// retries on later chunks never duplicate earlier parts.
     async fn say(&self, text: &str) -> Vec<i64> {
+        let parts = crate::telegram::split(text);
+        let mut sent = Vec::new();
         for attempt in 1..=3 {
-            match self.telegram.send(text, false).await {
-                Ok(sent) => return sent,
-                Err(error) if error.is::<Refused>() => {
+            let (more, error) = self.telegram.send_parts(&parts[sent.len()..], false).await;
+            sent.extend(more);
+            match error {
+                None => return sent,
+                Some(error) if error.is::<Refused>() => {
                     eprintln!("Telegram: {error:#}");
-                    return Vec::new();
+                    return sent;
                 }
-                Err(error) => {
+                Some(error) => {
                     eprintln!("Telegram: {error:#}");
                     if attempt < 3 {
                         let wait = error.downcast_ref::<RateLimited>().map_or_else(
@@ -565,7 +583,7 @@ impl Service {
                 }
             }
         }
-        Vec::new()
+        sent
     }
 
     fn record_pending_stop(&self, id: i64, at: EventTime) {
@@ -683,7 +701,6 @@ impl Service {
     }
 
     async fn stop(&self, number: &str, reply_to: Option<i64>, stop_at: EventTime) {
-        let running = lock(&self.running).clone();
         let mut task = None;
         if !number.is_empty() {
             match number.trim_start_matches('#').parse::<i64>() {
@@ -694,16 +711,20 @@ impl Service {
                 }
             }
         } else if let Some(message) = reply_to {
-            let search = async { self.setup.history().await?.task_of_message(message).await };
-            let found = tokio::time::timeout(Duration::from_secs(3), search).await;
-            task = found.ok().and_then(Result::ok).flatten().or_else(|| {
-                lock(&self.shown)
-                    .iter()
-                    .rev()
-                    .find(|(_, msg_id)| *msg_id == message)
-                    .map(|(task_id, _)| *task_id)
-            });
+            // Check in-memory `shown` first so replies to freshly sent direct messages
+            // resolve immediately (even while PostgreSQL is down or before `shown` flushes).
+            task = lock(&self.shown)
+                .iter()
+                .rev()
+                .find(|(_, msg_id)| *msg_id == message)
+                .map(|(task_id, _)| *task_id);
             if task.is_none() {
+                let search = async { self.setup.history().await?.task_of_message(message).await };
+                let found = tokio::time::timeout(Duration::from_secs(3), search).await;
+                task = found.ok().and_then(Result::ok).flatten();
+            }
+            if task.is_none() {
+                let running = lock(&self.running).clone();
                 let text = format!(
                     "I cannot find the task of that message. Use /stop NUMBER.\n{}",
                     names(&running)
@@ -712,6 +733,8 @@ impl Service {
                 return;
             }
         }
+        // Snapshot after any DB lookup above so newly started or finished tasks are seen.
+        let running = lock(&self.running).clone();
         // Without a choice, the task that a plain message would reach.
         let default = running
             .iter()
@@ -719,45 +742,70 @@ impl Service {
             .find(|(_, task)| !task.silent)
             .or_else(|| running.iter().next_back())
             .map(|(&id, _)| id);
-        let Some(id) = task.or(default) else {
+        let mut id = task.or(default);
+        if id.is_none() {
             let has_arriving = !lock(&self.pending).is_empty() || !lock(&self.inbox).is_empty();
-            let db_ok = lock(&self.works).1
-                || matches!(
-                    tokio::time::timeout(Duration::from_secs(1), self.setup.history()).await,
-                    Ok(Ok(_))
-                );
-            let text = if !db_ok {
-                "PostgreSQL does not answer, so I do not know which tasks are paused. \
-                 Use /stop NUMBER."
-            } else if has_arriving {
+            if has_arriving {
                 self.record_idle_stop(stop_at);
-                "No task is running. Any message still arriving will be stopped."
-            } else {
-                "No task is running."
-            };
-            self.say(text).await;
-            return;
-        };
+            }
+            let ready_lookup = tokio::time::timeout(Duration::from_secs(2), async {
+                self.setup.history().await?.ready_tasks().await
+            })
+            .await;
+            match ready_lookup {
+                Ok(Ok(ready)) => {
+                    id = ready
+                        .iter()
+                        .rev()
+                        .find(|t| !t.silent)
+                        .or_else(|| ready.last())
+                        .map(|t| t.id);
+                    if id.is_none() {
+                        let text = if has_arriving {
+                            "No task is running. Any message still arriving will be stopped."
+                        } else {
+                            "No task is running."
+                        };
+                        self.say(text).await;
+                        return;
+                    }
+                }
+                _ => {
+                    let text = if has_arriving {
+                        "PostgreSQL does not answer, so I do not know which tasks are paused. \
+                         Any message still arriving will be stopped. Use /stop NUMBER for an \
+                         existing task."
+                    } else {
+                        "PostgreSQL does not answer, so I do not know which tasks are paused. \
+                         Use /stop NUMBER."
+                    };
+                    self.say(text).await;
+                    return;
+                }
+            }
+        }
+        let id = id.expect("task ID resolved above");
         self.record_recent_stop(id, stop_at);
         let Some(this) = running.get(&id) else {
             // Mark the task waiting in PostgreSQL before stopping its commands, so
             // an external `zosima run` does not treat the killed command as a tool
-            // error and keep going.
-            let outcome = if lock(&self.works).1 {
-                let stop_in_db = async {
-                    self.setup
-                        .history()
-                        .await?
-                        .stop_task(id, stop_at.elapsed())
-                        .await
-                };
-                tokio::time::timeout(Duration::from_secs(3), stop_in_db)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
+            // error and keep going. Use a shorter timeout if PG was recently down.
+            let db_timeout = if lock(&self.works).1 {
+                Duration::from_secs(3)
             } else {
-                None
+                Duration::from_secs(1)
             };
+            let stop_in_db = async {
+                self.setup
+                    .history()
+                    .await?
+                    .stop_task(id, stop_at.elapsed())
+                    .await
+            };
+            let outcome = tokio::time::timeout(db_timeout, stop_in_db)
+                .await
+                .ok()
+                .and_then(Result::ok);
             stop_commands(id).await;
             match outcome {
                 Some(StopOutcome::Running) => {
@@ -785,16 +833,20 @@ impl Service {
             }
             return;
         };
-        {
-            let mut current = lock(&this.stop_at);
-            if current.is_none_or(|prev| prev.is_at_or_before(&stop_at)) {
-                *current = Some(stop_at);
+        let should_persist = {
+            let mut state = lock(&this.state);
+            if state
+                .stop_at
+                .is_none_or(|prev| prev.is_at_or_before(&stop_at))
+            {
+                state.stop_at = Some(stop_at);
             }
-        }
+            !state.started || state.stopping
+        };
         // If `start_ready` is still in flight or `work()` is already shutting down,
         // persist this stop so a timed-out `start_ready` or a second `/stop` during
         // shutdown cannot lose the newer stop timestamp.
-        if !this.started.load(Ordering::Acquire) || this.stopping.load(Ordering::Acquire) {
+        if should_persist {
             self.record_pending_stop(id, stop_at);
         }
         this.stop.notify_one();
@@ -925,8 +977,9 @@ impl Service {
         let mut broken: Option<Instant> = None;
         let mut told = false;
         let mut waiting = Vec::new();
+        let mut last_daily_plan: Option<Instant> = None;
         loop {
-            let work = self.manage_once(&mut history, &mut waiting);
+            let work = self.manage_once(&mut history, &mut waiting, &mut last_daily_plan);
             let result = tokio::time::timeout(Duration::from_secs(10), work).await;
             match result.unwrap_or_else(|_| Err(anyhow::anyhow!("PostgreSQL does not answer"))) {
                 Ok(()) => {
@@ -968,13 +1021,24 @@ impl Service {
         self: &Arc<Self>,
         history: &mut Option<History>,
         waiting: &mut Vec<i64>,
+        last_daily_plan: &mut Option<Instant>,
     ) -> Result<()> {
-        if history.is_none() {
+        let just_connected = history.is_none();
+        if just_connected {
             *history = Some(self.setup.history().await?);
         }
         let Some(history) = history else {
             return Ok(());
         };
+        // Flush direct-sent message IDs before draining `inbox` so replies (including
+        // reply-scoped `/model`) to freshly sent progress/status messages find their task.
+        loop {
+            let Some((task, message)) = lock(&self.shown).front().copied() else {
+                break;
+            };
+            history.add_sent(task, message).await?;
+            lock(&self.shown).pop_front();
+        }
         let mut drained_inbox = false;
         loop {
             // It leaves the inbox only when it is saved.
@@ -1034,13 +1098,6 @@ impl Service {
             self.saved.notify_one();
         }
         loop {
-            let Some((task, message)) = lock(&self.shown).front().copied() else {
-                break;
-            };
-            history.add_sent(task, message).await?;
-            lock(&self.shown).pop_front();
-        }
-        loop {
             let Some((id, since)) = lock(&self.pending_cancellations)
                 .iter()
                 .next()
@@ -1068,21 +1125,29 @@ impl Service {
         let running: Vec<i64> = lock(&self.running).keys().copied().collect();
         for (id, ago) in history.waiting(&running).await? {
             if let Some(task) = lock(&self.running).get(&id) {
-                let mut stop_at = lock(&task.stop_at);
-                if stop_at.is_none() {
-                    *stop_at = Some(EventTime::from_ago(ago));
+                let mut state = lock(&task.state);
+                if state.stop_at.is_none() {
+                    state.stop_at = Some(EventTime::from_ago(ago));
                 }
+                drop(state);
                 task.stop.notify_one();
             }
         }
 
         let folder = self.setup.home.display().to_string();
-        history.start_due(&folder, &self.setup.model).await?;
-        if let Err(error) = history.plan_daily(self.daily.as_deref()).await {
-            if is_database_down(&error) {
-                return Err(error);
+        let started_due = history.start_due(&folder, &self.setup.model).await?;
+        let due_for_daily_plan = just_connected
+            || started_due > 0
+            || last_daily_plan.is_none_or(|t| t.elapsed() >= DAILY_PLAN_INTERVAL);
+        if due_for_daily_plan {
+            match history.plan_daily(self.daily.as_deref()).await {
+                Ok(()) => *last_daily_plan = Some(Instant::now()),
+                Err(error) if is_database_down(&error) => return Err(error),
+                Err(error) => {
+                    *last_daily_plan = Some(Instant::now());
+                    eprintln!("daily look: {error:#}");
+                }
             }
-            eprintln!("daily look: {error:#}");
         }
         // The tasks of the user come first.
         let ready = history.ready_tasks().await?;
@@ -1096,17 +1161,13 @@ impl Service {
                 continue; // Its turn comes, and the user need not know.
             }
             if lock(&self.running).len() < MAX_TASKS {
-                let started = Arc::new(AtomicBool::new(false));
-                let stopping = Arc::new(AtomicBool::new(false));
                 let stop = Arc::new(Notify::new());
-                let stop_at = Arc::new(Mutex::new(None));
+                let state = Arc::new(Mutex::new(StopState::default()));
                 let running = Running {
                     title: task.title.clone(),
                     silent: task.silent,
-                    started: started.clone(),
-                    stopping: stopping.clone(),
                     stop: stop.clone(),
-                    stop_at: stop_at.clone(),
+                    state: state.clone(),
                 };
                 // Register before marking `running` in PostgreSQL so a concurrent
                 // `/stop ID` always hits `stop` instead of racing with startup.
@@ -1116,9 +1177,9 @@ impl Service {
                     id: Some(task.id),
                 };
                 if history.start_ready(task.id).await? {
-                    started.store(true, Ordering::Release);
+                    lock(&state).started = true;
                     guard.disarm();
-                    self.start(task, stop, stop_at, stopping);
+                    self.start(task, stop, state);
                 }
             } else if !waiting.contains(&task.id) {
                 waiting.push(task.id);
@@ -1132,36 +1193,33 @@ impl Service {
         Ok(())
     }
 
-    fn start(
-        self: &Arc<Self>,
-        task: Ready,
-        stop: Arc<Notify>,
-        stop_at: Arc<Mutex<Option<EventTime>>>,
-        stopping: Arc<AtomicBool>,
-    ) {
+    fn start(self: &Arc<Self>, task: Ready, stop: Arc<Notify>, state: Arc<Mutex<StopState>>) {
         let id = task.id;
         let service = self.clone();
         tokio::spawn(async move {
             let worker = service.clone();
+            let worker_state = state.clone();
             // In its own tokio task, so that a crash in one task stops only that one.
-            let work =
-                tokio::spawn(async move { worker.work(&task, &stop, &stop_at, &stopping).await });
+            let work = tokio::spawn(async move { worker.work(&task, &stop, &worker_state).await });
             if let Err(crash) = work.await {
+                let stop_time = {
+                    let mut s = lock(&state);
+                    s.stopping = true;
+                    s.stop_at
+                };
+                stop_commands(id).await;
                 service
                     .pause(id, Some(&format!("{crash}")), EventTime::now())
                     .await;
+                if let Some(at) = stop_time {
+                    service.record_pending_stop(id, at);
+                }
             }
             lock(&service.running).remove(&id);
         });
     }
 
-    async fn work(
-        self: &Arc<Self>,
-        task: &Ready,
-        stop: &Notify,
-        stop_at: &Mutex<Option<EventTime>>,
-        stopping: &AtomicBool,
-    ) {
+    async fn work(self: &Arc<Self>, task: &Ready, stop: &Notify, state: &Mutex<StopState>) {
         let id = task.id;
         let progress = Arc::new(Mutex::new(Progress::default()));
         let started = Instant::now();
@@ -1187,15 +1245,49 @@ impl Service {
         // Capture the stop timestamp inside the future so it is recorded before
         // `select!` drops `self.run` (which may wait up to 5 s for a command ignoring TERM).
         let (result, stopped_at) = tokio::select! {
-            result = self.run(task, &progress) => (Some(result), None),
+            result = self.run(task, &progress) => {
+                let mut s = lock(state);
+                s.stopping = true;
+                (Some(result), s.stop_at)
+            }
             at = async {
                 stop.notified().await;
-                stopping.store(true, Ordering::Release);
-                lock(stop_at).unwrap_or_else(EventTime::now)
+                let mut s = lock(state);
+                s.stopping = true;
+                s.stop_at.unwrap_or_else(EventTime::now)
             } => (None, Some(at)),
         };
+        let finish_stop = async |mut stop_time: EventTime, finish_progress: &mut FinishProgress| {
+            self.record_pending_stop(id, stop_time);
+            stop_commands(id).await;
+            finish_progress.finish("Stopped");
+            self.tell_for(id, format!("Task {id} is stopped."));
+            loop {
+                self.pause(id, None, stop_time).await;
+                self.clear_pending_stop(id, stop_time);
+                let latest = lock(state).stop_at;
+                if let Some(newer) = latest
+                    && newer != stop_time
+                    && stop_time.is_at_or_before(&newer)
+                {
+                    stop_time = newer;
+                    self.record_pending_stop(id, stop_time);
+                    stop_commands(id).await;
+                    continue;
+                }
+                break;
+            }
+        };
         match result {
-            Some(Ok(())) => finish_progress.finish("Done"),
+            Some(Ok(())) => {
+                if let Some(at) = stopped_at {
+                    // A `/stop` raced right as the task finished: kill any background
+                    // commands and persist the stop so pre-stop unread messages stay cancelled.
+                    stop_commands(id).await;
+                    self.record_pending_stop(id, at);
+                }
+                finish_progress.finish("Done");
+            }
             Some(Err(error)) if error.chain().any(|c| c.is::<AlreadyRunning>()) => {
                 // Another process (such as `zosima run --continue`) grabbed the
                 // advisory lock first. Exit quietly without pausing or killing it.
@@ -1208,39 +1300,35 @@ impl Service {
                 if let Ok(history) = self.setup.history().await {
                     let _ = history.stop_helpers(id).await;
                 }
+                if let Some(at) = stopped_at {
+                    self.record_pending_stop(id, at);
+                }
                 self.tell_for(id, format!("Task {id} is stopped."));
             }
             Some(Err(error)) if is_database_down(&error) => {
-                eprintln!("task {id} pauses: {error:#}");
-                finish_progress.finish("Paused");
+                if let Some(at) = stopped_at {
+                    finish_stop(at, &mut finish_progress).await;
+                } else {
+                    eprintln!("task {id} pauses: {error:#}");
+                    finish_progress.finish("Paused");
+                }
             }
             Some(Err(error)) => {
                 eprintln!("task {id}: {error:#}");
+                stop_commands(id).await;
                 finish_progress.finish("Stopped by a problem");
                 self.pause(id, Some(&format!("{error:#}")), EventTime::now())
                     .await;
+                if let Some(at) = stopped_at {
+                    self.record_pending_stop(id, at);
+                }
             }
             None => {
-                let mut stop_time = stopped_at.unwrap_or_else(EventTime::now);
-                self.record_pending_stop(id, stop_time);
-                stop_commands(id).await;
-                finish_progress.finish("Stopped");
-                self.tell_for(id, format!("Task {id} is stopped."));
-                loop {
-                    self.pause(id, None, stop_time).await;
-                    self.clear_pending_stop(id, stop_time);
-                    let latest = *lock(stop_at);
-                    if let Some(newer) = latest
-                        && newer != stop_time
-                        && stop_time.is_at_or_before(&newer)
-                    {
-                        stop_time = newer;
-                        self.record_pending_stop(id, stop_time);
-                        stop_commands(id).await;
-                        continue;
-                    }
-                    break;
-                }
+                finish_stop(
+                    stopped_at.unwrap_or_else(EventTime::now),
+                    &mut finish_progress,
+                )
+                .await;
             }
         }
     }
@@ -1410,9 +1498,15 @@ impl Service {
         let mut failures = 0;
         let mut deferred: BTreeMap<i64, (u32, Instant)> = BTreeMap::new();
         let mut partial_sent: BTreeMap<i64, (usize, i64)> = BTreeMap::new();
+        let mut pending_acks: BTreeMap<i64, PendingSendAck> = BTreeMap::new();
         loop {
             match self
-                .send_once(&mut history, &mut deferred, &mut partial_sent)
+                .send_once(
+                    &mut history,
+                    &mut deferred,
+                    &mut partial_sent,
+                    &mut pending_acks,
+                )
                 .await
             {
                 Ok(()) => failures = 0,
@@ -1441,6 +1535,7 @@ impl Service {
         history: &mut Option<History>,
         deferred: &mut BTreeMap<i64, (u32, Instant)>,
         partial_sent: &mut BTreeMap<i64, (usize, i64)>,
+        pending_acks: &mut BTreeMap<i64, PendingSendAck>,
     ) -> Result<()> {
         if history.is_none() {
             *history = Some(self.setup.history().await?);
@@ -1451,8 +1546,39 @@ impl Service {
         let messages = history.unsent().await?;
         deferred.retain(|id, _| messages.iter().any(|m| m.id == *id));
         partial_sent.retain(|id, _| messages.iter().any(|m| m.id == *id));
+        pending_acks.retain(|id, _| messages.iter().any(|m| m.id == *id));
         let now = Instant::now();
         for mut message in messages {
+            // Replay any DB ack whose Telegram delivery already succeeded before a
+            // PostgreSQL blip, so files and messages are never delivered twice.
+            if let Some(ack) = pending_acks.get(&message.id).cloned() {
+                match ack {
+                    PendingSendAck::FileOnly(number) => {
+                        history.sent(message.id, Ok(number)).await?;
+                        pending_acks.remove(&message.id);
+                        deferred.remove(&message.id);
+                        partial_sent.remove(&message.id);
+                        continue;
+                    }
+                    PendingSendAck::FileWithText(number) => {
+                        if message.file.is_some() {
+                            history.file_sent(message.id, message.task, number).await?;
+                            message.file = None;
+                        }
+                        pending_acks.remove(&message.id);
+                        deferred.remove(&message.id);
+                    }
+                    PendingSendAck::Text(numbers) => {
+                        history
+                            .sent_many(message.id, message.task, &numbers)
+                            .await?;
+                        pending_acks.remove(&message.id);
+                        deferred.remove(&message.id);
+                        partial_sent.remove(&message.id);
+                        continue;
+                    }
+                }
+            }
             if let Some((_, retry_at)) = deferred.get(&message.id)
                 && *retry_at > now
             {
@@ -1461,14 +1587,18 @@ impl Service {
             if let Some(file) = message.file.clone() {
                 match self.telegram.send_file(Path::new(&file)).await {
                     Ok(number) if message.text.trim().is_empty() => {
+                        pending_acks.insert(message.id, PendingSendAck::FileOnly(number));
                         history.sent(message.id, Ok(number)).await?;
+                        pending_acks.remove(&message.id);
                         deferred.remove(&message.id);
                         partial_sent.remove(&message.id);
                         continue;
                     }
                     // Save the sent file before sending the text so a retry does not upload it twice.
                     Ok(number) => {
+                        pending_acks.insert(message.id, PendingSendAck::FileWithText(number));
                         history.file_sent(message.id, message.task, number).await?;
+                        pending_acks.remove(&message.id);
                         deferred.remove(&message.id);
                     }
                     Err(error) => {
@@ -1520,15 +1650,18 @@ impl Service {
                 .await;
             match error {
                 None => {
-                    if !numbers.is_empty() {
-                        history
-                            .sent_many(message.id, message.task, &numbers)
-                            .await?;
+                    let delivered = if !numbers.is_empty() {
+                        numbers
                     } else if skip > 0 {
-                        history.sent(message.id, Ok(prev_last)).await?;
+                        vec![prev_last]
                     } else {
                         bail!("nothing was sent");
-                    }
+                    };
+                    pending_acks.insert(message.id, PendingSendAck::Text(delivered.clone()));
+                    history
+                        .sent_many(message.id, message.task, &delivered)
+                        .await?;
+                    pending_acks.remove(&message.id);
                     deferred.remove(&message.id);
                     partial_sent.remove(&message.id);
                 }
@@ -1536,6 +1669,8 @@ impl Service {
                     if !numbers.is_empty() {
                         let last = *numbers.last().unwrap();
                         partial_sent.insert(message.id, (skip + numbers.len(), last));
+                        // Reset consecutive failure count since delivery made forward progress.
+                        deferred.remove(&message.id);
                         if let Some(task) = message.task {
                             for number in numbers {
                                 if history.add_sent(task, number).await.is_err() {
@@ -1645,7 +1780,7 @@ impl Service {
         active.extend(lock(&self.running).keys().copied());
         let state_dir = self.setup.home.join(".local/state/zosima");
         let removed = tokio::task::spawn_blocking(move || {
-            cleanup_state_dir(&state_dir, STATE_MAX_AGE, &active)
+            cleanup_state_dir(&state_dir, STATE_MAX_AGE, RECEIVED_MAX_AGE, &active)
         })
         .await
         .unwrap_or(0);
@@ -1753,6 +1888,13 @@ fn record_seen_update(
     SeenUpdate::New { saved }
 }
 
+#[derive(Clone)]
+enum PendingSendAck {
+    FileOnly(i64),
+    FileWithText(i64),
+    Text(Vec<i64>),
+}
+
 enum SendAction {
     RetryNow,
     Defer { stop_batch: bool },
@@ -1770,14 +1912,8 @@ fn load_pending_stops(home: &Path) -> BTreeMap<i64, EventTime> {
     map.into_iter()
         .filter_map(|(k, secs)| {
             let id = k.parse::<i64>().ok()?;
-            let secs = if secs.is_finite() && secs >= 0.0 {
-                secs
-            } else {
-                0.0
-            };
-            let wall = UNIX_EPOCH
-                .checked_add(Duration::from_secs_f64(secs))
-                .unwrap_or(UNIX_EPOCH);
+            let dur = Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO);
+            let wall = UNIX_EPOCH.checked_add(dur).unwrap_or(UNIX_EPOCH);
             Some((id, EventTime::Wall(wall)))
         })
         .collect()
@@ -1995,10 +2131,17 @@ impl Progress {
 /// Removes expired command logs, sandbox directories, and received Telegram
 /// attachments from `state_dir`. Only touches known transient artifacts, never
 /// follows symlinks, and never deletes files belonging to `active_tasks`.
-fn cleanup_state_dir(state_dir: &Path, max_age: Duration, active_tasks: &HashSet<i64>) -> u64 {
-    let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
+fn cleanup_state_dir(
+    state_dir: &Path,
+    max_age: Duration,
+    received_max_age: Duration,
+    active_tasks: &HashSet<i64>,
+) -> u64 {
+    let now = SystemTime::now();
+    let Some(cutoff) = now.checked_sub(max_age) else {
         return 0;
     };
+    let received_cutoff = now.checked_sub(received_max_age);
     let mut removed = 0u64;
     if let Ok(entries) = std::fs::read_dir(state_dir) {
         for entry in entries.flatten() {
@@ -2038,7 +2181,9 @@ fn cleanup_state_dir(state_dir: &Path, max_age: Duration, active_tasks: &HashSet
         }
     }
     let received = state_dir.join("received");
-    if let Ok(entries) = std::fs::read_dir(&received) {
+    if let Some(received_cutoff) = received_cutoff
+        && let Ok(entries) = std::fs::read_dir(&received)
+    {
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else {
                 continue;
@@ -2048,7 +2193,7 @@ fn cleanup_state_dir(state_dir: &Path, max_age: Duration, active_tasks: &HashSet
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
-                    .is_some_and(|mtime| mtime < cutoff)
+                    .is_some_and(|mtime| mtime < received_cutoff)
                 && std::fs::remove_file(entry.path()).is_ok()
             {
                 removed += 1;
@@ -2142,13 +2287,19 @@ mod tests {
             .as_secs_f64();
         std::fs::write(
             state.join("pending-stops.json"),
-            format!(r#"{{"7": {}, "bad": 1.0}}"#, now - 5.0),
+            format!(
+                r#"{{"7": {}, "8": 1e300, "9": -5.0, "bad": 1.0}}"#,
+                now - 5.0
+            ),
         )
         .unwrap();
         let stops = load_pending_stops(dir.path());
-        assert_eq!(stops.len(), 1);
+        assert_eq!(stops.len(), 3);
         let elapsed = stops[&7].elapsed();
         assert!(elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(30));
+        // Overflowing and negative floats fall back cleanly to UNIX_EPOCH without panicking.
+        assert_eq!(stops[&8], EventTime::Wall(UNIX_EPOCH));
+        assert_eq!(stops[&9], EventTime::Wall(UNIX_EPOCH));
     }
 
     #[test]
@@ -2217,21 +2368,36 @@ mod tests {
         touch_old(&active_resolv);
         touch_old(&active_sandbox);
 
-        // Received attachments: old removed, fresh kept.
+        // Received attachments use their own longer retention (30d vs 14d for logs).
         let received = state.join("received");
         std::fs::create_dir(&received).unwrap();
-        let old_file = received.join("1-old.jpg");
-        std::fs::write(&old_file, "img").unwrap();
-        touch_old(&old_file);
-        let fresh_file = received.join("2-new.jpg");
+        let very_old_file = received.join("1-old.jpg");
+        std::fs::write(&very_old_file, "img").unwrap();
+        std::fs::File::open(&very_old_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(35 * 86_400))
+            .unwrap();
+        let mid_age_file = received.join("2-mid.jpg");
+        std::fs::write(&mid_age_file, "img").unwrap();
+        std::fs::File::open(&mid_age_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(20 * 86_400))
+            .unwrap();
+        let fresh_file = received.join("3-new.jpg");
         std::fs::write(&fresh_file, "img").unwrap();
 
         let active = HashSet::from([73]);
-        let removed = cleanup_state_dir(state, Duration::from_secs(14 * 86_400), &active);
+        let removed = cleanup_state_dir(
+            state,
+            Duration::from_secs(14 * 86_400),
+            Duration::from_secs(30 * 86_400),
+            &active,
+        );
         assert_eq!(removed, 3);
         assert!(!old_log.exists());
         assert!(!old_sandbox.exists());
-        assert!(!old_file.exists());
+        assert!(!very_old_file.exists());
+        assert!(mid_age_file.exists());
         assert!(active_log.exists());
         assert!(fresh_log.exists());
         assert!(guard.exists());
@@ -2380,5 +2546,128 @@ mod tests {
             record_seen_update(&primary, Some(&fallback), "last-stop", 117),
             SeenUpdate::Duplicate
         );
+    }
+
+    #[test]
+    fn record_seen_update_uses_fallback_and_reports_unsaved_when_both_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where a directory is expected makes `create_dir_all` fail reliably
+        // (even if tests ever run as root, where chmod 0500 would still allow writes).
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let bad_primary = blocker.join("last-rollback");
+        let good_fallback = dir.path().join("runtime-last-rollback");
+
+        // Primary fails -> fallback succeeds (`saved: true`) and deduplicates next call.
+        assert_eq!(
+            record_seen_update(&bad_primary, Some(&good_fallback), "last-rollback", 500),
+            SeenUpdate::New { saved: true }
+        );
+        assert_eq!(
+            record_seen_update(&bad_primary, Some(&good_fallback), "last-rollback", 500),
+            SeenUpdate::Duplicate
+        );
+
+        // Both fail -> reports `saved: false` so `/rollback` knows to confirm on Telegram.
+        let bad_fallback = blocker.join("fallback-rollback");
+        assert_eq!(
+            record_seen_update(&bad_primary, Some(&bad_fallback), "last-rollback", 501),
+            SeenUpdate::New { saved: false }
+        );
+    }
+
+    #[tokio::test]
+    async fn say_resumes_multipart_without_duplicating_earlier_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let texts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let texts_server = texts.clone();
+        let server = tokio::spawn(async move {
+            // Call 1: chunk 1 -> 200 OK (id 101).
+            // Call 2: chunk 2 -> 429 retry_after=1 (triggers send_parts retry on chunk 2).
+            // Call 3: chunk 2 -> 200 OK (id 102).
+            // Wait: to test Service::say() retry itself, return 429 retry_after=20 on call 2
+            // (too long for send_parts's 15s cap? No, that would sleep 20s in say()).
+            // Instead return 4x 500 on chunk 2 so send_parts gives up after 3 internal retries
+            // and returns (vec![101], Some(500)) to Service::say(), which retries ONLY chunk 2!
+            for attempt in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str)
+                    && let Some(t) = v["text"].as_str()
+                {
+                    texts_server.lock().unwrap().push(t.to_string());
+                }
+                let resp = if attempt == 0 {
+                    let body = r#"{"ok":true,"result":{"message_id":101}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if attempt < 5 {
+                    let body = r#"{"ok":false,"description":"temporary error"}"#;
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"ok":true,"result":{"message_id":102}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join(".config/zosima");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("telegram-token"), "T\n").unwrap();
+        std::fs::write(cfg.join("telegram-user"), "1\n").unwrap();
+        let telegram = Telegram::open(&format!("http://{addr}"), &cfg).unwrap();
+        let (downloads, _incoming) = mpsc::unbounded_channel();
+        let service = Service {
+            setup: Setup {
+                home: dir.path().to_path_buf(),
+                model: "m".into(),
+                gateway: "http://127.0.0.1:1".into(),
+                database: String::new(),
+                max_context: zosima::agent::ContextLimits::parse("100000").unwrap(),
+            },
+            telegram,
+            running: Mutex::default(),
+            pending: Mutex::default(),
+            downloads,
+            inbox: Mutex::default(),
+            shown: Mutex::default(),
+            pending_stops: Mutex::default(),
+            pending_cancellations: Mutex::default(),
+            recent_stops: Mutex::default(),
+            last_idle_stop: Mutex::default(),
+            saved: Notify::new(),
+            inbox_ready: Notify::new(),
+            started_at: SystemTime::now(),
+            daily: None,
+            works: Mutex::default(),
+        };
+
+        let text = format!("{}\n{}", "a".repeat(3500), "b".repeat(1000));
+        let sent = service.say(&text).await;
+        assert_eq!(sent, vec![101, 102]);
+        server.await.unwrap();
+
+        let recorded = texts.lock().unwrap();
+        let first_chunk_count = recorded.iter().filter(|t| t.starts_with("aaa")).count();
+        assert_eq!(first_chunk_count, 1, "chunk 1 must never be duplicated");
+        let second_chunk_count = recorded.iter().filter(|t| t.starts_with("bbb")).count();
+        assert_eq!(second_chunk_count, 5);
     }
 }

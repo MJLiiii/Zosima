@@ -57,7 +57,8 @@ sudo restic-ms02 restore latest --target /srv/restore --include /home/mjli/Proje
 
 The database dump is in the backup at `/var/backup/postgresql/all.sql`.
 
-Nothing tells you yet when a backup fails. Zosima will do this on Telegram. Until then:
+Zosima's daily look checks the backup services and sends a Telegram message when one fails. You can
+also check them yourself:
 
 ```bash
 systemctl status restic-backups-ms02 postgresqlBackup

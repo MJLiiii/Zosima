@@ -807,9 +807,11 @@ impl History {
     ) -> Result<(ReceiveOutcome, bool)> {
         let text = clean(message.text.trim());
         let only_new = message.new && text.is_empty();
-        let ago = message
-            .received_at
-            .map_or(0.0, |at| at.elapsed().as_secs_f64());
+        let ago = || {
+            message
+                .received_at
+                .map_or(0.0, |at| at.elapsed().as_secs_f64())
+        };
         let change = self.db.transaction().await?;
         // Telegram sends a message again when we stopped before we confirmed it.
         // The number alone is not enough: another bot starts again at 1.
@@ -827,11 +829,12 @@ impl History {
             return Ok((ReceiveOutcome::Duplicate, false));
         }
         if only_new {
+            let secs = ago();
             change
                 .execute(
                     "insert into messages (from_user, text, telegram_id, done, created_at)
                      values (true, '/new', $1, true, now() - make_interval(secs => $2))",
-                    &[&message.telegram_id, &ago],
+                    &[&message.telegram_id, &secs],
                 )
                 .await?;
             change.commit().await?;
@@ -861,14 +864,18 @@ impl History {
                 Some(id) if reply_scoped => format!("reply:{id} {text}"),
                 _ => text,
             };
+            let secs = ago();
             let sql = "insert into messages (from_user, text, telegram_id, done, created_at)
                        values (true, $1, $2, true, now() - make_interval(secs => $3))";
             change
-                .execute(sql, &[&stored, &message.telegram_id, &ago])
+                .execute(sql, &[&stored, &message.telegram_id, &secs])
                 .await?;
             change.commit().await?;
             return Ok((ReceiveOutcome::Saved(task), false));
         }
+        // Compute elapsed age inside the transaction right before the INSERTs so
+        // `now() - make_interval(secs => secs)` matches PostgreSQL's transaction timestamp.
+        let secs = ago();
         let (task, superseded): (i64, bool) = match task {
             Some(id) => (id, superseded_all || superseded_tasks.contains(&id)),
             None => {
@@ -882,7 +889,7 @@ impl History {
                         "insert into tasks (title, folder, model, state, created_at, updated_at)
                          values ($1, $2, $3, $4, now() - make_interval(secs => $5),
                              now() - make_interval(secs => $5)) returning id",
-                        &[&title, &folder, &models, &state, &ago],
+                        &[&title, &folder, &models, &state, &secs],
                     )
                     .await?
                     .get(0);
@@ -893,7 +900,7 @@ impl History {
             .execute(
                 "insert into messages (task_id, from_user, text, telegram_id, done, created_at)
                  values ($1, true, $2, $3, $4, now() - make_interval(secs => $5))",
-                &[&task, &text, &message.telegram_id, &superseded, &ago],
+                &[&task, &text, &message.telegram_id, &superseded, &secs],
             )
             .await?;
         change.commit().await?;
@@ -1057,8 +1064,8 @@ impl History {
         Ok(())
     }
 
-    /// Makes a task of each wake-up whose time has come.
-    pub async fn start_due(&self, folder: &str, models: &str) -> Result<()> {
+    /// Makes a task of each wake-up whose time has come. Returns how many started.
+    pub async fn start_due(&self, folder: &str, models: &str) -> Result<u64> {
         let sql = format!(
             "with due as (
                  select id, text, nextval(pg_get_serial_sequence('tasks', 'id')) as task
@@ -1069,8 +1076,7 @@ impl History {
              )
              update messages m set task_id = due.task from due where m.id = due.id"
         );
-        self.db.execute(&sql, &[&folder, &models]).await?;
-        Ok(())
+        Ok(self.db.execute(&sql, &[&folder, &models]).await?)
     }
 
     /// Which of these tasks another program changed to waiting, to stop them,
@@ -1088,11 +1094,7 @@ impl History {
             .iter()
             .map(|row| {
                 let secs: f64 = row.get(1);
-                let ago = if secs.is_finite() && secs >= 0.0 {
-                    Duration::from_secs_f64(secs)
-                } else {
-                    Duration::ZERO
-                };
+                let ago = Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO);
                 (row.get(0), ago)
             })
             .collect())
@@ -1141,7 +1143,8 @@ impl History {
 
     /// Applies a stop that arrived while PostgreSQL was down. Does not turn an
     /// already-finished task into `waiting` unless it has an unread user message
-    /// from before the stop, and marks pre-stop unread messages `done` atomically.
+    /// from before the stop, marks pre-stop unread messages `done`, and stops
+    /// helpers only when the task itself transitions.
     pub async fn stop_pending(&self, id: i64, ago: Duration) -> Result<()> {
         self.db
             .execute(
@@ -1156,6 +1159,12 @@ impl History {
                          where m.task_id = tasks.id and m.from_user and not m.done
                              and m.created_at <= (select at from stop_time)))
                      returning id
+                 ),
+                 stopped_helpers as (
+                     update tasks h
+                     set state = 'waiting', updated_at = now()
+                     from stopped
+                     where h.parent = stopped.id and h.state = 'running'
                  )
                  update messages m
                  set done = true
@@ -1167,7 +1176,6 @@ impl History {
                 &[&id, &ago.as_secs_f64()],
             )
             .await?;
-        self.stop_helpers(id).await?;
         Ok(())
     }
 

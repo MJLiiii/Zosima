@@ -13,7 +13,9 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
@@ -40,6 +42,9 @@ const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 86_400;
 /// Counts the commands of this process, for their names.
 static COMMANDS: AtomicU32 = AtomicU32::new(0);
+/// Background threads finishing `Group::drop` process-group kills so `wait_for_stops`
+/// can join them before `std::process::exit`.
+static STOP_THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// The most memory that one command may use.
 const MEMORY: &str = "MemoryMax=50%";
 
@@ -267,7 +272,7 @@ impl Tools {
                 "shell" => self.shell(&args).await,
                 "read" | "edit" if self.sandbox.is_some() => self.inside(name, arguments).await,
                 "read" => self.read(&args).await,
-                "edit" => self.edit(&args).map(|text| Output::text(true, text)),
+                "edit" => self.edit(&args).await.map(|text| Output::text(true, text)),
                 other => Err(anyhow::anyhow!("there is no tool named '{other}'")),
             },
             _ => Err(anyhow::anyhow!("the arguments are not a JSON object")),
@@ -579,74 +584,11 @@ impl Tools {
         tokio::task::spawn_blocking(move || read_file(&path, first, timeout)).await?
     }
 
-    fn edit(&self, args: &Value) -> Result<String> {
+    async fn edit(&self, args: &Value) -> Result<String> {
         let path = self.path(args)?;
-        let old = text(args, "old_text")?;
-        let new = text(args, "new_text")?;
-
-        if old.is_empty() {
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder)
-                    .with_context(|| format!("cannot create {}", folder.display()))?;
-            }
-            let mut file = std::fs::File::create_new(&path)
-                .with_context(|| format!("cannot create {}", path.display()))?;
-            if let Err(error) = file.write_all(new.as_bytes()).and_then(|()| file.flush()) {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
-                return Err(error).with_context(|| format!("cannot write {}", path.display()));
-            }
-            return Ok(format!("Created {}", path.display()));
-        }
-
-        // Follow links, so that the file changes and not the link.
-        let real = path
-            .canonicalize()
-            .with_context(|| format!("cannot open {}", path.display()))?;
-        if real.starts_with("/nix/store") {
-            bail!(
-                "{} is made by Nix and cannot be changed here. Change its source, usually in \
-                 ~/Nixdotfiles, and rebuild.",
-                path.display()
-            );
-        }
-        let meta =
-            std::fs::metadata(&real).with_context(|| format!("cannot read {}", path.display()))?;
-        if !meta.is_file() {
-            bail!("{} is not a regular file", path.display());
-        }
-        if meta.permissions().readonly() {
-            bail!("{} is read-only", path.display());
-        }
-        if meta.len() > MAX_EDIT {
-            bail!(
-                "{} is larger than {} MB; edit it with shell instead",
-                path.display(),
-                MAX_EDIT / 1_000_000
-            );
-        }
-        let content = read_text(&real)?;
-        let Some(first) = content.find(old) else {
-            bail!("{}", edit_not_found(&content, old));
-        };
-        let step = old.chars().next().map_or(1, char::len_utf8);
-        if content[first + step..].contains(old) {
-            bail!("{}", edit_multiple_matches(&content, old));
-        }
-        let updated = format!(
-            "{}{new}{}",
-            &content[..first],
-            &content[first + old.len()..]
-        );
-        if meta.nlink() > 1 || meta.uid() != getuid().as_raw() || meta.gid() != getgid().as_raw() {
-            // Preserve hard links and file ownership instead of replacing the inode.
-            std::fs::write(&real, updated.as_bytes())
-                .with_context(|| format!("cannot write {}", real.display()))?;
-        } else {
-            write_atomic(&real, updated.as_bytes(), meta.permissions())
-                .with_context(|| format!("cannot write {}", real.display()))?;
-        }
-        Ok(format!("Changed {}", path.display()))
+        let old = text(args, "old_text")?.to_string();
+        let new = text(args, "new_text")?.to_string();
+        tokio::task::spawn_blocking(move || edit_file(&path, &old, &new)).await?
     }
 
     fn path(&self, args: &Value) -> Result<PathBuf> {
@@ -660,6 +602,94 @@ impl Tools {
             None => self.folder.join(path),
         })
     }
+}
+
+/// Edits a text file on a blocking thread. Opens with `O_NONBLOCK` and validates
+/// metadata on the opened file descriptor so a FIFO cannot hang the edit tool.
+fn edit_file(path: &Path, old: &str, new: &str) -> Result<String> {
+    if old.is_empty() {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)
+                .with_context(|| format!("cannot create {}", folder.display()))?;
+        }
+        let mut file = std::fs::File::create_new(path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        if let Err(error) = file.write_all(new.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(error).with_context(|| format!("cannot write {}", path.display()));
+        }
+        return Ok(format!("Created {}", path.display()));
+    }
+
+    // Follow links, so that the file changes and not the link.
+    let real = path
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    if real.starts_with("/nix/store") {
+        bail!(
+            "{} is made by Nix and cannot be changed here. Change its source, usually in \
+             ~/Nixdotfiles, and rebuild.",
+            path.display()
+        );
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .open(&real)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if meta.permissions().readonly() {
+        bail!("{} is read-only", path.display());
+    }
+    if meta.len() > MAX_EDIT {
+        bail!(
+            "{} is larger than {} MB; edit it with shell instead",
+            path.display(),
+            MAX_EDIT / 1_000_000
+        );
+    }
+    let content = read_text(file, &real)?;
+    let Some(first) = content.find(old) else {
+        bail!("{}", edit_not_found(&content, old));
+    };
+    let step = old.chars().next().map_or(1, char::len_utf8);
+    if content[first + step..].contains(old) {
+        bail!("{}", edit_multiple_matches(&content, old));
+    }
+    let updated = format!(
+        "{}{new}{}",
+        &content[..first],
+        &content[first + old.len()..]
+    );
+    if meta.nlink() > 1 || meta.uid() != getuid().as_raw() || meta.gid() != getgid().as_raw() {
+        // Preserve hard links and file ownership instead of replacing the inode.
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(OFlags::NONBLOCK.bits() as i32)
+            .open(&real)
+            .with_context(|| format!("cannot write {}", real.display()))?;
+        if !out
+            .metadata()
+            .with_context(|| format!("cannot write {}", real.display()))?
+            .is_file()
+        {
+            bail!("{} is not a regular file", path.display());
+        }
+        out.set_len(0)
+            .and_then(|()| out.write_all(updated.as_bytes()))
+            .and_then(|()| out.flush())
+            .with_context(|| format!("cannot write {}", real.display()))?;
+    } else {
+        write_atomic(&real, updated.as_bytes(), meta.permissions())
+            .with_context(|| format!("cannot write {}", real.display()))?;
+    }
+    Ok(format!("Changed {}", path.display()))
 }
 
 /// 1-based line number of `byte_offset` inside `content`.
@@ -824,16 +854,38 @@ impl Drop for Group {
         let _ = kill_process_group(pid, Signal::TERM);
         let stop = move || stop_group(child, pid, grace, unit);
         if tokio::runtime::Handle::try_current().is_ok() {
-            if std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("zosima-stop".into())
                 .spawn(stop)
-                .is_err()
             {
-                let _ = kill_process_group(pid, Signal::KILL);
+                Ok(handle) => {
+                    let mut threads = STOP_THREADS
+                        .lock()
+                        .unwrap_or_else(|broken| broken.into_inner());
+                    threads.retain(|h| !h.is_finished());
+                    threads.push(handle);
+                }
+                Err(_) => {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                }
             }
         } else {
             stop();
         }
+    }
+}
+
+/// Waits for any background `Group::drop` stop threads to finish sending `SIGKILL`,
+/// so an immediate `std::process::exit` cannot leave a TERM-ignoring child alive.
+pub fn wait_for_stops() {
+    let handles: Vec<JoinHandle<()>> = {
+        let mut threads = STOP_THREADS
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner());
+        std::mem::take(&mut *threads)
+    };
+    for handle in handles {
+        let _ = handle.join();
     }
 }
 
@@ -1208,9 +1260,7 @@ fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("'{name}' is missing or not text"))
 }
 
-fn read_text(path: &Path) -> Result<String> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+fn read_text(file: std::fs::File, path: &Path) -> Result<String> {
     let mut bytes = Vec::new();
     file.take(MAX_EDIT + 1)
         .read_to_end(&mut bytes)
@@ -1342,17 +1392,20 @@ fn stop_oversized_logs_with(
     stop: impl Fn(&str),
 ) -> Vec<(String, u64)> {
     let mut stopped = Vec::new();
-    for (path, unit, size) in find_oversized_logs(state_dir, max_bytes, prefix) {
+    let scan_threshold = kept_max.min(max_bytes);
+    for (path, unit, size) in find_oversized_logs(state_dir, scan_threshold, prefix) {
         let scope = format!("{unit}.scope");
         if has_procs(&scope) {
-            stop(&scope);
-            if !has_procs(&scope) {
-                let _ = trim_log(&path, kept_max, keep_edge, keep_edge);
+            if size > max_bytes {
+                stop(&scope);
+                if !has_procs(&scope) {
+                    let _ = trim_log(&path, kept_max, keep_edge, keep_edge);
+                }
+                stopped.push((scope, size));
             }
-            stopped.push((scope, size));
         } else {
             // Reclaim orphaned oversized logs whose scope already exited (for example
-            // after a crash before `shell()` could trim them).
+            // after a crash or a finished background command exceeding `kept_max`).
             let _ = trim_log(&path, kept_max, keep_edge, keep_edge);
         }
     }
@@ -1787,5 +1840,74 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(png)
         );
         assert_eq!(url, expected);
+    }
+
+    #[test]
+    fn stop_oversized_logs_stops_active_over_max_and_trims_dead_between_kept_and_max() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let active_over_max = dir.path().join("zosima-1-100-1.log");
+        let active_mid = dir.path().join("zosima-2-100-2.log");
+        let dead_mid = dir.path().join("zosima-3-100-3.log");
+
+        // kept_max = 200, max_bytes = 500
+        std::fs::write(&active_over_max, vec![b'A'; 700]).unwrap();
+        std::fs::write(&active_mid, vec![b'B'; 350]).unwrap();
+        std::fs::write(&dead_mid, vec![b'C'; 350]).unwrap();
+
+        let running = Mutex::new(HashSet::from([
+            "zosima-1-100-1.scope".to_string(),
+            "zosima-2-100-2.scope".to_string(),
+        ]));
+        let stopped_units = Mutex::new(Vec::<String>::new());
+
+        let stopped = stop_oversized_logs_with(
+            dir.path(),
+            500,
+            "zosima",
+            200,
+            40,
+            |scope| running.lock().unwrap().contains(scope),
+            |scope| {
+                stopped_units.lock().unwrap().push(scope.to_string());
+                running.lock().unwrap().remove(scope);
+            },
+        );
+
+        assert_eq!(stopped, vec![("zosima-1-100-1.scope".to_string(), 700)]);
+        assert_eq!(*stopped_units.lock().unwrap(), vec!["zosima-1-100-1.scope"]);
+
+        // Active log > max_bytes was stopped and trimmed.
+        assert!(std::fs::metadata(&active_over_max).unwrap().len() < 200);
+        // Active log between kept_max and max_bytes was NOT stopped or trimmed.
+        assert_eq!(std::fs::metadata(&active_mid).unwrap().len(), 350);
+        // Dead log between kept_max and max_bytes WAS trimmed.
+        assert!(std::fs::metadata(&dead_mid).unwrap().len() < 200);
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let tools = Tools::new(dir.path().into(), dir.path().join("logs"));
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tools.run(
+                "edit",
+                &json!({"path": "pipe", "old_text": "a", "new_text": "b"}).to_string(),
+            ),
+        )
+        .await
+        .expect("edit hung on FIFO");
+        assert!(!res.ok);
+        assert!(res.text.contains("not a regular file"), "{}", res.text);
     }
 }
