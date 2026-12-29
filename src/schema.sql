@@ -33,6 +33,7 @@ create index if not exists tasks_parent on tasks (parent) where parent is not nu
 alter table steps add column if not exists model text not null default '';
 
 create index if not exists steps_task on steps (task_id, id);
+create index if not exists steps_task_context on steps (task_id, id) where kind = 'context';
 
 -- One row for each model reply.
 create table if not exists usage (
@@ -71,3 +72,7 @@ create index if not exists messages_telegram on messages (telegram_id) where tel
 -- the time when it becomes a task. Until then it has no task.
 alter table messages add column if not exists due_at timestamptz;
 create index if not exists messages_due on messages (due_at) where task_id is null;
+
+-- Added later. True for delivered final answers, false for status/error/send notices,
+-- null for rows written by older versions (treated as answers for compatibility).
+alter table messages add column if not exists is_answer boolean;

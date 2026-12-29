@@ -9,6 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const ATTEMPTS: u32 = 6;
 /// How long to wait when the plan's limit is reached and nobody says until when.
 const UNKNOWN_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Upper bound on server-supplied limit waits so malformed timestamps cannot hang a task.
+const MAX_LIMIT_WAIT: Duration = Duration::from_secs(60 * 60);
+/// Upper bound on server-supplied `Retry-After` waits for temporary failures.
+const MAX_TEMPORARY_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Another model is better than a longer wait.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -109,6 +113,9 @@ impl Gateway {
             let (reason, wait) = match self.attempt(attempt_req).await {
                 Ok(reply) => return Ok(reply),
                 Err(Failure::ContextTooLong(reason)) => return Err(ContextTooLong(reason).into()),
+                Err(Failure::PayloadTooLarge(reason)) => {
+                    return Err(PayloadTooLarge(reason).into());
+                }
                 Err(Failure::BadRequest(reason)) => return Err(BadRequest(reason).into()),
                 Err(Failure::Final(reason)) => bail!("the model request failed: {reason}"),
                 Err(Failure::Limit(_)) if request.replaceable => {
@@ -119,7 +126,10 @@ impl Gateway {
                     let min_wait = self.first_wait * 2u32.pow((limit_hits - 1).min(5));
                     (
                         "the usage limit is reached".to_string(),
-                        reset.unwrap_or(UNKNOWN_LIMIT).max(min_wait),
+                        reset
+                            .unwrap_or(UNKNOWN_LIMIT)
+                            .max(min_wait)
+                            .min(MAX_LIMIT_WAIT),
                     )
                 }
                 Err(Failure::Timeout(reason)) if request.replaceable => bail!("{reason}"),
@@ -136,7 +146,11 @@ impl Gateway {
                         bail!("the model request failed {ATTEMPTS} times: {reason}");
                     }
                     let backoff = self.first_wait * 2u32.pow(failed - 1);
-                    (reason, wait.map_or(backoff, |w| w.max(backoff)))
+                    (
+                        reason,
+                        wait.map_or(backoff, |w| w.max(backoff))
+                            .min(MAX_TEMPORARY_WAIT),
+                    )
                 }
             };
             if request.replaceable && wait > PATIENCE {
@@ -165,13 +179,16 @@ impl Gateway {
 
         let mut items = Vec::new();
         let mut buffer: Vec<u8> = Vec::new();
+        let mut scan_from = 0usize;
         let mut saw_sse = false;
         let mut non_sse: Vec<u8> = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             buffer.extend_from_slice(&chunk);
             // Each event has its JSON on one line that starts with "data:".
-            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+            while let Some(rel) = buffer[scan_from..].iter().position(|b| *b == b'\n') {
+                let end = scan_from + rel;
                 let line: Vec<u8> = buffer.drain(..=end).collect();
+                scan_from = 0;
                 if line.starts_with(b"data:") {
                     saw_sse = true;
                 } else if !saw_sse && non_sse.len() < 16_384 {
@@ -182,6 +199,7 @@ impl Gateway {
                     return done;
                 }
             }
+            scan_from = buffer.len();
         }
         if !buffer.is_empty() {
             if buffer.starts_with(b"data:") {
@@ -259,19 +277,20 @@ fn handle_sse_line(line: &[u8], items: &mut Vec<Value>) -> Option<Result<Reply, 
 }
 
 fn complete(mut items: Vec<Value>, mut response: Value) -> Result<Reply, Failure> {
-    let has_reply = |list: &[Value]| {
-        list.iter().any(|i| {
-            i["type"] == "function_call"
-                || (i["type"] == "message" && !item_text(i).trim().is_empty())
-        })
+    let is_reply_item = |i: &Value| {
+        i["type"] == "function_call" || (i["type"] == "message" && !item_text(i).trim().is_empty())
     };
-    if !has_reply(&items)
-        && let Value::Array(output) = response["output"].take()
-        && has_reply(&output)
+    let reply_count = |list: &[Value]| list.iter().filter(|i| is_reply_item(i)).count();
+    let call_count = |list: &[Value]| list.iter().filter(|i| i["type"] == "function_call").count();
+    if let Value::Array(output) = response["output"].take()
+        && reply_count(&output) > 0
+        && (reply_count(&items) == 0
+            || call_count(&output) > call_count(&items)
+            || reply_count(&output) > reply_count(&items))
     {
         items = output;
     }
-    if !has_reply(&items) {
+    if reply_count(&items) == 0 {
         return Err(Failure::Temporary("the reply was empty".into(), None));
     }
     for item in &mut items {
@@ -310,6 +329,22 @@ pub fn is_context_too_long(error: &anyhow::Error) -> bool {
 }
 
 #[derive(Debug)]
+struct PayloadTooLarge(String);
+
+impl std::fmt::Display for PayloadTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the model request failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for PayloadTooLarge {}
+
+/// True when the gateway rejected the HTTP body as too large (HTTP 413).
+pub fn is_payload_too_large(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<PayloadTooLarge>())
+}
+
+#[derive(Debug)]
 struct BadRequest(String);
 
 impl std::fmt::Display for BadRequest {
@@ -326,6 +361,7 @@ pub fn is_bad_request(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<BadRequest>())
 }
 
+#[derive(Debug)]
 enum Failure {
     /// The same request may work a little later.
     Temporary(String, Option<Duration>),
@@ -335,6 +371,8 @@ enum Failure {
     Limit(Option<Duration>),
     /// The conversation exceeded the model's context limit.
     ContextTooLong(String),
+    /// The HTTP request body exceeded the gateway's payload limit (HTTP 413).
+    PayloadTooLarge(String),
     /// The provider rejected the request structure (HTTP 400 or invalid_request_error).
     BadRequest(String),
     Final(String),
@@ -355,7 +393,7 @@ impl From<reqwest::Error> for Failure {
 }
 
 fn is_context_limit(is: impl Fn(&str) -> bool, status: Option<u16>, message: &str) -> bool {
-    if is("context_length_exceeded") || status == Some(413) {
+    if is("context_length_exceeded") {
         return true;
     }
     if !matches!(status, None | Some(400)) {
@@ -395,7 +433,11 @@ impl Failure {
                 .as_secs();
             let reset = seconds("resets_in_seconds")
                 .or(seconds("reset_seconds"))
-                .or(seconds("resets_at").map(|at| at.saturating_sub(now)));
+                .or(seconds("resets_at").map(|at| {
+                    // Some providers report Unix timestamps in milliseconds.
+                    let at_secs = if at > 10_000_000_000 { at / 1000 } else { at };
+                    at_secs.saturating_sub(now)
+                }));
             // One second more, so that we are not just too early.
             return Self::Limit(
                 reset
@@ -415,6 +457,9 @@ impl Failure {
         if let Some(status) = status {
             reason = format!("{status} {reason}");
         }
+        if status == Some(413) {
+            return Self::PayloadTooLarge(reason);
+        }
         if is_context_limit(is, status, message) {
             return Self::ContextTooLong(reason);
         }
@@ -431,10 +476,19 @@ impl Failure {
         if (retryable_status || retryable_error) && !non_compat_fatal {
             return Self::Temporary(reason, wait);
         }
-        if (status == Some(400) || is("invalid_request_error")) && !non_compat_fatal {
+        let bad_request_code = is("invalid_request_error")
+            || ["type", "code"].iter().any(|k| {
+                let v = field(k);
+                v != "invalid_prompt"
+                    && (v.starts_with("invalid_") || v.starts_with("unsupported_"))
+            });
+        if (status == Some(400) || bad_request_code) && !non_compat_fatal {
             return Self::BadRequest(reason);
         }
-        let fatal_sse = is("invalid_prompt") || non_compat_fatal;
+        let fatal_sse = is("invalid_prompt")
+            || is("content_policy_violation")
+            || is("policy_violation")
+            || non_compat_fatal;
         if status.is_none() && !fatal_sse {
             Self::Temporary(reason, wait)
         } else {
@@ -567,5 +621,67 @@ mod tests {
             None,
         );
         assert!(matches!(quota_429, Failure::Final(_)));
+    }
+
+    #[test]
+    fn from_answer_normalizes_millisecond_resets_at_and_classifies_sse_and_413() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ms_reset = (now + 120) * 1000;
+        let body = format!(r#"{{"error":{{"code":"model_cooldown","resets_at":{ms_reset}}}}}"#);
+        let limit = Failure::from_answer(Some(429), &body, None);
+        assert!(
+            matches!(limit, Failure::Limit(Some(d)) if d >= Duration::from_secs(110) && d <= Duration::from_secs(130)),
+            "expected ~121s wait from ms resets_at"
+        );
+
+        let too_large = Failure::from_answer(Some(413), "payload too large", None);
+        assert!(matches!(too_large, Failure::PayloadTooLarge(_)));
+
+        let sse_invalid_image = Failure::from_answer(
+            None,
+            r#"{"type":"response.failed","response":{"error":{"code":"invalid_image","message":"bad image"}}}"#,
+            None,
+        );
+        assert!(matches!(sse_invalid_image, Failure::BadRequest(_)));
+
+        let sse_unsupported = Failure::from_answer(
+            None,
+            r#"{"error":{"code":"unsupported_file","message":"pdf not supported"}}"#,
+            None,
+        );
+        assert!(matches!(sse_unsupported, Failure::BadRequest(_)));
+
+        let sse_policy = Failure::from_answer(
+            None,
+            r#"{"error":{"code":"content_policy_violation","message":"blocked"}}"#,
+            None,
+        );
+        assert!(matches!(sse_policy, Failure::Final(_)));
+    }
+
+    #[test]
+    fn complete_recovers_missing_function_call_from_response_output() {
+        let msg = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "checking"}]
+        });
+        let call = json!({
+            "type": "function_call",
+            "call_id": "c1",
+            "name": "shell",
+            "arguments": "{\"command\":\"ls\"}"
+        });
+        let response = json!({
+            "output": [msg.clone(), call.clone()],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let reply = complete(vec![msg], response).unwrap();
+        assert_eq!(reply.items.len(), 2);
+        assert_eq!(reply.items[1]["type"], "function_call");
+        assert_eq!(reply.items[1]["call_id"], "c1");
     }
 }

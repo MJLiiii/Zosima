@@ -1244,7 +1244,7 @@ async fn stuck_message_does_not_block_later_messages() {
     // The temporarily-502 upload is not dropped: once 502 clears, it is delivered.
     let start = Instant::now();
     loop {
-        if history.was_sent(flaky_id).await.unwrap() {
+        if history.was_sent(flaky_id).await.unwrap() == zosima::history::Delivery::Sent {
             break;
         }
         assert!(

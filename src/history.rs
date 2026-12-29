@@ -184,6 +184,17 @@ pub struct Wake {
     pub text: String,
 }
 
+/// Delivery status of a message queued via `History::send`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// Still queued (or text fallback still pending after a refused file).
+    Pending,
+    /// Delivered completely.
+    Sent,
+    /// Accompanying text was delivered, but the attached file was refused.
+    TextOnly(String),
+}
+
 /// A message that waits to be sent to the user.
 pub struct Unsent {
     pub id: i64,
@@ -510,11 +521,35 @@ impl History {
         Ok(self.db.query_one(sql, &[&task]).await?.get(0))
     }
 
-    /// Returns when they are no longer `old`.
+    /// Returns when they are no longer `old`. If PostgreSQL restarts while a
+    /// request is in flight, opens a read-only observer connection so `/model`
+    /// still interrupts waits without touching the main advisory-locked session.
     pub async fn models_changed(&self, task: &Task, old: &str) {
+        let mut observer: Option<Client> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if self.models(task).await.is_ok_and(|now| now != old) {
+            let current = if !self.db.is_closed() {
+                self.models(task).await.ok()
+            } else {
+                if observer.as_ref().is_none_or(Client::is_closed) {
+                    observer = match tokio_postgres::connect(&self.address, NoTls).await {
+                        Ok((client, connection)) => {
+                            tokio::spawn(connection);
+                            Some(client)
+                        }
+                        Err(_) => None,
+                    };
+                }
+                match observer.as_ref() {
+                    Some(client) => client
+                        .query_one("select model from tasks where id = $1", &[&task.id])
+                        .await
+                        .ok()
+                        .map(|row| row.get::<_, String>(0)),
+                    None => None,
+                }
+            };
+            if current.is_some_and(|now| now != old) {
                 return;
             }
         }
@@ -593,8 +628,8 @@ impl History {
                 );
                 change
                     .execute(
-                        "insert into messages (task_id, from_user, text)
-                         select $1, false, $2 where exists (
+                        "insert into messages (task_id, from_user, text, is_answer)
+                         select $1, false, $2, true where exists (
                              select 1 from messages where task_id = $1 and from_user and done
                                  and due_at is null)",
                         &[&task.id, &clean(&text)],
@@ -604,8 +639,8 @@ impl History {
                 let text = format!("{answer}\n\n[task {} · {}]", task.id, first(&models));
                 change
                     .execute(
-                        "insert into messages (task_id, from_user, text)
-                         values ($1, false, $2)",
+                        "insert into messages (task_id, from_user, text, is_answer)
+                         values ($1, false, $2, true)",
                         &[&task.id, &clean(&text)],
                     )
                     .await?;
@@ -614,8 +649,8 @@ impl History {
                 // `has_undelivered_answer` does not mistake them for a crashed Telegram run.
                 change
                     .execute(
-                        "insert into messages (task_id, from_user, text, done)
-                         select $1, false, $2, true where exists (
+                        "insert into messages (task_id, from_user, text, done, is_answer)
+                         select $1, false, $2, true, true where exists (
                              select 1 from messages where task_id = $1 and from_user
                                  and due_at is null)",
                         &[&task.id, &clean(answer)],
@@ -667,6 +702,7 @@ impl History {
                      and not exists (
                          select 1 from messages m
                          where m.task_id = $1 and not m.from_user and m.text <> ''
+                             and coalesce(m.is_answer, true)
                              and m.created_at >= r.created_at
                      )
                  )",
@@ -765,7 +801,8 @@ impl History {
         let known = change
             .query_opt(
                 "select 1 from messages where telegram_id = $1 and from_user
-                     and (text = $2 or text like 'reply:% ' || $2)
+                     and (text = $2 or (starts_with(text, 'reply:') and strpos(text, ' ') > 0
+                         and substr(text, strpos(text, ' ') + 1) = $2))
                      and created_at > now() - interval '2 days' limit 1",
                 &[&message.telegram_id, &dedup_text],
             )
@@ -1153,32 +1190,85 @@ impl History {
     }
 
     /// Stops a task that is not currently tracked by the service: either running
-    /// in another process (`zosima run`), queued for a free slot, or idle. Always
-    /// signals any running helpers of the task to stop.
+    /// in another process (`zosima run`), queued for a free slot, or idle. Runs
+    /// atomically in one statement so delayed stops older than a newer message do
+    /// not falsely cancel or misreport queued work, and stops helpers only when
+    /// the task itself transitions out of running/queued.
     pub async fn stop_task(&self, id: i64, ago: Duration) -> Result<StopOutcome> {
+        let locked = is_locked("t");
         let sql = format!(
-            "select t.state, {} from tasks t where t.id = $1",
-            is_locked("t")
+            "with stop_time as (
+                 select now() - make_interval(secs => $2) as at
+             ),
+             target as (
+                 select t.id, t.state, {locked} as locked, t.parent is null as is_root,
+                     exists (
+                         select 1 from messages m
+                         where m.task_id = t.id and m.from_user
+                     ) as has_user_msg,
+                     exists (
+                         select 1 from messages m
+                         where m.task_id = t.id and m.from_user and not m.done
+                             and (t.state = 'finished' or m.created_at > t.updated_at)
+                             and m.created_at <= (select at from stop_time)
+                     ) as has_pre_stop_unread
+                 from tasks t
+                 where t.id = $1
+                 for update
+             ),
+             should_stop as (
+                 select id, state, locked, is_root, has_user_msg
+                 from target
+                 where state = 'running' or has_pre_stop_unread
+             ),
+             stopped_task as (
+                 update tasks t
+                 set state = 'waiting', updated_at = (select at from stop_time)
+                 from should_stop s
+                 where t.id = s.id
+                 returning t.id
+             ),
+             cancelled_msgs as (
+                 update messages m
+                 set done = true
+                 from stopped_task st, stop_time
+                 where m.task_id = st.id
+                     and m.from_user
+                     and not m.done
+                     and m.created_at <= stop_time.at
+                 returning m.id
+             ),
+             stopped_helpers as (
+                 update tasks h
+                 set state = 'waiting', updated_at = now()
+                 from should_stop s
+                 where h.parent = s.id and h.state = 'running'
+                 returning h.id
+             )
+             select s.state, s.locked, s.is_root, s.has_user_msg,
+                 exists (select 1 from cancelled_msgs) as cancelled,
+                 (select count(*) from stopped_helpers) as helpers_stopped
+             from should_stop s"
         );
-        let Some(row) = self.db.query_opt(&sql, &[&id]).await? else {
+        let Some(row) = self.db.query_opt(&sql, &[&id, &ago.as_secs_f64()]).await? else {
             return Ok(StopOutcome::Idle);
         };
         let state: String = row.get(0);
         let locked: bool = row.get(1);
-        self.stop_helpers(id).await?;
-        if state == "running" && locked {
-            self.mark_stopped(id, ago).await?;
-            return Ok(StopOutcome::Running);
-        }
-        if self.ready_tasks().await?.iter().any(|t| t.id == id) {
-            self.mark_stopped(id, ago).await?;
-            return Ok(StopOutcome::Queued);
-        }
+        let is_root: bool = row.get(2);
+        let has_user_msg: bool = row.get(3);
+        let cancelled: bool = row.get(4);
         if state == "running" {
-            self.mark_stopped(id, ago).await?;
-            return Ok(StopOutcome::Running);
+            if !locked && is_root && has_user_msg {
+                Ok(StopOutcome::Queued)
+            } else {
+                Ok(StopOutcome::Running)
+            }
+        } else if cancelled {
+            Ok(StopOutcome::Queued)
+        } else {
+            Ok(StopOutcome::Idle)
         }
-        Ok(StopOutcome::Idle)
     }
 
     /// Leaves a message or file for the user. The service sends it. A plain answer
@@ -1187,10 +1277,10 @@ impl History {
         let row = self
             .db
             .query_one(
-                "insert into messages (task_id, from_user, text, file)
+                "insert into messages (task_id, from_user, text, file, is_answer)
                  select $1, false, $2 || case when count(*) > 0 and count(*) = count(due_at)
                      then E'\\n\\n[To answer, reply to this message. Task ' || $1::bigint || ']'
-                     else '' end, $3
+                     else '' end, $3, false
                  from messages where task_id = $1 and from_user returning id",
                 &[&task, &clean(text), &file],
             )
@@ -1198,16 +1288,43 @@ impl History {
         Ok(row.get(0))
     }
 
-    /// Whether a message was sent. Fails when it cannot be sent.
-    pub async fn was_sent(&self, id: i64) -> Result<bool> {
+    /// Queues a recovered assistant answer for Telegram and marks it `is_answer = true`
+    /// so `has_undelivered_answer` treats it as delivered.
+    pub async fn send_answer(&self, task: i64, text: &str) -> Result<i64> {
         let row = self
             .db
-            .query_one("select done, error from messages where id = $1", &[&id])
+            .query_one(
+                "insert into messages (task_id, from_user, text, is_answer)
+                 values ($1, false, $2, true) returning id",
+                &[&task, &clean(text)],
+            )
             .await?;
-        if let Some(error) = row.get::<_, Option<&str>>(1) {
-            bail!("not sent: {error}");
-        }
         Ok(row.get(0))
+    }
+
+    /// Delivery status of a queued outgoing message. Waits until `done = true` so
+    /// a refused-file fallback (`file_refused`) finishes sending its text before
+    /// reporting `Delivery::TextOnly`, and bails only on total delivery failure.
+    pub async fn was_sent(&self, id: i64) -> Result<Delivery> {
+        let row = self
+            .db
+            .query_one(
+                "select done, telegram_id, error from messages where id = $1",
+                &[&id],
+            )
+            .await?;
+        let done: bool = row.get(0);
+        if !done {
+            return Ok(Delivery::Pending);
+        }
+        let telegram_id: Option<i64> = row.get(1);
+        let error: Option<String> = row.get(2);
+        match (telegram_id, error) {
+            (Some(_), None) => Ok(Delivery::Sent),
+            (Some(_), Some(err)) => Ok(Delivery::TextOnly(err)),
+            (None, Some(err)) => bail!("not sent: {err}"),
+            (None, None) => Ok(Delivery::Sent),
+        }
     }
 
     pub async fn unsent(&self) -> Result<Vec<Unsent>> {

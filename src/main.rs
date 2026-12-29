@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use zosima::Event;
-use zosima::agent::{Agent, ContextLimits, Stopped};
+use zosima::agent::{Agent, ContextLimits, MODEL_PLACEHOLDER, Stopped};
 use zosima::gateway::{Gateway, read_key};
-use zosima::history::{AlreadyRunning, History, Report, Task, is_database_down};
+use zosima::history::{AlreadyRunning, Delivery, History, Report, Task, is_database_down};
 use zosima::tools::{self, Tools};
 
 /// The variable that tells a run which task started it as a helper.
@@ -147,6 +147,17 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         ),
     };
 
+    // Validate gateway configuration and install signal handlers before creating
+    // or marking a task `running`, so startup failures never leave an orphaned task.
+    let gateway = setup.gateway()?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = if sighup_ignored() {
+        None
+    } else {
+        Some(signal(SignalKind::hangup())?)
+    };
+
     let mut history = setup.history().await?;
     let task = match (old_task, message) {
         (Some(id), _) => {
@@ -184,15 +195,14 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
 
     let is_helper = task.parent.is_some();
-    let (gateway, tools) = setup.prepare_tools(&task, is_helper)?;
-    // Install signal handlers before marking `running` and fetching `/v1/models`,
-    // so Ctrl-C/SIGTERM during startup leaves the task `waiting` cleanly.
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = if sighup_ignored() {
-        None
-    } else {
-        Some(signal(SignalKind::hangup())?)
+    let tools = match make_tools(&task, &setup.home, is_helper) {
+        Ok(tools) => tools,
+        Err(err) => {
+            if old_task.is_none() {
+                let _ = history.set_state(&task, "waiting").await;
+            }
+            return Err(err).with_context(|| format!("task {}", task.id));
+        }
     };
     let expected_running = if old_task.is_none() {
         true
@@ -240,34 +250,39 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
         Err(err)
     } else {
         // The agent uses its own connection all the time.
-        let mut watcher = setup.history().await?;
-        let stopped_during_startup = expected_running && !agent.history.is_running(&task).await?;
-        if stopped_during_startup {
-            stopped = true;
-            Err(anyhow::Error::new(Stopped))
-        } else {
-            let run_future = async {
-                if expected_running {
-                    agent.run_while_running(&task, message, &show).await
-                } else {
-                    agent.run(&task, message, &show).await
-                }
-            };
-            tokio::select! {
-                result = run_future => result,
-                _ = interrupt.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-                _ = terminate.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-                _ = async {
-                    match hangup.as_mut() {
-                        Some(sig) => { sig.recv().await; }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-                _ = watcher.stop_requested(task.id, expected_running) => {
+        match setup.history().await {
+            Err(err) => Err(err),
+            Ok(mut watcher) => match agent.history.is_running(&task).await {
+                Err(err) => Err(err),
+                Ok(false) if expected_running => {
                     stopped = true;
                     Err(anyhow::Error::new(Stopped))
                 }
-            }
+                Ok(_) => {
+                    let run_future = async {
+                        if expected_running {
+                            agent.run_while_running(&task, message, &show).await
+                        } else {
+                            agent.run(&task, message, &show).await
+                        }
+                    };
+                    tokio::select! {
+                        result = run_future => result,
+                        _ = interrupt.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+                        _ = terminate.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+                        _ = async {
+                            match hangup.as_mut() {
+                                Some(sig) => { sig.recv().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+                        _ = watcher.stop_requested(task.id, expected_running) => {
+                            stopped = true;
+                            Err(anyhow::Error::new(Stopped))
+                        }
+                    }
+                }
+            },
         }
     };
     let is_stopped = stopped || result.as_ref().is_err_and(|e| e.is::<Stopped>());
@@ -508,11 +523,12 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
             return Err(error);
         }
         match history.was_sent(id).await {
-            Ok(true) => {
+            Ok(Delivery::Sent) => {
                 println!("sent");
                 return Ok(());
             }
-            Ok(false) => {}
+            Ok(Delivery::TextOnly(err)) => bail!("sent text only: {err}"),
+            Ok(Delivery::Pending) => {}
             Err(error) if is_database_down(&error) => continue,
             Err(error) => return Err(error),
         }
@@ -693,7 +709,12 @@ async fn instructions(
     let mut text = if task.sandbox {
         include_str!("prompts/sandbox.md").to_string()
     } else {
-        include_str!("prompts/system.md").to_string()
+        let base = include_str!("prompts/system.md");
+        if is_helper {
+            strip_helper_section(base)
+        } else {
+            base.to_string()
+        }
     };
     if is_helper {
         text += include_str!("prompts/helper.md");
@@ -719,10 +740,28 @@ async fn instructions(
     Ok(expand_template(&text, |key| match key {
         "folder" => Some(task.folder.clone()),
         "task" => Some(task_id.clone()),
+        "model" => Some(MODEL_PLACEHOLDER.to_string()),
         "models" => Some(models.clone()),
         "notes" => Some(notes_text.clone()),
         _ => None,
     }))
+}
+
+/// Removes the `Helpers:` section from `system.md` for helper agents (which cannot
+/// start helpers and do not fetch `{models}`), keeping only the active model line.
+fn strip_helper_section(template: &str) -> String {
+    let Some(start) = template.find("\nHelpers:\n") else {
+        return template.to_string();
+    };
+    let rest = &template[start + 1..];
+    let Some(end) = rest.find("\n\n") else {
+        return template.to_string();
+    };
+    let mut out = String::with_capacity(template.len());
+    out.push_str(&template[..start]);
+    out.push_str("\nYou are {model}.");
+    out.push_str(&rest[end..]);
+    out
 }
 
 /// Replaces `{key}` placeholders in a single pass so substituted values
@@ -791,5 +830,19 @@ fn show(event: Event<'_>) {
         Event::Switch { reason, from, to } => {
             eprintln!("\n[{from} does not work: {reason}. {to} goes on.]")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_helper_section_removes_helpers_and_keeps_model_line() {
+        let stripped = strip_helper_section(include_str!("prompts/system.md"));
+        assert!(!stripped.contains("Helpers:\n"), "{stripped}");
+        assert!(!stripped.contains("{models}"), "{stripped}");
+        assert!(stripped.contains("\nYou are {model}.\n"), "{stripped}");
+        assert!(stripped.contains("All tasks are recorded in PostgreSQL."));
     }
 }

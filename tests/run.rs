@@ -2483,13 +2483,15 @@ async fn multi_model_fallback_compat_flattens_foreign_tools_and_media() {
             "",
             json!({"error": {"type": "usage_limit_reached", "resets_in_seconds": 3600}}),
         ),
-        // model-b rejects level 0 (foreign tool calls + input_file) -> retries at level 1.
+        // model-b rejects level 0 (foreign tool calls) -> retries at level 1 (keeps media).
         bad_req.clone(),
-        // model-b rejects level 1 (simulating text-only model rejecting input_image) -> level 2.
+        // model-b rejects level 1 (input_file unsupported) -> retries at level 2 (keeps image).
         bad_req.clone(),
-        // model-b runs a tool; level 2 stays remembered and keeps model-b's OWN tool call!
+        // model-b rejects level 2 (text-only model rejecting input_image) -> level 3.
+        bad_req.clone(),
+        // model-b runs a tool; level 3 stays remembered and keeps model-b's OWN tool call!
         shell("3", "echo ok"),
-        // If model-b STILL rejects its own tool call on the next turn, level 3 flattens all calls.
+        // If model-b STILL rejects its own tool call on the next turn, level 4 flattens all calls.
         bad_req,
         answer("compat-done"),
     ])
@@ -2514,11 +2516,12 @@ async fn multi_model_fallback_compat_flattens_foreign_tools_and_media() {
             .unwrap(),
         "compat-done"
     );
-    assert_eq!(fake.count(), 7);
+    assert_eq!(fake.count(), 8);
 
     let notes = notes.into_inner().unwrap();
     assert!(
         notes.iter().any(|n| n.contains("foreign tool history"))
+            && notes.iter().any(|n| n.contains("file attachments omitted"))
             && notes
                 .iter()
                 .any(|n| n.contains("image and file attachments"))
@@ -2534,40 +2537,47 @@ async fn multi_model_fallback_compat_flattens_foreign_tools_and_media() {
         "{req2}"
     );
 
-    // Request 3 (model-b level 1) flattened foreign calls & replaced input_file, kept input_image.
+    // Request 3 (model-b level 1) flattened foreign calls while preserving both input_file and input_image.
     let req3 = fake.body(3).to_string();
     assert!(!req3.contains("function_call"), "{req3}");
-    assert!(!req3.contains("input_file"), "{req3}");
+    assert!(req3.contains("[tool call: read"), "{req3}");
     assert!(
-        req3.contains("[file omitted: not accepted by this model: clip.ogg]"),
+        req3.contains("input_file") && req3.contains("input_image"),
         "{req3}"
     );
-    assert!(req3.contains("[tool call: read"), "{req3}");
-    assert!(req3.contains("input_image"), "{req3}");
 
-    // Request 4 (model-b level 2) also replaced input_image with honest placeholder.
+    // Request 4 (model-b level 2) replaced input_file while keeping input_image.
     let req4 = fake.body(4).to_string();
-    assert!(!req4.contains("input_image"), "{req4}");
+    assert!(!req4.contains("input_file"), "{req4}");
     assert!(
-        req4.contains("[image omitted: not accepted by this model]"),
+        req4.contains("[file omitted: not accepted by this model: clip.ogg]"),
         "{req4}"
     );
+    assert!(req4.contains("input_image"), "{req4}");
 
-    // Request 5 remembered level 2: strips media, but PRESERVES model-b's own function_call!
+    // Request 5 (model-b level 3) also replaced input_image with honest placeholder.
     let req5 = fake.body(5).to_string();
+    assert!(!req5.contains("input_image"), "{req5}");
     assert!(
-        !req5.contains("input_image") && !req5.contains("input_file"),
-        "{req5}"
-    );
-    assert!(
-        req5.contains("function_call") && req5.contains("echo ok"),
+        req5.contains("[image omitted: not accepted by this model]"),
         "{req5}"
     );
 
-    // Request 6 escalated to level 3: flattened model-b's own tool call too.
+    // Request 6 remembered level 3: strips media, but PRESERVES model-b's own function_call!
     let req6 = fake.body(6).to_string();
-    assert!(!req6.contains("function_call"), "{req6}");
-    assert!(req6.contains("[tool call: shell"), "{req6}");
+    assert!(
+        !req6.contains("input_image") && !req6.contains("input_file"),
+        "{req6}"
+    );
+    assert!(
+        req6.contains("function_call") && req6.contains("echo ok"),
+        "{req6}"
+    );
+
+    // Request 7 escalated to level 4: flattened model-b's own tool call too.
+    let req7 = fake.body(7).to_string();
+    assert!(!req7.contains("function_call"), "{req7}");
+    assert!(req7.contains("[tool call: shell"), "{req7}");
 }
 
 #[tokio::test]
@@ -3629,5 +3639,241 @@ async fn history_open_retries_transient_schema_lock_timeout() {
         opened.is_ok(),
         "History::open failed on transient lock timeout: {:?}",
         opened.err()
+    );
+}
+
+#[tokio::test]
+async fn status_notice_does_not_swallow_undelivered_answer() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let mut history = History::open(&db, "").await.unwrap();
+    let task = history
+        .new_task("tg task", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    // Simulate a Telegram user prompt followed by a saved assistant answer (crash before finish).
+    place
+        .sql(
+            "zosima",
+            "insert into messages (task_id, from_user, text, telegram_id, done, created_at) \
+             values (1, true, 'question', 1, true, now() - interval '5 seconds')",
+        )
+        .await
+        .unwrap();
+    history
+        .add(&task, vec![says("final answer")], None)
+        .await
+        .unwrap();
+    assert!(history.has_undelivered_answer(&task).await.unwrap());
+
+    // A non-answer notice (e.g. error/stop alert via `send`) must NOT mark the answer delivered.
+    history
+        .send(Some(task.id), "Task 1 stopped because of a problem", None)
+        .await
+        .unwrap();
+    assert!(
+        history.has_undelivered_answer(&task).await.unwrap(),
+        "non-answer notice swallowed undelivered answer"
+    );
+
+    // Delivering the answer via `send_answer` marks it delivered (`is_answer = true`).
+    history.send_answer(task.id, "final answer").await.unwrap();
+    assert!(!history.has_undelivered_answer(&task).await.unwrap());
+}
+
+#[tokio::test]
+async fn receive_dedup_escapes_sql_like_metacharacters() {
+    use zosima::history::{ReceiveOutcome, Received};
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let mut history = History::open(&db, "").await.unwrap();
+    let task = history
+        .new_task("task", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    // Seed a reply-scoped stored message with `_` in text.
+    place
+        .sql(
+            "zosima",
+            &format!(
+                "insert into messages (task_id, from_user, text, telegram_id, done) \
+                 values ({}, true, 'reply:1 foo_bar', 42, true)",
+                task.id
+            ),
+        )
+        .await
+        .unwrap();
+
+    // A different message with the same telegram_id matching LIKE wildcard (`fooxbar`) must NOT dedup.
+    let diff = Received {
+        telegram_id: 42,
+        reply_to: None,
+        new: false,
+        models: None,
+        text: "fooxbar".into(),
+        received_at: None,
+    };
+    assert!(matches!(
+        history.receive(&diff, "/", "gpt-test").await.unwrap(),
+        ReceiveOutcome::Saved(Some(_))
+    ));
+
+    // Exact match (`foo_bar`) still deduplicates.
+    let same = Received {
+        telegram_id: 42,
+        reply_to: None,
+        new: false,
+        models: None,
+        text: "foo_bar".into(),
+        received_at: None,
+    };
+    assert_eq!(
+        history.receive(&same, "/", "gpt-test").await.unwrap(),
+        ReceiveOutcome::Duplicate
+    );
+}
+
+#[tokio::test]
+async fn stop_task_ignores_delayed_stop_older_than_newer_message() {
+    use zosima::history::StopOutcome;
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let task = history
+        .new_task("done", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    history.set_state(&task, "finished").await.unwrap();
+    // A brand-new unread message arrives right now.
+    place
+        .sql(
+            "zosima",
+            "insert into messages (task_id, from_user, text, telegram_id, done) \
+             values (1, true, 'fresh', 99, false)",
+        )
+        .await
+        .unwrap();
+
+    // A delayed stop from 10 seconds ago must NOT falsely report Queued or cancel the newer message.
+    let outcome = history
+        .stop_task(task.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(outcome, StopOutcome::Idle);
+    assert!(history.has_unread_messages(&task).await.unwrap());
+}
+
+#[tokio::test]
+async fn was_sent_waits_for_file_refused_text_fallback_and_reports_text_only() {
+    use zosima::history::Delivery;
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let id = history
+        .send(None, "summary", Some("/tmp/huge.bin"))
+        .await
+        .unwrap();
+
+    // Telegram refuses the file; service records file_refused while text is still pending.
+    history
+        .file_refused(id, "summary\n\n[file refused]", "file not sent: too big")
+        .await
+        .unwrap();
+    assert_eq!(history.was_sent(id).await.unwrap(), Delivery::Pending);
+
+    // Service delivers the fallback text.
+    history.sent(id, Ok(1234)).await.unwrap();
+    assert_eq!(
+        history.was_sent(id).await.unwrap(),
+        Delivery::TextOnly("file not sent: too big".into())
+    );
+}
+
+#[tokio::test]
+async fn models_changed_reconnects_after_postgres_restart() {
+    let mut place = Place::new().await;
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let task = history
+        .new_task("wait", "/", "model-a", None, false)
+        .await
+        .unwrap();
+
+    // Restart PostgreSQL so `history`'s underlying connection closes.
+    place.stop_postgres();
+    place.start_postgres();
+
+    let watch = history.models_changed(&task, "model-a");
+    let update = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let fresh = History::open(&db, "").await.unwrap();
+        assert!(
+            fresh
+                .change_models(&task, "model-a", "model-b")
+                .await
+                .unwrap()
+        );
+    };
+    let (watched, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(6), watch), update);
+    assert!(
+        watched.is_ok(),
+        "models_changed did not reconnect after PostgreSQL restart"
+    );
+}
+
+#[tokio::test]
+async fn payload_too_large_413_strips_media_before_compacting_text() {
+    let place = Place::new().await;
+    std::fs::write(place.folder.path().join("doc.pdf"), "%PDF-1.4\nhello").unwrap();
+    let fake = serve(vec![
+        stream(&reply(&[call("1", "read", json!({"path": "doc.pdf"}))])),
+        error(
+            "413 Payload Too Large",
+            "",
+            json!({"error": {"message": "too large"}}),
+        ),
+        answer("ok without pdf"),
+    ])
+    .await;
+    let (mut agent, task) = place.agent(&fake).await;
+    let notes = Mutex::new(Vec::new());
+    let on = |event: Event<'_>| {
+        if let Event::Note(text) = event {
+            notes.lock().unwrap().push(text.to_string());
+        }
+    };
+    assert_eq!(
+        agent.run(&task, Some("KEEP THIS TEXT"), &on).await.unwrap(),
+        "ok without pdf"
+    );
+    // Request 2 stripped input_file without compacting away the conversation.
+    let retry_body = fake.body(2);
+    let text = retry_body["input"].to_string();
+    assert!(text.contains("KEEP THIS TEXT"), "{text}");
+    assert!(!text.contains("input_file"), "{text}");
+    assert!(
+        !text.contains("exceeded the model's context limit"),
+        "413 compacted text instead of stripping media: {text}"
+    );
+}
+
+#[tokio::test]
+async fn startup_gateway_error_does_not_leave_orphaned_running_task() {
+    let place = Place::new().await;
+    let fake = serve(vec![]).await;
+    let cmd = place.program(&fake, &["run", "should not orphan"]);
+    // Remove gateway-key after `place.program()` writes it so `setup.gateway()` fails at startup.
+    std::fs::remove_file(place.folder.path().join(".config/zosima/gateway-key")).unwrap();
+    let out = tokio::process::Command::from(cmd).output().await.unwrap();
+    assert!(!out.status.success());
+    let db = place.database("zosima");
+    let _init = History::open(&db, "").await.unwrap();
+    assert!(
+        place
+            .sql("zosima", "select id from tasks where state = 'running'")
+            .await
+            .unwrap()
+            .is_empty(),
+        "startup error left an orphaned running task"
     );
 }
