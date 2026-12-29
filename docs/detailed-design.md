@@ -31,9 +31,10 @@ For everything else, Zosima gives the model information and advice, not fixed ru
   | Command | Use |
   | --- | --- |
   | `zosima serve` | The service: Telegram and running tasks |
-  | `zosima run` | Do one task and print the answer. You use it in a terminal, and the model uses it to start a helper. |
-  | `zosima send` | Send you a message or file |
-  | `zosima wake` | Plan a later wake-up |
+  | `zosima run` | Do one task and print the answer (`-` reads the text from stdin). You use it in a terminal, and the model uses it to start a helper. |
+  | `zosima tasks` | Show running and recent tasks (with context size and last tool call for running ones), planned wake-ups and today's tokens |
+  | `zosima send` | Send you a message or file (`-` reads the text from stdin) |
+  | `zosima wake` | Plan a later wake-up (`-` reads the text from stdin) |
   | `zosima switch` | Try a new system, check it, keep it or roll back |
 
 - **Four tools** for the model: `shell`, `read`, `edit` and `context`. It uses the commands above
@@ -193,9 +194,10 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
   read them, change them and undo changes. They stay on `ms02`, and only the nightly backup copies
   them. That backup is on the same disk, so a broken disk would lose them. A skill is only a note that
   says how to do something.
-- **`index.md` is the only special file.** Code puts it into the instructions of each new task. It has
-  the short facts that always matter, and one line for each other note, saying when to read it. The
-  model opens the others when it needs them.
+- **`index.md` is the only special file.** Code snapshots it into `tasks.notes` when a task first
+  runs and puts that snapshot into the task's instructions, so continuing a task keeps the same
+  prompt prefix and preserves prompt caching. It has the short facts that always matter, and one
+  line for each other note, saying when to read it. The model opens the others when it needs them.
 - The model keeps the index short, because every request sends it again. Above about 10,000 letters,
   code cuts it and tells the model.
 - Normal helpers see the index too. A helper in the sandbox does not.

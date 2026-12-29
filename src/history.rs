@@ -203,6 +203,22 @@ pub fn is_database_down(error: &anyhow::Error) -> bool {
         })
 }
 
+/// True when a PostgreSQL statement failed because `lock_timeout` expired (`55P03`).
+fn is_lock_timeout(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+        .any(|e| e.code().is_some_and(|code| code.code() == "55P03"))
+}
+
+const LOCK_TIMEOUT_DELAYS: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(500),
+    Duration::from_millis(500),
+];
+
 impl History {
     /// `address` is a PostgreSQL connection string. `reader` is the database
     /// user that may read the history, if it exists.
@@ -219,51 +235,91 @@ impl History {
         let mark = "select format('comment on table tasks is %L', md5($1)),
                     obj_description(to_regclass('tasks'), 'pg_class') is not distinct from md5($1)";
         if !db.query_one(mark, &[&schema]).await?.get::<_, bool>(1) {
-            // Two programs that start together must not create the tables together.
-            db.batch_execute("begin; select pg_advisory_xact_lock(0)")
-                .await?;
-            let mark = db.query_one(mark, &[&schema]).await?;
-            if !mark.get::<_, bool>(1) {
-                // Shorter than `deadlock_timeout`, so that a working task never fails.
-                db.batch_execute("set local lock_timeout = '500ms'")
-                    .await
-                    .context("setting schema lock_timeout")?;
-                db.batch_execute(schema)
-                    .await
-                    .context("applying history schema")?;
-                db.batch_execute(mark.get(0))
-                    .await
-                    .context("marking history schema")?;
+            for next_delay in LOCK_TIMEOUT_DELAYS
+                .into_iter()
+                .map(Some)
+                .chain(std::iter::once(None))
+            {
+                let res: Result<()> = async {
+                    // Two programs that start together must not create the tables together.
+                    db.batch_execute("begin; select pg_advisory_xact_lock(0)")
+                        .await?;
+                    let mark = db.query_one(mark, &[&schema]).await?;
+                    if !mark.get::<_, bool>(1) {
+                        // Shorter than `deadlock_timeout`, so that a working task never fails.
+                        db.batch_execute("set local lock_timeout = '500ms'")
+                            .await
+                            .context("setting schema lock_timeout")?;
+                        db.batch_execute(schema)
+                            .await
+                            .context("applying history schema")?;
+                        db.batch_execute(mark.get(0))
+                            .await
+                            .context("marking history schema")?;
+                    }
+                    db.batch_execute("commit").await?;
+                    Ok(())
+                }
+                .await;
+                match res {
+                    Ok(()) => break,
+                    Err(error) if is_lock_timeout(&error) && next_delay.is_some() => {
+                        let _ = db.batch_execute("rollback").await;
+                        tokio::time::sleep(next_delay.unwrap()).await;
+                    }
+                    Err(error) => {
+                        let _ = db.batch_execute("rollback").await;
+                        return Err(error);
+                    }
+                }
             }
-            db.batch_execute("commit").await?;
         }
         // Grant read-only access separately only when the role is missing privileges,
         // so alternating callers with different USER values never re-run DDL.
         if !reader.is_empty() {
-            let grant = db
-                .query_opt(
-                    "select format('grant select on tasks, steps, usage, messages to %I;', rolname)
-                     from pg_roles
-                     where rolname = $1 and rolname <> current_user
-                         and not (
-                             has_table_privilege(rolname, 'tasks', 'SELECT')
-                             and has_table_privilege(rolname, 'steps', 'SELECT')
-                             and has_table_privilege(rolname, 'usage', 'SELECT')
-                             and has_table_privilege(rolname, 'messages', 'SELECT')
-                         )",
-                    &[&reader],
-                )
-                .await?;
-            if let Some(row) = grant {
-                db.batch_execute(
-                    "begin; select pg_advisory_xact_lock(0); set local lock_timeout = '500ms'",
-                )
-                .await
-                .context("locking for history grant")?;
-                db.batch_execute(row.get(0))
-                    .await
-                    .context("granting history read access")?;
-                db.batch_execute("commit").await?;
+            let grant_sql =
+                "select format('grant select on tasks, steps, usage, messages to %I;', rolname)
+                 from pg_roles
+                 where rolname = $1 and rolname <> current_user
+                     and not (
+                         has_table_privilege(rolname, 'tasks', 'SELECT')
+                         and has_table_privilege(rolname, 'steps', 'SELECT')
+                         and has_table_privilege(rolname, 'usage', 'SELECT')
+                         and has_table_privilege(rolname, 'messages', 'SELECT')
+                     )";
+            if db.query_opt(grant_sql, &[&reader]).await?.is_some() {
+                for next_delay in LOCK_TIMEOUT_DELAYS
+                    .into_iter()
+                    .map(Some)
+                    .chain(std::iter::once(None))
+                {
+                    let res: Result<()> = async {
+                        db.batch_execute(
+                            "begin; select pg_advisory_xact_lock(0); set local lock_timeout = '500ms'",
+                        )
+                        .await
+                        .context("locking for history grant")?;
+                        if let Some(row) = db.query_opt(grant_sql, &[&reader]).await? {
+                            db.batch_execute(row.get(0))
+                                .await
+                                .context("granting history read access")?;
+                        }
+                        db.batch_execute("commit").await?;
+                        Ok(())
+                    }
+                    .await;
+                    match res {
+                        Ok(()) => break,
+                        Err(error) if is_lock_timeout(&error) && next_delay.is_some() => {
+                            let _ = db.batch_execute("rollback").await;
+                            tokio::time::sleep(next_delay.unwrap()).await;
+                        }
+                        Err(error) => {
+                            let _ = db.batch_execute("rollback").await;
+                            return Err(error);
+                        }
+                    }
+                }
             }
         }
         let history = Self {
@@ -419,6 +475,28 @@ impl History {
             sandbox: row.get(1),
             parent: row.get(2),
         })
+    }
+
+    /// Returns the task's snapshotted notes index. When `current` is `Some`, saves
+    /// it on first run so later turns keep the same prompt prefix and preserve
+    /// prompt caching. When `current` is `None` (for example, a transient read error),
+    /// returns any existing snapshot without persisting the error.
+    pub async fn task_notes(&self, task: &Task, current: Option<&str>) -> Result<Option<String>> {
+        let row = match current {
+            Some(text) => self
+                .db
+                .query_one(
+                    "update tasks set notes = coalesce(notes, $2) where id = $1 returning notes",
+                    &[&task.id, &clean(text)],
+                )
+                .await?,
+            None => {
+                self.db
+                    .query_one("select notes from tasks where id = $1", &[&task.id])
+                    .await?
+            }
+        };
+        Ok(row.get(0))
     }
 
     /// The models of the task, like "one,two". The first one works on it, and the
@@ -1226,12 +1304,31 @@ impl History {
                      extract(epoch from now() - t.updated_at)::bigint as age,
                      t.updated_at
                  from tasks t where t.parent is null
+             ), picked as (
+                 select id, state, title, helpers, age, updated_at from shown
+                 where state = 'running' or id in (
+                     select id from shown where state <> 'running'
+                     order by updated_at desc limit 8)
              )
-             select id, state, title, helpers, age from shown
-             where state = 'running' or id in (
-                 select id from shown where state <> 'running'
-                 order by updated_at desc limit 8)
-             order by state = 'running' desc, updated_at desc"
+             select p.id, p.state, p.title, p.helpers, p.age,
+                 u.tokens,
+                 st.step_text,
+                 st.step_age
+             from picked p
+             left join lateral (
+                 select (input_tokens + output_tokens)::bigint as tokens
+                 from usage
+                 where p.state = 'running' and task_id = p.id
+                 order by id desc limit 1
+             ) u on true
+             left join lateral (
+                 select left(text, 200) as step_text,
+                     extract(epoch from now() - created_at)::bigint as step_age
+                 from steps
+                 where p.state = 'running' and task_id = p.id and kind = 'function_call'
+                 order by id desc limit 1
+             ) st on true
+             order by p.state = 'running' desc, p.updated_at desc"
         );
         let rows = self.db.query(&sql, &[]).await?;
         let mut text = String::new();
@@ -1247,7 +1344,26 @@ impl History {
                 0 => String::new(),
                 helpers => format!(", helpers: {helpers}"),
             };
-            text += &format!("{id} ({state}{more}): {title}\n");
+            let mut detail = String::new();
+            if state == "running" {
+                if let Some(tokens) = row.get::<_, Option<i64>>(5) {
+                    detail += &format!(" · {}k", (tokens + 500) / 1000);
+                }
+                if let (Some(step_text), Some(step_age)) =
+                    (row.get::<_, Option<&str>>(6), row.get::<_, Option<i64>>(7))
+                {
+                    let step = step_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !step.is_empty() {
+                        let step = match step.char_indices().nth(80) {
+                            Some((end, _)) => format!("{}…", &step[..end]),
+                            None => step,
+                        };
+                        let ago = Duration::from_secs(step_age.max(0) as u64);
+                        detail += &format!(" · {step}, {} ago", duration(ago));
+                    }
+                }
+            }
+            text += &format!("{id} ({state}{more}): {title}{detail}\n");
         }
         if rows.is_empty() {
             text += "There are no tasks.\n";

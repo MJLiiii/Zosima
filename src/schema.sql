@@ -26,6 +26,7 @@ create table if not exists steps (
 -- Added later. A helper has a parent, the task that started it.
 alter table tasks add column if not exists parent bigint references tasks;
 alter table tasks add column if not exists sandbox boolean not null default false;
+alter table tasks add column if not exists notes text;
 create index if not exists tasks_parent on tasks (parent) where parent is not null;
 
 -- Added later. The model that made this item, empty for others and older rows.

@@ -3292,3 +3292,342 @@ async fn terminal_continue_on_telegram_task_does_not_mark_answer_undelivered() {
         "terminal answer was mistaken for an undelivered Telegram answer"
     );
 }
+
+#[tokio::test]
+async fn run_and_wake_support_stdin_dash_and_literal_separator() {
+    use tokio::io::AsyncWriteExt;
+    let place = Place::new().await;
+    let fake = serve(vec![answer("one"), answer("two"), answer("three")]).await;
+
+    // 1. `zosima run -` reads task from stdin verbatim (backticks / $(...) untouched).
+    let mut cmd = tokio::process::Command::from(place.program(&fake, &["run", "-"]));
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"check `uname` and $(id)\n")
+        .await
+        .unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "one\n");
+
+    // 2. `zosima run --continue 1 -` reads follow-up from stdin.
+    let mut cmd =
+        tokio::process::Command::from(place.program(&fake, &["run", "--continue", "1", "-"]));
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"follow up from stdin")
+        .await
+        .unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "two\n");
+
+    // 3. `zosima run -- -` treats `-` as literal task text.
+    let out = tokio::process::Command::from(place.program(&fake, &["run", "--", "-"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "three\n");
+
+    // 4. `zosima run - extra` and empty stdin with `--continue 1 -` fail cleanly.
+    let out = tokio::process::Command::from(place.program(&fake, &["run", "-", "extra"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("put options before '-'"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut cmd =
+        tokio::process::Command::from(place.program(&fake, &["run", "--continue", "1", "-"]));
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().await.unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("standard input is empty"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verify captured user inputs from the model requests.
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    assert!(zosima::gateway::item_text(&reqs[0].1["input"][0]).contains("check `uname` and $(id)"));
+    assert!(zosima::gateway::item_text(&reqs[1].1["input"][2]).contains("follow up from stdin"));
+    assert!(zosima::gateway::item_text(&reqs[2].1["input"][0]).starts_with('-'));
+
+    // 5. `zosima wake "2 hours" -` reads wake text from stdin.
+    let mut cmd = tokio::process::Command::from(place.program(&fake, &["wake", "2 hours", "-"]));
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"run `check` later\n")
+        .await
+        .unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 6. `zosima wake "2 hours" -- -` plans literal "-".
+    let out = tokio::process::Command::from(place.program(&fake, &["wake", "3 hours", "--", "-"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 7. `zosima wake "2 hours" - extra` fails cleanly.
+    let out =
+        tokio::process::Command::from(place.program(&fake, &["wake", "2 hours", "-", "extra"]))
+            .output()
+            .await
+            .unwrap();
+    assert!(!out.status.success());
+
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let wakes = history.planned().await.unwrap();
+    assert_eq!(wakes.len(), 2);
+    assert_eq!(wakes[0].text, "run `check` later");
+    assert_eq!(wakes[1].text, "-");
+}
+
+#[tokio::test]
+async fn overview_and_tasks_cli_show_running_context_and_last_tool_call() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let mut history = History::open(&db, "").await.unwrap();
+    let task = history
+        .new_task("fix backup", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    let usage = zosima::gateway::Usage {
+        input: 120_000,
+        cached: 50_000,
+        output: 20_000,
+    };
+    history
+        .add(
+            &task,
+            vec![json!({
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "shell",
+                "arguments": "{\"command\":\"cargo test\"}"
+            })],
+            Some(("gpt-test", &usage)),
+        )
+        .await
+        .unwrap();
+
+    let overview = history.overview().await.unwrap();
+    assert!(
+        overview.contains("1 (running): fix backup · 140k · shell {\"command\":\"cargo test\"}, "),
+        "{overview}"
+    );
+
+    let fake = serve(vec![]).await;
+    let out = tokio::process::Command::from(place.program(&fake, &["tasks"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("1 (running): fix backup · 140k · shell {\"command\":\"cargo test\"}, "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Tokens today:"), "{stdout}");
+
+    let help = tokio::process::Command::from(place.program(&fake, &["tasks", "--help"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(help.status.success());
+    let bad = tokio::process::Command::from(place.program(&fake, &["tasks", "--unknown"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad.status.success());
+}
+
+#[tokio::test]
+async fn notes_index_is_snapshotted_per_task_across_continuations() {
+    let place = Place::new().await;
+    let fake = serve(vec![
+        answer("a1"),
+        answer("a2"),
+        answer("a3"),
+        answer("a4"),
+        answer("a5"),
+    ])
+    .await;
+    let notes_dir = place.folder.path().join("Notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let index = notes_dir.join("index.md");
+    std::fs::write(&index, "# Notes\n- Version 1 fact\n").unwrap();
+
+    let r1 = tokio::process::Command::from(place.program(&fake, &["run", "first task"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        r1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    // Change Notes/index.md before continuing task 1.
+    std::fs::write(&index, "# Notes\n- Version 2 fact\n").unwrap();
+
+    let r2 = tokio::process::Command::from(
+        place.program(&fake, &["run", "--continue", "1", "second turn"]),
+    )
+    .output()
+    .await
+    .unwrap();
+    assert!(
+        r2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    // A brand-new task 2 sees the updated index.
+    let r3 = tokio::process::Command::from(place.program(&fake, &["run", "new task"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        r3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r3.stderr)
+    );
+
+    // A transient read error (invalid UTF-8) on task 3's first run is NOT snapshotted,
+    // so fixing index.md lets task 3 recover on continuation.
+    std::fs::write(&index, [0xff, 0xfe]).unwrap();
+    let r4 = tokio::process::Command::from(place.program(&fake, &["run", "broken index task"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        r4.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r4.stderr)
+    );
+    std::fs::write(&index, "# Notes\n- Recovered fact\n").unwrap();
+    let r5 = tokio::process::Command::from(
+        place.program(&fake, &["run", "--continue", "3", "after fix"]),
+    )
+    .output()
+    .await
+    .unwrap();
+    assert!(
+        r5.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r5.stderr)
+    );
+
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5);
+    let inst1 = reqs[0].1["instructions"].as_str().unwrap();
+    let inst2 = reqs[1].1["instructions"].as_str().unwrap();
+    let inst3 = reqs[2].1["instructions"].as_str().unwrap();
+    let inst4 = reqs[3].1["instructions"].as_str().unwrap();
+    let inst5 = reqs[4].1["instructions"].as_str().unwrap();
+    assert!(inst1.contains("Version 1 fact"), "{inst1}");
+    assert!(
+        inst2.contains("Version 1 fact") && !inst2.contains("Version 2 fact"),
+        "continuation busted prompt cache by reloading index.md: {inst2}"
+    );
+    assert!(
+        inst3.contains("Version 2 fact") && !inst3.contains("Version 1 fact"),
+        "new task did not see updated index.md: {inst3}"
+    );
+    assert!(inst4.contains("The index cannot be read"), "{inst4}");
+    assert!(
+        inst5.contains("Recovered fact") && !inst5.contains("The index cannot be read"),
+        "transient read error was permanently snapshotted: {inst5}"
+    );
+}
+
+#[tokio::test]
+async fn history_open_retries_transient_schema_lock_timeout() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    // Ensure schema is initialized, then clear the table comment so the next History::open
+    // enters the schema-migration transaction.
+    let _init = History::open(&db, "").await.unwrap();
+    place
+        .sql("zosima", "comment on table tasks is null")
+        .await
+        .unwrap();
+
+    // Hold an ACCESS EXCLUSIVE lock on `tasks` for 750ms (> 500ms lock_timeout), then commit.
+    let (locker, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    locker
+        .batch_execute("begin; lock table tasks in access exclusive mode;")
+        .await
+        .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        locker.batch_execute("commit").await.unwrap();
+    });
+
+    // History::open must hit 55P03 on attempt 1, roll back, retry, and succeed once released.
+    let opened = History::open(&db, "").await;
+    release.await.unwrap();
+    assert!(
+        opened.is_ok(),
+        "History::open failed on transient lock timeout: {:?}",
+        opened.err()
+    );
+}

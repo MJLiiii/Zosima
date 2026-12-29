@@ -1733,6 +1733,8 @@ struct Progress {
     lines: VecDeque<String>,
     /// True once a long-wait pause alert has been sent, until work resumes or switches models.
     paused: bool,
+    /// When the currently running tool started, if any.
+    since: Option<Instant>,
 }
 
 impl Progress {
@@ -1754,17 +1756,22 @@ impl Progress {
             }
             Event::ToolStart { name, detail } => {
                 self.paused = false;
+                self.since = Some(Instant::now());
                 self.steps += 1;
                 self.lines
                     .push_back(format!("{name}: {}", short(detail, 100)));
             }
-            Event::ToolEnd { ok: true, .. } => {}
+            Event::ToolEnd { ok: true, .. } => {
+                self.since = None;
+            }
             Event::ToolEnd { ok: false, .. } => {
+                self.since = None;
                 if let Some(line) = self.lines.back_mut() {
                     *line += " (failed)";
                 }
             }
             Event::Retry { reason, wait } => {
+                self.since = None;
                 self.lines.push_back(format!(
                     "{}; trying again in {}",
                     short(reason, 200),
@@ -1777,6 +1784,7 @@ impl Progress {
             }
             Event::Switch { reason, from, to } => {
                 self.paused = false;
+                self.since = None;
                 self.lines.push_back(format!(
                     "{from} does not work: {}. {to} goes on.",
                     short(reason, 200)
@@ -1792,10 +1800,22 @@ impl Progress {
 
     /// Nothing, while there is nothing to show yet.
     fn text(&self, id: i64) -> Option<String> {
+        self.text_at(id, Instant::now())
+    }
+
+    fn text_at(&self, id: i64, now: Instant) -> Option<String> {
         if self.lines.is_empty() {
             return None;
         }
-        let lines: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+        let mut lines: Vec<String> = self.lines.iter().cloned().collect();
+        if let Some(since) = self.since {
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed >= Duration::from_secs(100)
+                && let Some(last) = lines.last_mut()
+            {
+                *last = format!("{last} ({})", duration(elapsed));
+            }
+        }
         let text = format!("Task {id}, step {}\n{}\n\n", self.steps, self.note);
         Some(format!("{}\n{}", text.trim(), lines.join("\n")))
     }
@@ -2109,5 +2129,46 @@ mod tests {
             }),
             Some(" pauses")
         );
+    }
+
+    #[test]
+    fn progress_appends_elapsed_time_for_long_running_tool() {
+        let mut p = Progress::default();
+        p.add(Event::ToolStart {
+            name: "shell",
+            detail: "cargo build",
+        });
+        let start = p.since.expect("since set on ToolStart");
+
+        // Below 100s: no elapsed suffix yet.
+        let short = p.text_at(7, start + Duration::from_secs(99)).unwrap();
+        assert!(short.ends_with("shell: cargo build"), "{short}");
+
+        // At 100s and 4 min: elapsed duration appended to the active tool line.
+        let at_100 = p.text_at(7, start + Duration::from_secs(100)).unwrap();
+        assert!(at_100.ends_with("shell: cargo build (2 min)"), "{at_100}");
+        let at_4m = p.text_at(7, start + Duration::from_secs(240)).unwrap();
+        assert!(at_4m.ends_with("shell: cargo build (4 min)"), "{at_4m}");
+
+        // ToolEnd clears the timer.
+        p.add(Event::ToolEnd {
+            ok: true,
+            output: "ok",
+        });
+        assert!(p.since.is_none());
+        let done = p.text_at(7, start + Duration::from_secs(300)).unwrap();
+        assert!(done.ends_with("shell: cargo build"), "{done}");
+
+        // Retry also clears the timer.
+        p.add(Event::ToolStart {
+            name: "shell",
+            detail: "step2",
+        });
+        assert!(p.since.is_some());
+        p.add(Event::Retry {
+            reason: "timeout",
+            wait: Duration::from_secs(5),
+        });
+        assert!(p.since.is_none());
     }
 }

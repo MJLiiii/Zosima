@@ -627,17 +627,11 @@ impl Tools {
         }
         let content = read_text(&real)?;
         let Some(first) = content.find(old) else {
-            bail!("old_text is not in the file");
+            bail!("{}", edit_not_found(&content, old));
         };
         let step = old.chars().next().map_or(1, char::len_utf8);
         if content[first + step..].contains(old) {
-            let non_overlapping = content.matches(old).count();
-            if non_overlapping > 1 {
-                bail!(
-                    "old_text is in the file {non_overlapping} times; include more text around it"
-                );
-            }
-            bail!("old_text matches overlapping places in the file; include more text around it");
+            bail!("{}", edit_multiple_matches(&content, old));
         }
         let updated = format!(
             "{}{new}{}",
@@ -666,6 +660,79 @@ impl Tools {
             None => self.folder.join(path),
         })
     }
+}
+
+/// 1-based line number of `byte_offset` inside `content`.
+fn line_of(content: &str, byte_offset: usize) -> usize {
+    content[..byte_offset]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// Formats an actionable error when `old` is not found verbatim in `content`.
+fn edit_not_found(content: &str, old: &str) -> String {
+    if content.contains("\r\n")
+        && !old.contains("\r\n")
+        && old.contains('\n')
+        && content.contains(&old.replace('\n', "\r\n"))
+    {
+        return "old_text is not in the file; the file uses CRLF (\\r\\n) line endings".into();
+    }
+    if let Some(first_line) = old.lines().next().map(str::trim).filter(|l| !l.is_empty()) {
+        let lines: Vec<usize> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.trim() == first_line)
+            .map(|(i, _)| i + 1)
+            .take(6)
+            .collect();
+        match lines.as_slice() {
+            [line] => {
+                return format!(
+                    "old_text is not in the file (its first line is at line {line}; check whitespace or surrounding lines)"
+                );
+            }
+            several if !several.is_empty() => {
+                let shown: Vec<String> = several.iter().take(5).map(usize::to_string).collect();
+                let list = if several.len() > 5 {
+                    format!("{}, ...", shown.join(", "))
+                } else {
+                    shown.join(", ")
+                };
+                return format!(
+                    "old_text is not in the file (its first line appears at lines {list}; check whitespace or surrounding lines)"
+                );
+            }
+            _ => {}
+        }
+    }
+    "old_text is not in the file".into()
+}
+
+/// Formats an actionable error when `old` matches more than one place in `content`.
+fn edit_multiple_matches(content: &str, old: &str) -> String {
+    let count = content.matches(old).count();
+    if count > 1 {
+        let shown: Vec<String> = content
+            .match_indices(old)
+            .take(5)
+            .map(|(offset, _)| line_of(content, offset).to_string())
+            .collect();
+        let list = if count > 5 {
+            format!("{}, ...", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        return format!(
+            "old_text is in the file {count} times (lines {list}); include more text around it"
+        );
+    }
+    let line = line_of(content, content.find(old).unwrap_or(0));
+    format!(
+        "old_text matches overlapping places in the file (line {line}); include more text around it"
+    )
 }
 
 /// Writes `content` to a sibling temporary file and renames it into place so a
@@ -1531,5 +1598,71 @@ mod tests {
                 ("zosima-9-200-1".to_string(), 250),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn edit_errors_hint_crlf_whitespace_and_multiple_match_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::new(dir.path().into(), dir.path().join("logs"));
+
+        // 1. CRLF file edited with LF old_text -> hints CRLF line endings.
+        std::fs::write(dir.path().join("crlf.txt"), "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let res = tools
+            .run(
+                "edit",
+                &json!({"path": "crlf.txt", "old_text": "alpha\nbeta", "new_text": "x"})
+                    .to_string(),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(res.text.contains("CRLF"), "{}", res.text);
+
+        // 2. Whitespace/indentation mismatch -> hints the 1-based line number.
+        std::fs::write(
+            dir.path().join("ws.txt"),
+            "fn main() {\n\tlet x = 1;\n\tlet y = 2;\n}\n",
+        )
+        .unwrap();
+        let res = tools
+            .run(
+                "edit",
+                &json!({"path": "ws.txt", "old_text": "    let x = 1;\n    let y = 2;", "new_text": "z"}).to_string(),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(
+            res.text.contains("first line is at line 2") && res.text.contains("whitespace"),
+            "{}",
+            res.text
+        );
+
+        // 3. Multiple matches -> lists 1-based line numbers (capped at 5 with ellipsis).
+        std::fs::write(
+            dir.path().join("dup.txt"),
+            "a\nfoo\nb\nfoo\nc\nfoo\nd\nfoo\ne\nfoo\nf\nfoo\n",
+        )
+        .unwrap();
+        let res = tools
+            .run(
+                "edit",
+                &json!({"path": "dup.txt", "old_text": "foo", "new_text": "bar"}).to_string(),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(
+            res.text.contains("6 times (lines 2, 4, 6, 8, 10, ...)"),
+            "{}",
+            res.text
+        );
+
+        // 4. Completely absent text -> plain not-found message.
+        let res = tools
+            .run(
+                "edit",
+                &json!({"path": "ws.txt", "old_text": "nope", "new_text": "z"}).to_string(),
+            )
+            .await;
+        assert!(!res.ok);
+        assert_eq!(res.text, "Error: old_text is not in the file");
     }
 }

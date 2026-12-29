@@ -25,11 +25,11 @@ const MAX_NOTES: usize = 10_000;
 
 const HELP: &str = "\
 Usage:
-  zosima run [--model NAMES] [--sandbox] TASK  Do a task and print the answer
-  zosima run --continue ID [MESSAGE]           Continue a task
-  zosima send [--file PATH] [TEXT]             Send the user a message on Telegram; - reads the text
-                                               from standard input
-  zosima wake TIME TEXT                        Start a task with this text later
+  zosima run [--model NAMES] [--sandbox] TASK  Do a task and print the answer; - reads from stdin
+  zosima run --continue ID [MESSAGE]           Continue a task; - reads MESSAGE from stdin
+  zosima tasks                                 Show running and recent tasks, wake-ups and tokens
+  zosima send [--file PATH] [TEXT]             Send the user a message on Telegram; - reads from stdin
+  zosima wake TIME TEXT                        Start a task later; - reads TEXT from stdin
   zosima wake [--cancel ID]                    Show or cancel what is planned
   zosima serve                                 The service: Telegram and its tasks
   zosima switch SYSTEM                         Try a built NixOS system
@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
     match args.next().as_deref() {
         Some("serve") => serve::serve(Setup::read()?).await,
         Some("run") => run(args).await,
+        Some("tasks") => tasks(args).await,
         Some("send") => send(args).await,
         Some("wake") => wake(args).await,
         Some("switch") => {
@@ -81,9 +82,13 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut model = None;
     let mut old_task = None;
     let mut sandbox = false;
-    while let Some(option) = args.next_if(|arg| arg.starts_with('-')) {
+    let mut literal = false;
+    while let Some(option) = args.next_if(|arg| arg.starts_with('-') && arg != "-") {
         match option.as_str() {
-            "--" => break,
+            "--" => {
+                literal = true;
+                break;
+            }
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
@@ -104,8 +109,23 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             other => bail!("unknown option {other}\n\n{HELP}"),
         }
     }
-    let message = args.collect::<Vec<_>>().join(" ");
+    let rest: Vec<String> = args.collect();
+    let from_stdin = !literal && rest.first().map(String::as_str) == Some("-");
+    let message = if from_stdin {
+        if rest.len() > 1 {
+            bail!(
+                "'-' reads the task from standard input; put options before '-' \
+                 and do not pass extra text"
+            );
+        }
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        rest.join(" ")
+    };
     let message = Some(message.trim()).filter(|m| !m.is_empty());
+    if from_stdin && message.is_none() {
+        bail!("standard input is empty\n\n{HELP}");
+    }
 
     if old_task.is_some() && sandbox {
         bail!("--sandbox cannot be used with --continue; the task keeps its own sandbox setting");
@@ -184,7 +204,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
     let mut stopped = false;
     let instructions = tokio::select! {
-        text = instructions(&task, &gateway, &setup.home, is_helper) => Some(text),
+        text = instructions(&task, &history, &gateway, &setup.home, is_helper) => Some(text),
         _ = interrupt.recv() => { stopped = true; None }
         _ = terminate.recv() => { stopped = true; None }
         _ = async {
@@ -194,11 +214,16 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             }
         } => { stopped = true; None }
     };
+    let (instructions, startup_err) = match instructions {
+        Some(Ok(text)) => (text, None),
+        Some(Err(err)) => (String::new(), Some(err)),
+        None => (String::new(), None),
+    };
     let mut agent = Agent {
         gateway,
         history,
         tools,
-        instructions: instructions.unwrap_or_default(),
+        instructions,
         max_context: setup.max_context.clone(),
         report: None,
     };
@@ -211,6 +236,8 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
     let result = if stopped {
         Err(anyhow::Error::new(Stopped))
+    } else if let Some(err) = startup_err {
+        Err(err)
     } else {
         // The agent uses its own connection all the time.
         let mut watcher = setup.history().await?;
@@ -384,7 +411,8 @@ impl Setup {
         report: Option<Report>,
     ) -> Result<Agent> {
         let (gateway, tools) = self.prepare_tools(task, is_helper)?;
-        let mut instructions = instructions(task, &gateway, &self.home, is_helper).await;
+        let mut instructions =
+            instructions(task, &history, &gateway, &self.home, is_helper).await?;
         if report.is_some() {
             instructions += include_str!("prompts/telegram.md");
         }
@@ -396,6 +424,22 @@ impl Setup {
             max_context: self.max_context.clone(),
             report,
         })
+    }
+}
+
+/// Prints the overview of tasks, planned wake-ups and today's tokens.
+async fn tasks(mut args: impl Iterator<Item = String>) -> Result<()> {
+    match args.next().as_deref() {
+        None => {
+            let history = Setup::open_history().await?;
+            println!("{}", history.overview().await?);
+            Ok(())
+        }
+        Some("--help" | "-h") => {
+            println!("{HELP}");
+            Ok(())
+        }
+        Some(other) => bail!("unknown option {other}\n\n{HELP}"),
     }
 }
 
@@ -491,47 +535,66 @@ async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         Ok(value) => Some(value.parse().with_context(|| format!("wrong {PARENT}"))?),
     };
-    let rest = args.collect::<Vec<_>>().join(" ");
-    let history = Setup::open_history().await?;
+    let rest: Vec<String> = args.collect();
     match first.as_deref() {
         None => {
+            let history = Setup::open_history().await?;
             for wake in history.planned().await? {
                 println!("{} at {}: {}", wake.id, wake.time, wake.text);
             }
         }
         Some("--cancel") => {
-            let id = rest.trim().parse().context("the ID is a number")?;
+            let id = rest
+                .join(" ")
+                .trim()
+                .parse()
+                .context("the ID is a number")?;
+            let history = Setup::open_history().await?;
             if !history.cancel(id).await? {
                 bail!("there is no wake-up {id}. The daily look is the setting ZOSIMA_DAILY");
             }
             println!("canceled");
         }
         Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}\n\n{HELP}"),
-        Some(_) if rest.trim().is_empty() => bail!("what is the task?\n\n{HELP}"),
         Some(time) => {
-            let wake = history.plan(time, rest.trim(), task).await?;
+            let text = match rest.as_slice() {
+                [first, tail @ ..] if first == "--" => tail.join(" "),
+                [only] if only == "-" => std::io::read_to_string(std::io::stdin())?,
+                [first, ..] if first == "-" => {
+                    bail!("'-' reads the task from standard input; do not pass extra text")
+                }
+                _ => rest.join(" "),
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                bail!("what is the task?\n\n{HELP}");
+            }
+            let history = Setup::open_history().await?;
+            let wake = history.plan(time, text, task).await?;
             println!("planned as {} at {}", wake.id, wake.time);
         }
     }
     Ok(())
 }
 
-/// The index of the notes, which is a part of the instructions.
-fn notes(home: &Path) -> String {
+/// Reads the index of the notes, which is a part of the instructions.
+/// Returns `Err` with fallback text when the file exists but cannot be read,
+/// so transient read errors are not snapshotted permanently into `tasks.notes`.
+fn notes(home: &Path) -> std::result::Result<String, String> {
     let text = match std::fs::read_to_string(home.join("Notes/index.md")) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return "There is no index yet.".into();
+            return Ok("There is no index yet.".into());
         }
-        Err(error) => return format!("[The index cannot be read: {error}]"),
+        Err(error) => return Err(format!("[The index cannot be read: {error}]")),
     };
-    match text.char_indices().nth(MAX_NOTES) {
+    Ok(match text.char_indices().nth(MAX_NOTES) {
         Some((end, _)) => format!(
             "{}\n[The rest is missing. The index is longer than {MAX_NOTES} letters: shorten it.]",
             &text[..end]
         ),
         None => text,
-    }
+    })
 }
 
 /// True when the parent process ignored SIGHUP (for example via `nohup`), so we
@@ -620,7 +683,13 @@ fn make_tools(task: &Task, home: &Path, is_helper: bool) -> Result<Tools> {
     Ok(tools)
 }
 
-async fn instructions(task: &Task, gateway: &Gateway, home: &Path, is_helper: bool) -> String {
+async fn instructions(
+    task: &Task,
+    history: &History,
+    gateway: &Gateway,
+    home: &Path,
+    is_helper: bool,
+) -> Result<String> {
     let mut text = if task.sandbox {
         include_str!("prompts/sandbox.md").to_string()
     } else {
@@ -629,6 +698,17 @@ async fn instructions(task: &Task, gateway: &Gateway, home: &Path, is_helper: bo
     if is_helper {
         text += include_str!("prompts/helper.md");
     }
+    let notes_text = if !task.sandbox && text.contains("{notes}") {
+        match notes(home) {
+            Ok(current) => history
+                .task_notes(task, Some(&current))
+                .await?
+                .unwrap_or(current),
+            Err(fallback) => history.task_notes(task, None).await?.unwrap_or(fallback),
+        }
+    } else {
+        String::new()
+    };
     // Without an answer, the first request to the model reports the problem.
     let models = if !task.sandbox && !is_helper && text.contains("{models}") {
         gateway.models().await.unwrap_or_default().join(", ")
@@ -636,14 +716,13 @@ async fn instructions(task: &Task, gateway: &Gateway, home: &Path, is_helper: bo
         String::new()
     };
     let task_id = task.id.to_string();
-    let mut cached_notes: Option<String> = None;
-    expand_template(&text, |key| match key {
+    Ok(expand_template(&text, |key| match key {
         "folder" => Some(task.folder.clone()),
         "task" => Some(task_id.clone()),
         "models" => Some(models.clone()),
-        "notes" => Some(cached_notes.get_or_insert_with(|| notes(home)).clone()),
+        "notes" => Some(notes_text.clone()),
         _ => None,
-    })
+    }))
 }
 
 /// Replaces `{key}` placeholders in a single pass so substituted values
