@@ -1089,6 +1089,95 @@ impl History {
         Ok(item)
     }
 
+    /// Tasks that are currently running or locked by any process.
+    pub async fn active_task_ids(&self) -> Result<Vec<i64>> {
+        let sql = format!(
+            "select id from tasks t where t.state = 'running' or {}",
+            is_locked("t")
+        );
+        let rows = self.db.query(&sql, &[]).await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// Strips inline base64 media payloads from earlier steps of `task_id` that
+    /// have left the active conversation.
+    async fn prune_media_before(&self, task_id: i64, before_step_id: i64) -> Result<u64> {
+        let sql = format!(
+            "select s.id from steps s
+             where s.task_id = $1 and s.id < $2
+                 and s.kind in ('function_call_output', 'context')
+                 and {HAS_MEDIA}
+             order by s.id"
+        );
+        let ids: Vec<i64> = self
+            .db
+            .query(&sql, &[&task_id, &before_step_id])
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        self.prune_steps_media(&ids, false).await
+    }
+
+    /// Strips inline base64 media payloads from steps of unlocked tasks that have
+    /// either left the active conversation or stayed inactive for longer than `older_than`.
+    pub async fn prune_old_media(&self, older_than: Duration) -> Result<u64> {
+        let secs = older_than.as_secs_f64();
+        let sql = format!(
+            "select s.id from steps s
+             join tasks t on t.id = s.task_id
+             where s.kind in ('function_call_output', 'context')
+                 and not {}
+                 and (
+                     (t.state <> 'running' and t.updated_at < now() - make_interval(secs => $1))
+                     or s.id < coalesce((
+                         select max(c.id) from steps c
+                         where c.task_id = s.task_id and c.kind = 'context'
+                     ), 0)
+                 )
+                 and {HAS_MEDIA}
+             order by s.id",
+            is_locked("t")
+        );
+        let ids: Vec<i64> = self
+            .db
+            .query(&sql, &[&secs])
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        self.prune_steps_media(&ids, true).await
+    }
+
+    /// Strips inline media one step at a time so peak memory stays bounded even if
+    /// many large files accumulated.
+    async fn prune_steps_media(&self, ids: &[i64], only_unlocked: bool) -> Result<u64> {
+        let mut pruned = 0u64;
+        let lock_guard = if only_unlocked {
+            format!(" and not {}", is_locked("t"))
+        } else {
+            String::new()
+        };
+        let select_sql = format!(
+            "select s.item from steps s join tasks t on t.id = s.task_id
+             where s.id = $1{lock_guard}"
+        );
+        let update_sql = format!(
+            "update steps s set item = $2 from tasks t
+             where s.id = $1 and t.id = s.task_id{lock_guard}"
+        );
+        for &id in ids {
+            let Some(row) = self.db.query_opt(&select_sql, &[&id]).await? else {
+                continue;
+            };
+            let mut item: Value = row.get(0);
+            if strip_media(&mut item) {
+                pruned += self.db.execute(&update_sql, &[&id, &item]).await?;
+            }
+        }
+        Ok(pruned)
+    }
+
     /// Saves one item that contains its own step number.
     pub async fn add_numbered(
         &self,
@@ -1096,6 +1185,17 @@ impl History {
         kind: &str,
         item: impl FnOnce(i64) -> Value,
     ) -> Result<Value> {
+        self.insert_numbered(task, kind, item)
+            .await
+            .map(|(_, item)| item)
+    }
+
+    async fn insert_numbered(
+        &self,
+        task: &Task,
+        kind: &str,
+        item: impl FnOnce(i64) -> Value,
+    ) -> Result<(i64, Value)> {
         let next = "select nextval(pg_get_serial_sequence('steps', 'id'))";
         let id: i64 = self.db.query_one(next, &[]).await?.get(0);
         let item = clean_json(item(id));
@@ -1106,7 +1206,7 @@ impl History {
                 &[&id, &task.id, &kind, &item_text(&item), &item],
             )
             .await?;
-        Ok(item)
+        Ok((id, item))
     }
 
     /// Replaces the conversation with `summary` and the steps in `keep`. Returns
@@ -1171,12 +1271,15 @@ impl History {
                 .filter(|p| p["type"] == "input_image" || p["type"] == "input_file");
             content.extend(media.cloned());
         }
-        self.add_numbered(
-            task,
-            "context",
-            |_| json!({ "type": "message", "role": "user", "content": content }),
-        )
-        .await
+        let (id, item) = self
+            .insert_numbered(
+                task,
+                "context",
+                |_| json!({ "type": "message", "role": "user", "content": content }),
+            )
+            .await?;
+        self.prune_media_before(task.id, id).await?;
+        Ok(item)
     }
 
     /// Emergency compaction when a request exceeds the model's context limit.
@@ -1265,12 +1368,15 @@ impl History {
             }
         }
 
-        self.add_numbered(
-            task,
-            "context",
-            |_| json!({ "type": "message", "role": "user", "content": content }),
-        )
-        .await
+        let (id, item) = self
+            .insert_numbered(
+                task,
+                "context",
+                |_| json!({ "type": "message", "role": "user", "content": content }),
+            )
+            .await?;
+        self.prune_media_before(task.id, id).await?;
+        Ok(item)
     }
 
     pub async fn usage(&self, task: &Task) -> Result<Usage> {
@@ -1341,6 +1447,41 @@ fn wake(row: &tokio_postgres::Row) -> Wake {
 const TASK_OF_MESSAGE: &str = "select task_id from messages
     where telegram_id = $1 and task_id is not null order by id desc limit 1";
 
+/// SQL predicate: `s.item` contains an inline `input_image` or `input_file` payload.
+const HAS_MEDIA: &str = "(
+    s.item->'output' @> '[{\"type\": \"input_image\"}]'::jsonb
+    or s.item->'output' @> '[{\"type\": \"input_file\"}]'::jsonb
+    or s.item->'content' @> '[{\"type\": \"input_image\"}]'::jsonb
+    or s.item->'content' @> '[{\"type\": \"input_file\"}]'::jsonb
+)";
+
+/// Replaces inline `input_image` and `input_file` payloads in a step item with
+/// compact `input_text` placeholders so old base64 blobs do not bloat PostgreSQL
+/// while keeping the JSON valid for older Zosima versions and resumed tasks.
+fn strip_media(item: &mut Value) -> bool {
+    let mut changed = false;
+    for key in ["output", "content"] {
+        let Some(parts) = item.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            let replacement = match part["type"].as_str() {
+                Some("input_image") => Some("[image omitted from history]".to_string()),
+                Some("input_file") => match part["filename"].as_str().filter(|s| !s.is_empty()) {
+                    Some(name) => Some(format!("[file omitted from history: {name}]")),
+                    None => Some("[file omitted from history]".to_string()),
+                },
+                _ => None,
+            };
+            if let Some(text) = replacement {
+                *part = json!({ "type": "input_text", "text": text });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 pub fn duration(time: Duration) -> String {
     match time.as_secs() {
         seconds @ 0..100 => format!("{seconds} s"),
@@ -1371,5 +1512,50 @@ fn clean_json(value: Value) -> Value {
             .map(|(k, v)| (clean(&k), clean_json(v)))
             .collect(),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_media_replaces_blobs_and_is_idempotent() {
+        let mut output_item = json!({
+            "type": "function_call_output",
+            "call_id": "1",
+            "output": [
+                { "type": "input_text", "text": "File /tmp/video.mp4" },
+                { "type": "input_file", "filename": "video.mp4", "file_data": "data:video/mp4;base64,AAAA" }
+            ]
+        });
+        assert!(strip_media(&mut output_item));
+        assert_eq!(
+            output_item["output"][1],
+            json!({ "type": "input_text", "text": "[file omitted from history: video.mp4]" })
+        );
+        assert!(!strip_media(&mut output_item));
+
+        let mut context_item = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": "Summary" },
+                { "type": "input_image", "image_url": "data:image/png;base64,BBBB" },
+                { "type": "input_file", "file_data": "data:application/pdf;base64,CCCC" }
+            ]
+        });
+        assert!(strip_media(&mut context_item));
+        assert_eq!(
+            context_item["content"][1],
+            json!({ "type": "input_text", "text": "[image omitted from history]" })
+        );
+        assert_eq!(
+            context_item["content"][2],
+            json!({ "type": "input_text", "text": "[file omitted from history]" })
+        );
+
+        let mut plain = json!({ "type": "function_call_output", "call_id": "2", "output": "ok" });
+        assert!(!strip_media(&mut plain));
     }
 }

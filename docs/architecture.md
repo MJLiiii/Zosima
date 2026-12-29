@@ -89,6 +89,7 @@ or its provider is broken:
 | `/tasks` | List tasks, also those Zosima started itself, and today's token use, in total and for each model |
 | `/stop` | Stop a task and its commands |
 | `/model` | Show the models, choose one, or set their order. See [detailed-design.md](detailed-design.md) |
+| `/wake` | List planned wake-ups, or cancel one with `/wake cancel NUMBER` |
 | `/rollback` | Return to the system before the last change. See [nixos.md](nixos.md) |
 
 ## When Zosima should ask

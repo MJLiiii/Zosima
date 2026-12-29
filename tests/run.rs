@@ -2034,3 +2034,169 @@ async fn plan_parses_tomorrow_and_colon_intervals_and_guards_daily_sentinel() {
         "{daily_err:#}"
     );
 }
+
+#[tokio::test]
+async fn media_payloads_are_pruned_on_shorten_and_maintenance() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let mut history = History::open(&db, "").await.unwrap();
+
+    // 1. Task with an inline image and file; keeping the image across shorten() copies it
+    // into the new context step and strips the duplicate blob from the older step.
+    let task1 = history
+        .new_task("media shorten", "/tmp", "test", None, false)
+        .await
+        .unwrap();
+    let img_step = history
+        .add_numbered(&task1, "function_call_output", |id| {
+            json!({
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    { "type": "input_text", "text": format!("Image /tmp/a.png\n[step {id}]") },
+                    { "type": "input_image", "image_url": "data:image/png;base64,AAAA" }
+                ]
+            })
+        })
+        .await
+        .unwrap();
+    let _ = img_step;
+    let _file_step = history
+        .add_numbered(&task1, "function_call_output", |id| {
+            json!({
+                "type": "function_call_output",
+                "call_id": "c2",
+                "output": [
+                    { "type": "input_text", "text": format!("File /tmp/b.mp4\n[step {id}]") },
+                    { "type": "input_file", "filename": "b.mp4", "file_data": "data:video/mp4;base64,BBBB" }
+                ]
+            })
+        })
+        .await
+        .unwrap();
+
+    let (pg, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let rows = pg
+        .query(
+            "select id from steps where task_id = $1 order by id",
+            &[&task1.id],
+        )
+        .await
+        .unwrap();
+    let (img_id, file_id): (i64, i64) = (rows[0].get(0), rows[1].get(0));
+
+    // Shorten keeping img_id but dropping file_id.
+    let ctx1 = history.shorten(&task1, "sum1", &[img_id]).await.unwrap();
+    // Active context kept the image blob!
+    assert!(ctx1.to_string().contains("data:image/png;base64,AAAA"));
+    // Both earlier steps were stripped in PostgreSQL.
+    let old_img: serde_json::Value = pg
+        .query_one("select item from steps where id = $1", &[&img_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!old_img.to_string().contains("base64"));
+    assert!(old_img.to_string().contains("[image omitted from history]"));
+    let old_file: serde_json::Value = pg
+        .query_one("select item from steps where id = $1", &[&file_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!old_file.to_string().contains("base64"));
+    assert!(
+        old_file
+            .to_string()
+            .contains("[file omitted from history: b.mp4]")
+    );
+
+    // Second shorten without keeping anything strips the image from ctx1 as well.
+    let ctx2 = history.shorten(&task1, "sum2", &[]).await.unwrap();
+    assert!(!ctx2.to_string().contains("base64"));
+    let remaining: i64 = pg
+        .query_one(
+            "select count(*) from steps where task_id = $1 and item::text like '%base64%'",
+            &[&task1.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining, 0);
+
+    // 2. Finished task with media: kept while locked or recent, pruned once unlocked & old.
+    let task2 = history
+        .new_task("old finished", "/tmp", "test", None, false)
+        .await
+        .unwrap();
+    history
+        .add_numbered(&task2, "function_call_output", |id| {
+            json!({
+                "type": "function_call_output",
+                "call_id": "c3",
+                "output": [
+                    { "type": "input_text", "text": format!("File /tmp/c.mp3\n[step {id}]") },
+                    { "type": "input_file", "filename": "c.mp3", "file_data": "data:audio/mpeg;base64,CCCC" }
+                ]
+            })
+        })
+        .await
+        .unwrap();
+    history.finish(&task2, "done", None).await.unwrap();
+    // Make it look 10 days old, while still holding the advisory lock on `history`.
+    pg.execute(
+        "update tasks set updated_at = now() - interval '10 days' where id = $1",
+        &[&task2.id],
+    )
+    .await
+    .unwrap();
+    let other = History::open(&db, "").await.unwrap();
+    // Locked by `history`: listed as active and must NOT be pruned.
+    assert!(other.active_task_ids().await.unwrap().contains(&task2.id));
+    assert_eq!(
+        other
+            .prune_old_media(Duration::from_secs(3 * 86_400))
+            .await
+            .unwrap(),
+        0
+    );
+    // Drop `history` and wait for PostgreSQL to close its session and release the advisory lock.
+    drop(history);
+    for _ in 0..50 {
+        if !other.active_task_ids().await.unwrap().contains(&task2.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!other.active_task_ids().await.unwrap().contains(&task2.id));
+    // Finished, unlocked, and 10 days old -> pruned!
+    assert_eq!(
+        other
+            .prune_old_media(Duration::from_secs(3 * 86_400))
+            .await
+            .unwrap(),
+        1
+    );
+    // Re-running is idempotent.
+    assert_eq!(
+        other
+            .prune_old_media(Duration::from_secs(3 * 86_400))
+            .await
+            .unwrap(),
+        0
+    );
+    let pruned_item: serde_json::Value = pg
+        .query_one(
+            "select item from steps where task_id = $1 order by id desc limit 1",
+            &[&task2.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        pruned_item
+            .to_string()
+            .contains("[file omitted from history: c.mp3]")
+    );
+}

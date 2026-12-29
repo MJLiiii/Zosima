@@ -78,7 +78,8 @@ One table in PostgreSQL, `messages`, holds the whole chat:
 - `zosima send` only adds a row. The service sends it.
 - It knows which task each message belongs to, so that you can reply to it.
 
-While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `/tasks` work.
+While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`, `/help` and
+`/rollback` still work.
 
 ## 2. The loop
 
@@ -155,7 +156,7 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 - When only one model is left and its limit is reached, the task pauses. Zosima tells you, with the
   time of the reset if the provider reports it, and continues by itself after that.
 - **You choose with `/model` on Telegram**, for the newest task and all new ones, also while a task
-  works. Reply to a message to choose for its task.
+  works. Reply to a message to choose for its task without changing the choice for new tasks.
   - `/model` shows what is used now, and all models.
   - `/model one` uses only this model. A part of the name is enough. Zosima then never moves to
     another one by itself.
@@ -199,9 +200,14 @@ While PostgreSQL is down, your messages stay at Telegram, and only `/stop` and `
 - Code records each step before and after it happens.
 - After a crash, the task continues by itself. The model is told which command was interrupted, and
   decides how to check and go on.
-- The history stores everything unchanged, also secrets that a command prints. Only `mjli`, root
-  and the database administrator can read it. The model is advised not to print secrets, because
-  the model provider receives them too.
+- The history stores text unchanged, also secrets that a command prints. Only `mjli`, root and the
+  database administrator can read it. The model is advised not to print secrets, because the model
+  provider receives them too.
+- To keep PostgreSQL and `~/.local/state/zosima/` from growing without bound, inline base64 media
+  payloads are replaced with compact placeholders once a step leaves the active conversation (or
+  after a finished task has been inactive for three days), oversized finished command logs (> 16 MB)
+  have their middle trimmed, and old logs, sandbox folders and downloaded Telegram attachments are
+  removed after 14 days.
 
 ## 8. System changes
 

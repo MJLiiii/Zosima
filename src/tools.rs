@@ -20,6 +20,10 @@ use tokio::process::{Child, Command};
 
 /// Longest text result given to the model, in bytes.
 const MAX_OUTPUT: usize = 30_000;
+/// Largest finished command log kept untouched on disk before trimming its middle.
+const MAX_KEPT_LOG: u64 = 16 * 1024 * 1024;
+/// How much of the start and end to keep when trimming an oversized finished log.
+const TRIM_LOG_KEEP: u64 = 1024 * 1024;
 const MAX_IMAGE: u64 = 10_000_000;
 /// For audio, video and PDF.
 const MAX_FILE: u64 = 20_000_000;
@@ -128,7 +132,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "name": "read",
             "description": "Read a text file, look at an image (PNG, JPEG, GIF or WebP) or a video (MP4, \
-                WebM or MOV), listen to audio (OGG, MP3, WAV, FLAC, M4A or AAC), or read a PDF. \
+                WebM or MOV), listen to audio (OGG, MP3, WAV, FLAC, M4A, AAC or WEBA), or read a PDF. \
                 Images can have up to 10 MB, and audio, video and PDF up to 20 MB.",
             "strict": false,
             "parameters": {
@@ -344,6 +348,8 @@ impl Tools {
             );
         } else if !shortened {
             let _ = std::fs::remove_file(&path);
+        } else {
+            let _ = trim_log(&path, MAX_KEPT_LOG, TRIM_LOG_KEEP, TRIM_LOG_KEEP);
         }
         Ok(Output::text(
             ok,
@@ -473,11 +479,13 @@ impl Tools {
         .map_err(|_| anyhow::anyhow!("the sandbox timed out after {} s", limit.as_secs()))?;
         let output = output?;
         let Ok(mut result) = serde_json::from_slice::<Value>(&output.stdout) else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            if !stderr.is_empty() {
+                bail!("the sandbox failed: {stderr}");
+            }
             sent?;
-            bail!(
-                "the sandbox failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            bail!("the sandbox failed");
         };
         Ok(Output {
             ok: result["ok"] == true,
@@ -1132,4 +1140,55 @@ fn stop_units(pattern: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// Keeps the first `keep_head` and last `keep_tail` bytes of an oversized finished
+/// command log so a runaway command does not consume gigabytes on disk.
+fn trim_log(path: &Path, max_bytes: u64, keep_head: u64, keep_tail: u64) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size <= max_bytes || size <= keep_head.saturating_add(keep_tail) {
+        return Ok(false);
+    }
+    let tmp_path = path.with_extension("log.tmp");
+    let mut tmp = std::fs::File::create(&tmp_path)?;
+    let result = (|| -> std::io::Result<()> {
+        let head = std::io::copy(&mut (&file).take(keep_head), &mut tmp)?;
+        let omitted = size.saturating_sub(head.saturating_add(keep_tail));
+        writeln!(tmp, "\n[... {omitted} bytes trimmed from log ...]")?;
+        file.seek(SeekFrom::Start(size - keep_tail))?;
+        std::io::copy(&mut (&file).take(keep_tail), &mut tmp)?;
+        tmp.flush()?;
+        drop(tmp);
+        std::fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result.map(|()| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_log_compacts_oversized_finished_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cmd.log");
+        let content = format!("{}{}{}", "A".repeat(100), "M".repeat(500), "Z".repeat(100));
+        std::fs::write(&path, &content).unwrap();
+
+        // Below max_bytes: left untouched.
+        assert!(!trim_log(&path, 1000, 50, 50).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+
+        // Above max_bytes: keeps head + marker + tail.
+        assert!(trim_log(&path, 200, 50, 60).unwrap());
+        let trimmed = std::fs::read_to_string(&path).unwrap();
+        assert!(trimmed.starts_with(&"A".repeat(50)), "{trimmed}");
+        assert!(trimmed.ends_with(&"Z".repeat(60)), "{trimmed}");
+        assert!(trimmed.contains("590 bytes trimmed from log"), "{trimmed}");
+        assert!(!path.with_extension("log.tmp").exists());
+    }
 }

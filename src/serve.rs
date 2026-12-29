@@ -4,7 +4,7 @@
 use crate::telegram::{Message, RateLimited, Refused, ServerError, Telegram};
 use crate::{Setup, setting};
 use anyhow::{Context, Result, bail};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,14 @@ const LONG_WAIT: Duration = Duration::from_secs(120);
 /// After this many consecutive 5xx send failures (~6 min of backoff) while Telegram
 /// itself is reachable, abandon the message and tell the user so it does not retry forever.
 const MAX_SEND_FAILURES: u32 = 10;
+/// Wait briefly after startup before running background storage maintenance.
+const MAINTENANCE_DELAY: Duration = Duration::from_secs(60);
+/// How often background storage maintenance runs.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// Keep inline media payloads in finished/waiting tasks for this long before stripping them.
+const MEDIA_MAX_AGE: Duration = Duration::from_secs(3 * 86_400);
+/// Keep old command logs, sandbox folders, and received Telegram files for this long.
+const STATE_MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
 
 const COMMANDS: [(&str, &str); 5] = [
     ("new", "Start a new task"),
@@ -180,6 +188,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         _ = service.download_worker(incoming) => {}
         _ = service.manage() => {}
         _ = service.send() => {}
+        _ = service.maintain() => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
@@ -1379,6 +1388,39 @@ impl Service {
             stop_batch: count == 1,
         }
     }
+
+    /// Periodically strips old inline media payloads from PostgreSQL and removes
+    /// expired logs, sandbox folders, and received Telegram attachments.
+    async fn maintain(self: &Arc<Self>) {
+        sleep(MAINTENANCE_DELAY).await;
+        loop {
+            if let Err(error) = self.maintain_once().await
+                && !is_database_down(&error)
+            {
+                eprintln!("maintenance: {error:#}");
+            }
+            sleep(MAINTENANCE_INTERVAL).await;
+        }
+    }
+
+    async fn maintain_once(self: &Arc<Self>) -> Result<()> {
+        let history = self.setup.history().await?;
+        let pruned = history.prune_old_media(MEDIA_MAX_AGE).await?;
+        let mut active: HashSet<i64> = history.active_task_ids().await?.into_iter().collect();
+        active.extend(lock(&self.running).keys().copied());
+        let state_dir = self.setup.home.join(".local/state/zosima");
+        let removed = tokio::task::spawn_blocking(move || {
+            cleanup_state_dir(&state_dir, STATE_MAX_AGE, &active)
+        })
+        .await
+        .unwrap_or(0);
+        if pruned > 0 || removed > 0 {
+            eprintln!(
+                "maintenance: pruned {pruned} media step(s), removed {removed} old state item(s)"
+            );
+        }
+        Ok(())
+    }
 }
 
 enum SendAction {
@@ -1580,6 +1622,120 @@ impl Progress {
     }
 }
 
+/// Removes expired command logs, sandbox directories, and received Telegram
+/// attachments from `state_dir`. Only touches known transient artifacts, never
+/// follows symlinks, and never deletes files belonging to `active_tasks`.
+fn cleanup_state_dir(state_dir: &Path, max_age: Duration, active_tasks: &HashSet<i64>) -> u64 {
+    let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
+        return 0;
+    };
+    let mut removed = 0u64;
+    if let Ok(entries) = std::fs::read_dir(state_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_file() && name.ends_with(".log") {
+                if log_task_id(name).is_some_and(|id| active_tasks.contains(&id)) {
+                    continue;
+                }
+                if entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|mtime| mtime < cutoff)
+                    && std::fs::remove_file(&path).is_ok()
+                {
+                    removed += 1;
+                }
+            } else if ft.is_dir()
+                && let Some(id) = name
+                    .strip_prefix("sandbox-")
+                    .and_then(|s| s.parse::<i64>().ok())
+            {
+                if active_tasks.contains(&id) {
+                    continue;
+                }
+                if dir_older_than(&path, cutoff) && std::fs::remove_dir_all(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    let received = state_dir.join("received");
+    if let Ok(entries) = std::fs::read_dir(&received) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file()
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|mtime| mtime < cutoff)
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Extracts the task ID from a log file named `{prefix}-{task}-{pid}-{seq}.log`.
+fn log_task_id(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".log")?;
+    let mut parts = stem.rsplit('-');
+    let _seq: u64 = parts.next()?.parse().ok()?;
+    let _pid: u64 = parts.next()?.parse().ok()?;
+    let task: i64 = parts.next()?.parse().ok()?;
+    // Must have a non-empty prefix before the task ID (not an old `{pid}-{seq}.log`).
+    parts.next().filter(|p| !p.is_empty())?;
+    Some(task)
+}
+
+/// True when `dir` and every entry inside it (without following symlinks) were
+/// last modified strictly before `cutoff`. Fails closed (returns false) on I/O errors.
+fn dir_older_than(dir: &Path, cutoff: SystemTime) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.modified().ok().is_some_and(|mtime| mtime < cutoff) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if !dir_older_than(&path, cutoff) {
+                return false;
+            }
+        } else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if !meta.modified().ok().is_some_and(|mtime| mtime < cutoff) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1623,5 +1779,96 @@ mod tests {
         assert_eq!(stops.len(), 1);
         let elapsed = stops[&7].elapsed();
         assert!(elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn parses_log_task_ids() {
+        assert_eq!(log_task_id("zosima-73-144148-226.log"), Some(73));
+        assert_eq!(log_task_id("my-test-12-99-0.log"), Some(12));
+        assert_eq!(log_task_id("685749-3.log"), None);
+        assert_eq!(log_task_id("last-rollback"), None);
+        assert_eq!(log_task_id("-73-144148-226.log"), None);
+    }
+
+    #[test]
+    fn cleanup_state_dir_prunes_only_old_inactive_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let old_time = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let touch_old = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        };
+
+        // Old log for inactive task -> removed.
+        let old_log = state.join("zosima-10-1234-1.log");
+        std::fs::write(&old_log, "old").unwrap();
+        touch_old(&old_log);
+
+        // Old log for active task 73 -> kept.
+        let active_log = state.join("zosima-73-1234-1.log");
+        std::fs::write(&active_log, "active").unwrap();
+        touch_old(&active_log);
+
+        // Fresh log -> kept.
+        let fresh_log = state.join("zosima-11-1234-2.log");
+        std::fs::write(&fresh_log, "fresh").unwrap();
+
+        // Guard state and worktree -> never touched even if old.
+        let guard = state.join("last-rollback");
+        std::fs::write(&guard, "99").unwrap();
+        touch_old(&guard);
+        let worktree = state.join("zosima-10");
+        std::fs::create_dir(&worktree).unwrap();
+        touch_old(&worktree);
+
+        // Symlink ending in .log -> never followed or removed.
+        let target = state.join("keep.txt");
+        std::fs::write(&target, "keep").unwrap();
+        touch_old(&target);
+        let link = state.join("zosima-10-1234-9.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Old sandbox dir for inactive task -> removed.
+        let old_sandbox = state.join("sandbox-10");
+        std::fs::create_dir(&old_sandbox).unwrap();
+        let old_resolv = old_sandbox.join("resolv.conf");
+        std::fs::write(&old_resolv, "nameserver 169.254.1.1\n").unwrap();
+        touch_old(&old_resolv);
+        touch_old(&old_sandbox);
+
+        // Old sandbox dir for active task 73 -> kept.
+        let active_sandbox = state.join("sandbox-73");
+        std::fs::create_dir(&active_sandbox).unwrap();
+        let active_resolv = active_sandbox.join("resolv.conf");
+        std::fs::write(&active_resolv, "nameserver 169.254.1.1\n").unwrap();
+        touch_old(&active_resolv);
+        touch_old(&active_sandbox);
+
+        // Received attachments: old removed, fresh kept.
+        let received = state.join("received");
+        std::fs::create_dir(&received).unwrap();
+        let old_file = received.join("1-old.jpg");
+        std::fs::write(&old_file, "img").unwrap();
+        touch_old(&old_file);
+        let fresh_file = received.join("2-new.jpg");
+        std::fs::write(&fresh_file, "img").unwrap();
+
+        let active = HashSet::from([73]);
+        let removed = cleanup_state_dir(state, Duration::from_secs(14 * 86_400), &active);
+        assert_eq!(removed, 3);
+        assert!(!old_log.exists());
+        assert!(!old_sandbox.exists());
+        assert!(!old_file.exists());
+        assert!(active_log.exists());
+        assert!(fresh_log.exists());
+        assert!(guard.exists());
+        assert!(worktree.exists());
+        assert!(target.exists());
+        assert!(link.symlink_metadata().is_ok());
+        assert!(active_sandbox.exists());
+        assert!(fresh_file.exists());
     }
 }
