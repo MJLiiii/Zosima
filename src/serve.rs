@@ -14,7 +14,8 @@ use tokio::time::sleep;
 use zosima::Event;
 use zosima::agent::Stopped;
 use zosima::history::{
-    History, Ready, ReceiveOutcome, Received, Report, StopOutcome, duration, is_database_down,
+    AlreadyRunning, EventTime, History, Ready, ReceiveOutcome, Received, Report, StopOutcome,
+    duration, is_database_down,
 };
 use zosima::tools;
 
@@ -70,48 +71,18 @@ struct Service {
     /// Messages that were sent directly: the task, and Telegram's number.
     shown: Mutex<VecDeque<(i64, i64)>>,
     /// `/stop NUMBER` requests received while PostgreSQL was down, applied once it returns.
-    pending_stops: Mutex<BTreeMap<i64, StopTime>>,
+    pending_stops: Mutex<BTreeMap<i64, EventTime>>,
     /// Wakes `receive` when `inbox` or `pending` drains so long-polling resumes immediately.
     saved: Notify,
     /// Wakes `manage` immediately when `inbox`, `shown`, or `pending_stops` has new work.
     inbox_ready: Notify,
+    /// Wall-clock time when this service process started, used to recognize pre-startup
+    /// replayed Telegram messages via their `date` field.
+    started_at: SystemTime,
     /// The time of the daily look, like "09:00".
     daily: Option<String>,
     /// Whether Telegram and PostgreSQL work.
     works: Mutex<(bool, bool)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StopTime {
-    Monotonic(Instant),
-    Wall(SystemTime),
-}
-
-impl StopTime {
-    fn now() -> Self {
-        Self::Monotonic(Instant::now())
-    }
-
-    fn elapsed(&self) -> Duration {
-        match self {
-            Self::Monotonic(at) => at.elapsed(),
-            Self::Wall(at) => SystemTime::now()
-                .duration_since(*at)
-                .unwrap_or(Duration::ZERO),
-        }
-    }
-
-    fn unix_secs(&self) -> f64 {
-        let wall = match self {
-            Self::Monotonic(at) => SystemTime::now()
-                .checked_sub(at.elapsed())
-                .unwrap_or(UNIX_EPOCH),
-            Self::Wall(at) => *at,
-        };
-        wall.duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs_f64()
-    }
 }
 
 enum IncomingWork {
@@ -123,14 +94,14 @@ enum IncomingWork {
         new: bool,
         text: String,
         file: Option<(String, String)>,
-        received_at: Instant,
+        received_at: EventTime,
     },
     Model {
         update: i64,
         telegram_id: i64,
         reply_to: Option<i64>,
         rest: String,
-        received_at: Instant,
+        received_at: EventTime,
     },
 }
 
@@ -139,6 +110,7 @@ struct Running {
     title: String,
     silent: bool,
     stop: Arc<Notify>,
+    stop_at: Arc<Mutex<Option<EventTime>>>,
 }
 
 /// Removes a provisionally inserted `running` entry if `manage_once` fails or times out
@@ -178,6 +150,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         pending_stops: Mutex::new(pending_stops),
         saved: Notify::new(),
         inbox_ready: Notify::new(),
+        started_at: SystemTime::now(),
         daily: parse_daily(&setting("ZOSIMA_DAILY", "09:00")),
         works: Mutex::default(),
     });
@@ -261,6 +234,12 @@ impl Service {
                             eprintln!("Telegram: {error:#}");
                         }
                     }
+                    if updates.is_empty() && unsaved.is_none() {
+                        // Telegram confirmed everything before `next` and had nothing new.
+                        // Reset to 0 so a new random lower `update_id` after >7 idle days
+                        // is still received.
+                        next = 0;
+                    }
                     for incoming in updates {
                         if incoming.update < next {
                             continue;
@@ -301,7 +280,7 @@ impl Service {
         let name = name.split('@').next().unwrap_or_default().to_lowercase();
         let rest = rest.trim().to_string();
         let service = self.clone();
-        let received_at = Instant::now();
+        let received_at = EventTime::from_telegram_date(message.date, self.started_at);
         match name.as_str() {
             "start" | "help" => self.tell(HELLO.into()),
             "rollback" => {
@@ -321,7 +300,9 @@ impl Service {
                 if !self.is_new_update("last-stop", update) {
                     return;
                 }
-                tokio::spawn(async move { service.stop(&rest, message.reply_to).await });
+                tokio::spawn(
+                    async move { service.stop(&rest, message.reply_to, received_at).await },
+                );
             }
             "tasks" => {
                 tokio::spawn(async move { service.list().await });
@@ -571,23 +552,24 @@ impl Service {
         Vec::new()
     }
 
-    fn record_pending_stop(&self, id: i64, at: StopTime) {
-        lock(&self.pending_stops).insert(id, at);
-        self.save_pending_stops();
+    fn record_pending_stop(&self, id: i64, at: EventTime) {
+        let mut stops = lock(&self.pending_stops);
+        stops.insert(id, at);
+        self.save_pending_stops(&stops);
+        drop(stops);
         self.inbox_ready.notify_one();
     }
 
-    fn clear_pending_stop(&self, id: i64, at: StopTime) {
+    fn clear_pending_stop(&self, id: i64, at: EventTime) {
         let mut stops = lock(&self.pending_stops);
         if stops.get(&id) == Some(&at) {
             stops.remove(&id);
-            drop(stops);
-            self.save_pending_stops();
+            self.save_pending_stops(&stops);
         }
     }
 
-    fn save_pending_stops(&self) {
-        let map: BTreeMap<String, f64> = lock(&self.pending_stops)
+    fn save_pending_stops(&self, stops: &BTreeMap<i64, EventTime>) {
+        let map: BTreeMap<String, f64> = stops
             .iter()
             .map(|(id, at)| (id.to_string(), at.unix_secs()))
             .collect();
@@ -609,7 +591,7 @@ impl Service {
         }
     }
 
-    async fn stop(&self, number: &str, reply_to: Option<i64>) {
+    async fn stop(&self, number: &str, reply_to: Option<i64>, stop_at: EventTime) {
         let running = lock(&self.running).clone();
         let mut task = None;
         if !number.is_empty() {
@@ -660,7 +642,13 @@ impl Service {
             // an external `zosima run` does not treat the killed command as a tool
             // error and keep going.
             let outcome = if lock(&self.works).1 {
-                let stop_in_db = async { self.setup.history().await?.stop_task(id).await };
+                let stop_in_db = async {
+                    self.setup
+                        .history()
+                        .await?
+                        .stop_task(id, stop_at.elapsed())
+                        .await
+                };
                 tokio::time::timeout(Duration::from_secs(3), stop_in_db)
                     .await
                     .ok()
@@ -685,7 +673,7 @@ impl Service {
                     self.say(text.trim()).await;
                 }
                 None => {
-                    self.record_pending_stop(id, StopTime::now());
+                    self.record_pending_stop(id, stop_at);
                     let text = format!(
                         "PostgreSQL does not answer. Commands of task {id} are stopped, \
                          and it will stay stopped when PostgreSQL is back."
@@ -695,6 +683,7 @@ impl Service {
             }
             return;
         };
+        *lock(&this.stop_at) = Some(stop_at);
         this.stop.notify_one();
         let mut others = running.clone();
         others.remove(&id);
@@ -960,10 +949,12 @@ impl Service {
             }
             if lock(&self.running).len() < MAX_TASKS {
                 let stop = Arc::new(Notify::new());
+                let stop_at = Arc::new(Mutex::new(None));
                 let running = Running {
                     title: task.title.clone(),
                     silent: task.silent,
                     stop: stop.clone(),
+                    stop_at: stop_at.clone(),
                 };
                 // Register before marking `running` in PostgreSQL so a concurrent
                 // `/stop ID` always hits `stop` instead of racing with startup.
@@ -974,7 +965,7 @@ impl Service {
                 };
                 history.mark(task.id, "running", Duration::ZERO).await?;
                 guard.disarm();
-                self.start(task, stop);
+                self.start(task, stop, stop_at);
             } else if !waiting.contains(&task.id) {
                 waiting.push(task.id);
                 let text = format!(
@@ -987,23 +978,33 @@ impl Service {
         Ok(())
     }
 
-    fn start(self: &Arc<Self>, task: Ready, stop: Arc<Notify>) {
+    fn start(
+        self: &Arc<Self>,
+        task: Ready,
+        stop: Arc<Notify>,
+        stop_at: Arc<Mutex<Option<EventTime>>>,
+    ) {
         let id = task.id;
         let service = self.clone();
         tokio::spawn(async move {
             let worker = service.clone();
             // In its own tokio task, so that a crash in one task stops only that one.
-            let work = tokio::spawn(async move { worker.work(&task, &stop).await });
+            let work = tokio::spawn(async move { worker.work(&task, &stop, &stop_at).await });
             if let Err(crash) = work.await {
                 service
-                    .pause(id, Some(&format!("{crash}")), Instant::now())
+                    .pause(id, Some(&format!("{crash}")), EventTime::now())
                     .await;
             }
             lock(&service.running).remove(&id);
         });
     }
 
-    async fn work(self: &Arc<Self>, task: &Ready, stop: &Notify) {
+    async fn work(
+        self: &Arc<Self>,
+        task: &Ready,
+        stop: &Notify,
+        stop_at: &Mutex<Option<EventTime>>,
+    ) {
         let id = task.id;
         let progress = Arc::new(Mutex::new(Progress::default()));
         let started = Instant::now();
@@ -1032,11 +1033,17 @@ impl Service {
             result = self.run(task, &progress) => (Some(result), None),
             at = async {
                 stop.notified().await;
-                Instant::now()
+                lock(stop_at).unwrap_or_else(EventTime::now)
             } => (None, Some(at)),
         };
         match result {
             Some(Ok(())) => finish_progress.finish("Done"),
+            Some(Err(error)) if error.is::<AlreadyRunning>() => {
+                // Another process (such as `zosima run --continue`) grabbed the
+                // advisory lock first. Exit quietly without pausing or killing it.
+                eprintln!("task {id}: {error:#}");
+                finish_progress.finish("Already running");
+            }
             Some(Err(error)) if error.is::<Stopped>() => {
                 stop_commands(id).await;
                 finish_progress.finish("Stopped");
@@ -1052,17 +1059,16 @@ impl Service {
             Some(Err(error)) => {
                 eprintln!("task {id}: {error:#}");
                 finish_progress.finish("Stopped by a problem");
-                self.pause(id, Some(&format!("{error:#}")), Instant::now())
+                self.pause(id, Some(&format!("{error:#}")), EventTime::now())
                     .await;
             }
             None => {
-                let at = stopped_at.unwrap_or_else(Instant::now);
-                let stop_time = StopTime::Monotonic(at);
+                let stop_time = stopped_at.unwrap_or_else(EventTime::now);
                 self.record_pending_stop(id, stop_time);
                 stop_commands(id).await;
                 finish_progress.finish("Stopped");
                 self.tell_for(id, format!("Task {id} is stopped."));
-                self.pause(id, None, at).await;
+                self.pause(id, None, stop_time).await;
                 self.clear_pending_stop(id, stop_time);
             }
         }
@@ -1110,10 +1116,14 @@ impl Service {
 
     /// Saves that the task does not run, however long PostgreSQL needs. Until
     /// then it counts as running, so that it does not start again.
-    async fn pause(&self, id: i64, problem: Option<&str>, since: Instant) {
+    async fn pause(&self, id: i64, problem: Option<&str>, since: EventTime) {
         let save = async || {
             let history = self.setup.history().await?;
-            history.mark(id, "waiting", since.elapsed()).await?;
+            if problem.is_none() {
+                history.mark_stopped(id, since.elapsed()).await?;
+            } else {
+                history.mark(id, "waiting", since.elapsed()).await?;
+            }
             history.stop_helpers(id).await?;
             if let Some(problem) = problem {
                 let text = format!(
@@ -1311,7 +1321,15 @@ impl Service {
                     }
                 }
             }
-            match self.telegram.send_markdown(&message.text).await {
+            // After repeated server errors on rich Markdown, fall back to plain text so
+            // a server-side Markdown bug does not cause the message to be abandoned.
+            let use_plain = deferred.get(&message.id).is_some_and(|(n, _)| *n >= 2);
+            let sent = if use_plain {
+                self.telegram.send(&message.text, false).await
+            } else {
+                self.telegram.send_markdown(&message.text).await
+            };
+            match sent {
                 Ok(numbers) => {
                     let (last, others) = numbers.split_last().context("nothing was sent")?;
                     history.sent(message.id, Ok(*last)).await?;
@@ -1338,8 +1356,8 @@ impl Service {
                         history.sent(message.id, Err(reason.clone())).await?;
                         if notify_user {
                             let note = format!(
-                                "A message could not be sent to Telegram after several tries \
-                                 ({reason}). It is still saved in PostgreSQL (message {}).",
+                                "A message could not be sent to Telegram ({reason}). \
+                                 It is still saved in PostgreSQL (message {}).",
                                 message.id
                             );
                             self.notify_abandoned(message.task, note);
@@ -1359,20 +1377,30 @@ impl Service {
     }
 
     /// Decides what to do when sending a message fails:
-    /// - `Refused`: permanently rejected by Telegram (or unreadable file); abandon immediately.
-    /// - `RateLimited` or network/timeout errors: never blame the message; retry after waiting.
-    /// - `ServerError` (5xx): defer this message with backoff so later messages are not blocked,
-    ///   and only abandon after `MAX_SEND_FAILURES` consecutive 5xxs while Telegram is reachable.
+    /// - `Refused`: permanently rejected by Telegram (or unreadable file); abandon immediately
+    ///   and notify the user unless Telegram returned 403 Forbidden.
+    /// - `RateLimited`: never blame the message; retry after waiting.
+    /// - `ServerError` (5xx) or a `reqwest::Error` while `getMe` still succeeds (for example a
+    ///   stuck upload timeout): defer this message with backoff so later messages are not blocked,
+    ///   and only abandon after `MAX_SEND_FAILURES` consecutive failures while Telegram is reachable.
     async fn classify_send_error(
         &self,
         id: i64,
         error: &anyhow::Error,
         deferred: &mut BTreeMap<i64, (u32, Instant)>,
     ) -> SendAction {
-        if error.is::<Refused>() {
-            return SendAction::Abandon { notify_user: false };
+        if let Some(refused) = error.downcast_ref::<Refused>() {
+            return SendAction::Abandon {
+                notify_user: !refused.forbidden,
+            };
         }
-        if !error.is::<ServerError>() {
+        if error.is::<RateLimited>() {
+            return SendAction::RetryNow;
+        }
+        let per_message = error.is::<ServerError>()
+            || (error.downcast_ref::<reqwest::Error>().is_some()
+                && self.telegram.check().await.is_ok());
+        if !per_message {
             return SendAction::RetryNow;
         }
         let count = deferred.get(&id).map_or(1, |(n, _)| n + 1);
@@ -1429,7 +1457,7 @@ enum SendAction {
     Abandon { notify_user: bool },
 }
 
-fn load_pending_stops(home: &Path) -> BTreeMap<i64, StopTime> {
+fn load_pending_stops(home: &Path) -> BTreeMap<i64, EventTime> {
     let path = home.join(".local/state/zosima/pending-stops.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return BTreeMap::new();
@@ -1448,7 +1476,7 @@ fn load_pending_stops(home: &Path) -> BTreeMap<i64, StopTime> {
             let wall = UNIX_EPOCH
                 .checked_add(Duration::from_secs_f64(secs))
                 .unwrap_or(UNIX_EPOCH);
-            Some((id, StopTime::Wall(wall)))
+            Some((id, EventTime::Wall(wall)))
         })
         .collect()
 }

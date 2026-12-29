@@ -16,7 +16,6 @@ struct Chat {
     updates: Vec<Value>,
     /// The number, the newest text and the file of each message from Zosima.
     sent: Vec<(i64, String, String)>,
-    confirmed: i64,
     broken: bool,
     fail_commands: bool,
     fail_rich: u32,
@@ -50,6 +49,9 @@ impl Telegram {
                 let chat = shared.clone();
                 tokio::spawn(async move {
                     let (head, body) = receive(&mut socket).await;
+                    if head.is_empty() {
+                        return;
+                    }
                     let path = head.split(' ').nth(1).unwrap().to_string();
                     let answer = if path == "/file/botTEST:TOKEN/docs/notes.txt" {
                         "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nNOTES"
@@ -148,11 +150,11 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             loop {
                 let new: Vec<Value> = {
                     let mut chat = chat.lock().unwrap();
-                    chat.confirmed = chat.confirmed.max(first);
-                    let confirmed = chat.confirmed;
-                    let updates = chat.updates.iter();
-                    let new = updates.filter(|u| u["update_id"].as_i64().unwrap() >= confirmed);
-                    new.cloned().collect()
+                    if first > 0 {
+                        chat.updates
+                            .retain(|u| u["update_id"].as_i64().unwrap() >= first);
+                    }
+                    chat.updates.clone()
                 };
                 if !new.is_empty() || json["timeout"] == 0 || start.elapsed().as_secs() >= 2 {
                     return ok(new.into());
@@ -211,6 +213,18 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
                 json["text"].as_str().unwrap().to_string()
             };
             assert!(rich || text.encode_utf16().count() <= 4096);
+            if rich && text.contains("RICH 500") {
+                return (
+                    "500 Internal Server Error",
+                    json!({"ok": false, "description": "Internal Server Error: rich bug"}),
+                );
+            }
+            if rich && text.contains("RICH 404") {
+                return (
+                    "404 Not Found",
+                    json!({"ok": false, "description": "Not Found: sendRichMessage"}),
+                );
+            }
             if text.contains("REFUSE") || rich && text.contains("BAD FORMAT") {
                 return (
                     "400 Bad Request",
@@ -405,8 +419,14 @@ impl World {
     fn command(&self, args: &[&str]) -> std::process::Command {
         let mut command = self.place.program(&self.model, args);
         let settings = self.path(".config/zosima");
-        std::fs::write(settings.join("telegram-token"), "TEST:TOKEN\n").unwrap();
-        std::fs::write(settings.join("telegram-user"), format!("{USER}\n")).unwrap();
+        let token = settings.join("telegram-token");
+        if !token.exists() {
+            std::fs::write(&token, "TEST:TOKEN\n").unwrap();
+        }
+        let user = settings.join("telegram-user");
+        if !user.exists() {
+            std::fs::write(&user, format!("{USER}\n")).unwrap();
+        }
         command.env("ZOSIMA_TELEGRAM", &self.telegram.url);
         command
     }
@@ -1064,7 +1084,21 @@ async fn dead_terminal_tasks_do_not_stay_running() {
         .command(&["run", "run: touch h1; sleep 60"])
         .spawn()
         .unwrap();
-    wait_for(|| world.path("h1").exists()).await;
+    for _ in 0..300 {
+        if world.path("h1").exists() {
+            break;
+        }
+        if let Some(status) = hup.try_wait().unwrap() {
+            let out = hup.wait_with_output().unwrap();
+            panic!(
+                "hup exited early ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(world.path("h1").exists(), "h1 not created");
     let pid = hup.id().to_string();
     std::process::Command::new("kill")
         .args(["-HUP", &pid])
@@ -1078,7 +1112,21 @@ async fn dead_terminal_tasks_do_not_stay_running() {
         .command(&["run", "run: touch k2; sleep 60"])
         .spawn()
         .unwrap();
-    wait_for(|| world.path("k2").exists()).await;
+    for _ in 0..300 {
+        if world.path("k2").exists() {
+            break;
+        }
+        if let Some(status) = killed.try_wait().unwrap() {
+            let out = killed.wait_with_output().unwrap();
+            panic!(
+                "killed exited early ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(world.path("k2").exists(), "k2 not created");
     killed.kill().unwrap();
     let _ = killed.wait();
     assert_eq!(world.state(2).await, "running");
@@ -1664,4 +1712,139 @@ async fn reply_model_changes_only_replied_task_and_keeps_global_default() {
         .await
         .unwrap();
     assert_eq!(models, ["1|x-mini", "2|deepseek-flash", "3|deepseek-flash"]);
+}
+
+#[tokio::test]
+async fn receive_resets_offset_after_idle_and_accepts_lower_update_id() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("before idle");
+    t.gets("HEARD before idle").await;
+    // Wait for one idle long-poll (~2 s in fake Telegram) so `receive` resets `next = 0`.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Push an update with a much lower update_id (as Telegram does after >7 idle days).
+    {
+        let mut chat = t.chat.lock().unwrap();
+        chat.last += 1;
+        let id = chat.last;
+        chat.updates.push(json!({
+            "update_id": 5,
+            "message": {
+                "message_id": id,
+                "from": {"id": USER},
+                "chat": {"id": USER},
+                "text": "after seven days"
+            }
+        }));
+    }
+    t.gets("HEARD before idle | after seven days").await;
+}
+
+#[tokio::test]
+async fn stopped_unread_message_does_not_resurrect_on_later_message() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("run: touch busy; sleep 60");
+    wait_for(|| world.path("busy").exists()).await;
+
+    // Queue a follow-up prompt while task 1 is busy, then immediately stop task 1.
+    t.user("CANCELLED PROMPT");
+    // Wait until the message is saved in PostgreSQL as unread.
+    for _ in 0..50 {
+        let rows = world
+            .place
+            .sql(
+                "zosima",
+                "select count(*) from messages where task_id = 1 and text = 'CANCELLED PROMPT'",
+            )
+            .await
+            .unwrap();
+        if rows == ["1"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    t.user("/stop 1");
+    t.gets("Task 1 is stopped.").await;
+    world.is_state(1, "waiting").await;
+
+    // Later message resumes task 1; the cancelled prompt must NOT resurrect.
+    t.user("SAFE FOLLOWUP");
+    let (_, reply) = t.gets("SAFE FOLLOWUP").await;
+    assert!(
+        !reply.contains("CANCELLED PROMPT"),
+        "stopped unread message resurrected: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_continue_is_not_killed_by_service() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("initial");
+    t.gets("HEARD initial").await;
+    world.is_state(1, "finished").await;
+
+    // Start an external `zosima run --continue 1` that holds the advisory lock of task 1.
+    let mut ext = world
+        .command(&[
+            "run",
+            "--continue",
+            "1",
+            "run: touch ext_started; while [ ! -e ext_go ]; do sleep 0.1; done; echo EXT_OK",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(|| world.path("ext_started").exists()).await;
+
+    // Even if a Telegram message arrives for task 1 while `ext` holds the lock,
+    // the service must NOT pause task 1 or kill `ext`.
+    t.user("from telegram while ext runs");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        ext.try_wait().unwrap().is_none(),
+        "service killed concurrent zosima run --continue"
+    );
+    assert_eq!(world.state(1).await, "running");
+    assert!(
+        !t.texts()
+            .iter()
+            .any(|s| s.contains("stopped because of a problem")),
+        "{:#?}",
+        t.texts()
+    );
+
+    // Let `ext` finish cleanly without blocking the single-threaded tokio runtime.
+    std::fs::write(world.path("ext_go"), "").unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = ext.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "ext did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn send_rich_404_and_500_fall_back_to_plain_and_refused_text_notifies_user() {
+    let world = World::new().await;
+    let t = &world.telegram;
+
+    // 404 from sendRichMessage falls back to sendMessage immediately.
+    t.user("RICH 404 hello");
+    t.gets("HEARD RICH 404 hello").await;
+
+    // Repeated 500 from sendRichMessage falls back to plain sendMessage instead of abandoning.
+    t.user("/new RICH 500 world");
+    t.gets("HEARD RICH 500 world").await;
+
+    // Permanently refused plain text (400) notifies the user instead of disappearing silently.
+    t.user("/new REFUSE me");
+    t.gets("A message could not be sent to Telegram (Telegram refused it")
+        .await;
 }

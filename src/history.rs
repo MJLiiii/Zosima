@@ -4,7 +4,7 @@ use crate::agent::first;
 use crate::gateway::{self, Usage, item_text};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_postgres::{Client, NoTls};
 
 /// How many helpers of one task may run at once.
@@ -48,6 +48,66 @@ pub struct Report {
     pub started: Instant,
 }
 
+/// A timestamp that keeps sub-second monotonic precision for live events
+/// and falls back to wall-clock time for persisted or pre-startup events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventTime {
+    Monotonic(Instant),
+    Wall(SystemTime),
+}
+
+impl EventTime {
+    pub fn now() -> Self {
+        Self::Monotonic(Instant::now())
+    }
+
+    /// Uses Telegram's message timestamp for messages created before `started_at`
+    /// (replayed on startup), and monotonic `Instant::now()` for live messages.
+    pub fn from_telegram_date(date: Option<i64>, started_at: SystemTime) -> Self {
+        if let Some(secs) = date
+            && secs > 0
+            && let Some(wall) = UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
+            && wall < started_at
+        {
+            return Self::Wall(wall);
+        }
+        Self::Monotonic(Instant::now())
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        match self {
+            Self::Monotonic(at) => at.elapsed(),
+            Self::Wall(at) => SystemTime::now()
+                .duration_since(*at)
+                .unwrap_or(Duration::ZERO),
+        }
+    }
+
+    pub fn unix_secs(&self) -> f64 {
+        let wall = match self {
+            Self::Monotonic(at) => SystemTime::now()
+                .checked_sub(at.elapsed())
+                .unwrap_or(UNIX_EPOCH),
+            Self::Wall(at) => *at,
+        };
+        wall.duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64()
+    }
+}
+
+/// Another process already holds the advisory lock of this task.
+#[derive(Debug)]
+pub struct AlreadyRunning(pub i64);
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task {} is already running", self.0)
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
 /// A message from the user on Telegram.
 #[derive(Clone)]
 pub struct Received {
@@ -58,9 +118,9 @@ pub struct Received {
     /// Chooses these models. Then the text is "/model NAMES" or "/model auto".
     pub models: Option<String>,
     pub text: String,
-    /// When the service received the message, so messages queued during a PostgreSQL
-    /// outage keep their true order relative to `/stop`.
-    pub received_at: Option<Instant>,
+    /// When the message arrived, so messages queued during a PostgreSQL outage
+    /// or replayed after a restart keep their true order relative to `/stop`.
+    pub received_at: Option<EventTime>,
 }
 
 /// The result of saving a message from Telegram.
@@ -236,7 +296,7 @@ impl History {
             .query_one("select pg_try_advisory_lock($1)", &[&id])
             .await?;
         if !lock.get::<_, bool>(0) {
-            bail!("task {id} is already running");
+            bail!(AlreadyRunning(id));
         }
         Ok(Task {
             id,
@@ -349,6 +409,21 @@ impl History {
         }
         change.commit().await?;
         Ok(finished)
+    }
+
+    /// True when the task has at least one unread user message waiting in PostgreSQL.
+    pub async fn has_unread_messages(&self, task: &Task) -> Result<bool> {
+        let row = self
+            .db
+            .query_one(
+                "select exists (
+                     select 1 from messages
+                     where task_id = $1 and from_user and not done
+                 )",
+                &[&task.id],
+            )
+            .await?;
+        Ok(row.get(0))
     }
 
     /// True when the latest assistant message step was never delivered to Telegram
@@ -717,16 +792,59 @@ impl History {
         Ok(())
     }
 
+    /// Marks a task as stopped (`waiting`) at `now() - ago` and atomically marks
+    /// any unread user messages from before that stop as `done`, so cancelled
+    /// prompts never resurrect on a later message.
+    pub async fn mark_stopped(&self, id: i64, ago: Duration) -> Result<()> {
+        self.db
+            .execute(
+                "with stop_time as (
+                     select now() - make_interval(secs => $2) as at
+                 ),
+                 stopped as (
+                     update tasks
+                     set state = 'waiting', updated_at = (select at from stop_time)
+                     where id = $1
+                     returning id
+                 )
+                 update messages m
+                 set done = true
+                 from stopped, stop_time
+                 where m.task_id = stopped.id
+                     and m.from_user
+                     and not m.done
+                     and m.created_at <= stop_time.at",
+                &[&id, &ago.as_secs_f64()],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Applies a stop that arrived while PostgreSQL was down. Does not turn an
     /// already-finished task into `waiting` unless it has an unread user message
-    /// that would otherwise restart it.
+    /// from before the stop, and marks pre-stop unread messages `done` atomically.
     pub async fn stop_pending(&self, id: i64, ago: Duration) -> Result<()> {
         self.db
             .execute(
-                "update tasks set state = 'waiting', updated_at = now() - make_interval(secs => $2)
-                 where id = $1 and (state = 'running' or exists (
-                     select 1 from messages m
-                     where m.task_id = tasks.id and m.from_user and not m.done))",
+                "with stop_time as (
+                     select now() - make_interval(secs => $2) as at
+                 ),
+                 stopped as (
+                     update tasks
+                     set state = 'waiting', updated_at = (select at from stop_time)
+                     where id = $1 and (state = 'running' or exists (
+                         select 1 from messages m
+                         where m.task_id = tasks.id and m.from_user and not m.done
+                             and m.created_at <= (select at from stop_time)))
+                     returning id
+                 )
+                 update messages m
+                 set done = true
+                 from stopped, stop_time
+                 where m.task_id = stopped.id
+                     and m.from_user
+                     and not m.done
+                     and m.created_at <= stop_time.at",
                 &[&id, &ago.as_secs_f64()],
             )
             .await?;
@@ -737,7 +855,7 @@ impl History {
     /// Stops a task that is not currently tracked by the service: either running
     /// in another process (`zosima run`), queued for a free slot, or idle. Always
     /// signals any running helpers of the task to stop.
-    pub async fn stop_task(&self, id: i64) -> Result<StopOutcome> {
+    pub async fn stop_task(&self, id: i64, ago: Duration) -> Result<StopOutcome> {
         let sql = format!(
             "select t.state, {} from tasks t where t.id = $1",
             is_locked("t")
@@ -749,15 +867,15 @@ impl History {
         let locked: bool = row.get(1);
         self.stop_helpers(id).await?;
         if state == "running" && locked {
-            self.mark(id, "waiting", Duration::ZERO).await?;
+            self.mark_stopped(id, ago).await?;
             return Ok(StopOutcome::Running);
         }
         if self.ready_tasks().await?.iter().any(|t| t.id == id) {
-            self.mark(id, "waiting", Duration::ZERO).await?;
+            self.mark_stopped(id, ago).await?;
             return Ok(StopOutcome::Queued);
         }
         if state == "running" {
-            self.mark(id, "waiting", Duration::ZERO).await?;
+            self.mark_stopped(id, ago).await?;
             return Ok(StopOutcome::Running);
         }
         Ok(StopOutcome::Idle)
@@ -1089,10 +1207,15 @@ impl History {
         Ok(item)
     }
 
-    /// Tasks that are currently running or locked by any process.
+    /// Tasks that are currently locked by any process, or resumable by the service.
+    /// Killed `zosima run` / helper tasks (unlocked, without user messages or with a parent)
+    /// are excluded so their expired logs and sandbox folders can be cleaned up.
     pub async fn active_task_ids(&self) -> Result<Vec<i64>> {
         let sql = format!(
-            "select id from tasks t where t.state = 'running' or {}",
+            "select id from tasks t
+             where {}
+                 or (t.state = 'running' and t.parent is null
+                     and exists (select 1 from messages m where m.task_id = t.id and m.from_user))",
             is_locked("t")
         );
         let rows = self.db.query(&sql, &[]).await?;
@@ -1129,7 +1252,13 @@ impl History {
              where s.kind in ('function_call_output', 'context')
                  and not {}
                  and (
-                     (t.state <> 'running' and t.updated_at < now() - make_interval(secs => $1))
+                     (
+                         (t.state <> 'running' or t.parent is not null or not exists (
+                             select 1 from messages m
+                             where m.task_id = t.id and m.from_user
+                         ))
+                         and t.updated_at < now() - make_interval(secs => $1)
+                     )
                      or s.id < coalesce((
                          select max(c.id) from steps c
                          where c.task_id = s.task_id and c.kind = 'context'
@@ -1243,6 +1372,16 @@ impl History {
             .map(|r| r.get::<_, i64>(0).to_string())
             .collect();
 
+        let prev_context: Option<Value> = self
+            .db
+            .query_opt(
+                "select item from steps
+                 where task_id = $1 and kind = 'context' order by id desc limit 1",
+                &[&task.id],
+            )
+            .await?
+            .map(|row| row.get(0));
+
         let text = |text: String| json!({ "type": "input_text", "text": text });
         let mut intro = format!(
             "[You shortened the conversation of task {} with the context tool. This is the new \
@@ -1255,6 +1394,22 @@ impl History {
         let mut content = vec![text(format!("{intro}\nYour summary:\n{summary}"))];
         for row in &kept {
             let (id, kind, item): (i64, &str, Value) = (row.get(0), row.get(1), row.get(2));
+            let parts = item["output"].as_array().or(item["content"].as_array());
+            let media: Vec<Value> = parts
+                .into_iter()
+                .flatten()
+                .filter(|p| p["type"] == "input_image" || p["type"] == "input_file")
+                .cloned()
+                .collect();
+            // When an earlier `shorten` already pruned media from the original step,
+            // carry the kept text and media forward from the newest `context` step.
+            if media.is_empty()
+                && let Some(prev) = prev_context.as_ref()
+                && let Some(carried) = kept_from_context(prev, id)
+            {
+                content.extend(carried);
+                continue;
+            }
             let what = match row.get::<_, Option<&str>>(3) {
                 Some(call) => format!("result of {call}"),
                 None if item["role"] == "user" => "message from the user".into(),
@@ -1264,12 +1419,7 @@ impl History {
                 "[Kept: step {id}, {what}]\n{}",
                 item_text(&item)
             )));
-            let parts = item["output"].as_array().or(item["content"].as_array());
-            let media = parts
-                .into_iter()
-                .flatten()
-                .filter(|p| p["type"] == "input_image" || p["type"] == "input_file");
-            content.extend(media.cloned());
+            content.extend(media);
         }
         let (id, item) = self
             .insert_numbered(
@@ -1482,6 +1632,27 @@ fn strip_media(item: &mut Value) -> bool {
     changed
 }
 
+/// Finds a previously kept step inside an existing `context` item and returns
+/// its `[Kept: step {id}, ...]` text part together with any immediately following
+/// media parts (`input_image` / `input_file`), if at least one media part is present.
+fn kept_from_context(context_item: &Value, step_id: i64) -> Option<Vec<Value>> {
+    let parts = context_item["content"].as_array()?;
+    let prefix = format!("[Kept: step {step_id}, ");
+    let start = parts.iter().position(|part| {
+        part["type"] == "input_text"
+            && part["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(&prefix))
+    })?;
+    let mut end = start + 1;
+    while end < parts.len()
+        && (parts[end]["type"] == "input_image" || parts[end]["type"] == "input_file")
+    {
+        end += 1;
+    }
+    (end > start + 1).then(|| parts[start..end].to_vec())
+}
+
 pub fn duration(time: Duration) -> String {
     match time.as_secs() {
         seconds @ 0..100 => format!("{seconds} s"),
@@ -1557,5 +1728,58 @@ mod tests {
 
         let mut plain = json!({ "type": "function_call_output", "call_id": "2", "output": "ok" });
         assert!(!strip_media(&mut plain));
+    }
+
+    #[test]
+    fn kept_from_context_carries_forward_media_only() {
+        let context = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": "Summary" },
+                { "type": "input_text", "text": "[Kept: step 10, result of read]\nFile /tmp/a.png" },
+                { "type": "input_image", "image_url": "data:image/png;base64,AAAA" },
+                { "type": "input_text", "text": "[Kept: step 11, message from the user]\nhello" },
+                { "type": "input_text", "text": "[Kept: step 12, result of read]\nFile /tmp/b.pdf" },
+                { "type": "input_file", "filename": "b.pdf", "file_data": "data:application/pdf;base64,BBBB" }
+            ]
+        });
+        let kept10 = kept_from_context(&context, 10).unwrap();
+        assert_eq!(kept10.len(), 2);
+        assert_eq!(kept10[1]["type"], "input_image");
+
+        // Step 11 has no media parts -> returns None so normal formatting runs.
+        assert!(kept_from_context(&context, 11).is_none());
+
+        let kept12 = kept_from_context(&context, 12).unwrap();
+        assert_eq!(kept12.len(), 2);
+        assert_eq!(kept12[1]["filename"], "b.pdf");
+
+        // Prefix check does not collide step 1 with step 10.
+        assert!(kept_from_context(&context, 1).is_none());
+    }
+
+    #[test]
+    fn event_time_uses_telegram_date_only_for_pre_startup_messages() {
+        let started = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        // Earlier than startup -> Wall timestamp.
+        let earlier = EventTime::from_telegram_date(Some(1_700_000_050), started);
+        assert_eq!(
+            earlier,
+            EventTime::Wall(UNIX_EPOCH + Duration::from_secs(1_700_000_050))
+        );
+        // At or after startup -> Monotonic.
+        assert!(matches!(
+            EventTime::from_telegram_date(Some(1_700_000_100), started),
+            EventTime::Monotonic(_)
+        ));
+        assert!(matches!(
+            EventTime::from_telegram_date(Some(1_700_000_200), started),
+            EventTime::Monotonic(_)
+        ));
+        assert!(matches!(
+            EventTime::from_telegram_date(None, started),
+            EventTime::Monotonic(_)
+        ));
     }
 }

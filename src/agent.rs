@@ -15,6 +15,10 @@ const SAME_FAILURES: u32 = 5;
 const DEFAULT_CONTEXT: i64 = 1_000_000;
 /// Maximum number of `read` calls started at the same time.
 const MAX_PARALLEL_READS: usize = 16;
+/// Persisted into `steps` when `finish()` suppresses a reply because a new user
+/// message arrived first, so a crash or restart before the next reply preserves it.
+const UNSENT_NOTE: &str = "[Note: your previous reply was not sent to the user because a new \
+                           message arrived first. Include anything from it the user still needs.]";
 
 /// The longest conversation each model can read, in tokens.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,54 +118,55 @@ impl Agent {
     ) -> Result<String> {
         let mut items = self.history.items(task).await?;
         let interrupted = interrupted_calls(&items);
+        let last_meaningful = items.iter().rev().find(|i| i.value["type"] != "reasoning");
+        let ended_with_assistant = last_meaningful
+            .is_some_and(|i| i.value["type"] == "message" && i.value["role"] == "assistant");
+        if interrupted.is_empty() && (items.is_empty() || ended_with_assistant) {
+            let has_unread = self.history.has_unread_messages(task).await?;
+            if message.is_none() && !has_unread {
+                // It stopped between the answer and the end of the task.
+                if !items.is_empty() && self.history.is_running(task).await? {
+                    let answer = trailing_answer(&items);
+                    if self
+                        .history
+                        .finish(task, &answer, self.report.as_ref())
+                        .await?
+                    {
+                        return Ok(answer);
+                    }
+                    if !self.history.is_running(task).await? {
+                        bail!(Stopped);
+                    }
+                    if self.report.is_some() {
+                        items.push(Item::plain(
+                            self.history.add_message(task, UNSENT_NOTE).await?,
+                        ));
+                    }
+                } else {
+                    bail!(
+                        "task {} is finished; give it a message to continue",
+                        task.id
+                    );
+                }
+            } else if ended_with_assistant
+                && self.report.is_some()
+                && self.history.has_undelivered_answer(task).await?
+            {
+                // A previous run crashed between saving the answer and `finish()`, and
+                // a follow-up message arrived before restart. Deliver the completed
+                // answer before `take_messages` so a crash before delivery never loses it.
+                let answer = trailing_answer(&items);
+                if !answer.trim().is_empty() {
+                    self.history.send(Some(task.id), &answer, None).await?;
+                }
+            }
+        }
         // Results come directly after their calls, so messages wait for them.
         let new = if interrupted.is_empty() {
             self.history.take_messages(task).await?
         } else {
             Vec::new()
         };
-        let last_meaningful = items.iter().rev().find(|i| i.value["type"] != "reasoning");
-        let ended_with_assistant = last_meaningful
-            .is_some_and(|i| i.value["type"] == "message" && i.value["role"] == "assistant");
-        let mut unsent_reply = false;
-        if interrupted.is_empty()
-            && message.is_none()
-            && new.is_empty()
-            && (items.is_empty() || ended_with_assistant)
-        {
-            // It stopped between the answer and the end of the task.
-            if !items.is_empty() && self.history.is_running(task).await? {
-                let answer = trailing_answer(&items);
-                if self
-                    .history
-                    .finish(task, &answer, self.report.as_ref())
-                    .await?
-                {
-                    return Ok(answer);
-                }
-                if !self.history.is_running(task).await? {
-                    bail!(Stopped);
-                }
-                unsent_reply = self.report.is_some();
-            } else {
-                bail!(
-                    "task {} is finished; give it a message to continue",
-                    task.id
-                );
-            }
-        } else if interrupted.is_empty()
-            && ended_with_assistant
-            && self.report.is_some()
-            && self.history.has_undelivered_answer(task).await?
-        {
-            // A previous run crashed between saving the answer and `finish()`, and
-            // a follow-up message arrived before restart. Deliver the completed
-            // answer now so the user sees it before we handle the follow-up.
-            let answer = trailing_answer(&items);
-            if !answer.trim().is_empty() {
-                self.history.send(Some(task.id), &answer, None).await?;
-            }
-        }
         self.history.set_state(task, "running").await?;
         for (call, text) in interrupted {
             let item = |step| result(&call, format!("{text}\n[step {step}]").into());
@@ -180,15 +185,6 @@ impl Agent {
         let conversation = format!("zosima-{}", task.id);
         let mut last_failure = (String::new(), 0);
         let mut compacted = false;
-        let unsent_note = json!({
-            "type": "message",
-            "role": "user",
-            "content": [{
-                "type": "input_text",
-                "text": "[Note: your previous reply was not sent to the user because a new \
-                         message arrived first. Include anything from it the user still needs.]"
-            }]
-        });
         loop {
             items.extend(
                 self.history
@@ -203,10 +199,7 @@ impl Agent {
                 None => (models.as_str(), None),
             };
             let instructions = self.instructions.replacen("{model}", model, 1);
-            let mut sent_items = items_for_model(&items, model);
-            if unsent_reply {
-                sent_items.push(&unsent_note);
-            }
+            let sent_items = items_for_model(&items, model);
             let request = Request {
                 model,
                 instructions: &instructions,
@@ -223,7 +216,6 @@ impl Agent {
             let reply = match reply {
                 Ok(reply) => {
                     compacted = false;
-                    unsent_reply = false;
                     reply
                 }
                 Err(error)
@@ -289,7 +281,11 @@ impl Agent {
                 if !self.history.is_running(task).await? {
                     bail!(Stopped);
                 }
-                unsent_reply = self.report.is_some();
+                if self.report.is_some() {
+                    items.push(Item::plain(
+                        self.history.add_message(task, UNSENT_NOTE).await?,
+                    ));
+                }
                 continue; // The user has sent another message.
             }
             if !text.is_empty() {

@@ -90,7 +90,10 @@ impl Place {
     pub fn program(&self, fake: &Fake, args: &[&str]) -> Command {
         let home = self.folder.path();
         std::fs::create_dir_all(home.join(".config/zosima")).unwrap();
-        std::fs::write(home.join(".config/zosima/gateway-key"), "test-key\n").unwrap();
+        let key = home.join(".config/zosima/gateway-key");
+        if !key.exists() {
+            std::fs::write(&key, "test-key\n").unwrap();
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_zosima"));
         command
             .args(args)
@@ -161,6 +164,9 @@ pub async fn serve(responses: Vec<String>) -> Fake {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (head, body) = receive(&mut socket).await;
+            if head.is_empty() {
+                continue;
+            }
             let response = if head.starts_with("GET") {
                 error(
                     "200 OK",
@@ -187,7 +193,10 @@ pub async fn receive(socket: &mut tokio::net::TcpStream) -> (String, String) {
     let mut bytes = Vec::new();
     loop {
         let mut chunk = [0; 4096];
-        let n = socket.read(&mut chunk).await.unwrap();
+        let n = match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => return (String::new(), String::new()),
+            Ok(n) => n,
+        };
         bytes.extend_from_slice(&chunk[..n]);
         let text = String::from_utf8_lossy(&bytes);
         let Some((head, body)) = text.split_once("\r\n\r\n") else {
@@ -268,7 +277,7 @@ pub fn outputs(request: &Value) -> Vec<String> {
 }
 
 pub async fn wait_for(what: impl Fn() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if what() {
             return;
         }
@@ -304,6 +313,9 @@ pub async fn think(model: impl Fn(&Value) -> String + Send + Sync + 'static) -> 
             let (seen, model) = (seen.clone(), model.clone());
             tokio::spawn(async move {
                 let (head, body) = receive(&mut socket).await;
+                if head.is_empty() {
+                    return;
+                }
                 let response = if head.starts_with("GET") {
                     let names = ["x-mini-low", "x-mini", "x-bad", "x-big"];
                     let names = names.map(|name| json!({ "id": name }));

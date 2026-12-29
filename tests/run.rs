@@ -2152,6 +2152,9 @@ async fn media_payloads_are_pruned_on_shorten_and_maintenance() {
     .await
     .unwrap();
     let other = History::open(&db, "").await.unwrap();
+    // Opening a locked task returns typed `AlreadyRunning`.
+    let err = other.open_task(task2.id).await.err().unwrap();
+    assert!(err.is::<zosima::history::AlreadyRunning>(), "{err:#}");
     // Locked by `history`: listed as active and must NOT be pruned.
     assert!(other.active_task_ids().await.unwrap().contains(&task2.id));
     assert_eq!(
@@ -2199,4 +2202,254 @@ async fn media_payloads_are_pruned_on_shorten_and_maintenance() {
             .to_string()
             .contains("[file omitted from history: c.mp3]")
     );
+}
+
+#[tokio::test]
+async fn repeated_shorten_preserves_kept_media_and_cleans_killed_cli_tasks() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+
+    let task = history
+        .new_task("repeat keep", "/tmp", "test", None, false)
+        .await
+        .unwrap();
+    history
+        .add_numbered(&task, "function_call_output", |id| {
+            json!({
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    { "type": "input_text", "text": format!("Image /tmp/keep.png\n[step {id}]") },
+                    { "type": "input_image", "image_url": "data:image/png;base64,KEEPME" }
+                ]
+            })
+        })
+        .await
+        .unwrap();
+
+    let (pg, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let img_id: i64 = pg
+        .query_one(
+            "select id from steps where task_id = $1 order by id limit 1",
+            &[&task.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // First shorten keeps img_id (original step is pruned, ctx1 gets the image).
+    let ctx1 = history.shorten(&task, "sum1", &[img_id]).await.unwrap();
+    assert!(ctx1.to_string().contains("data:image/png;base64,KEEPME"));
+
+    // Second shorten ALSO keeps img_id: must carry the image forward from ctx1!
+    let ctx2 = history.shorten(&task, "sum2", &[img_id]).await.unwrap();
+    assert!(
+        ctx2.to_string().contains("data:image/png;base64,KEEPME"),
+        "repeated shorten lost kept media: {ctx2}"
+    );
+    assert!(
+        !ctx2.to_string().contains("[image omitted from history]"),
+        "repeated shorten copied pruned placeholder: {ctx2}"
+    );
+    // Only ctx2 still holds the base64 payload; earlier steps (img_id and ctx1) were pruned.
+    let blob_steps: i64 = pg
+        .query_one(
+            "select count(*) from steps where task_id = $1 and item::text like '%KEEPME%'",
+            &[&task.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(blob_steps, 1);
+
+    // Third shorten drops img_id -> ctx2 is pruned too.
+    let ctx3 = history.shorten(&task, "sum3", &[]).await.unwrap();
+    assert!(!ctx3.to_string().contains("KEEPME"));
+    let blob_steps: i64 = pg
+        .query_one(
+            "select count(*) from steps where task_id = $1 and item::text like '%KEEPME%'",
+            &[&task.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(blob_steps, 0);
+
+    // Killed CLI task (state = running, unlocked, no from_user messages) vs
+    // interrupted Telegram task (state = running, unlocked, has from_user message).
+    let cli_task = history
+        .new_task("killed cli", "/tmp", "test", None, false)
+        .await
+        .unwrap();
+    history.set_state(&cli_task, "running").await.unwrap();
+    history
+        .add_numbered(&cli_task, "function_call_output", |id| {
+            json!({
+                "type": "function_call_output",
+                "call_id": "c_cli",
+                "output": [
+                    { "type": "input_text", "text": format!("File /tmp/cli.pdf\n[step {id}]") },
+                    { "type": "input_file", "filename": "cli.pdf", "file_data": "data:application/pdf;base64,CLIBLOB" }
+                ]
+            })
+        })
+        .await
+        .unwrap();
+
+    let tg_task = history
+        .new_task("interrupted tg", "/tmp", "test", None, false)
+        .await
+        .unwrap();
+    history.set_state(&tg_task, "running").await.unwrap();
+    pg.execute(
+        "insert into messages (task_id, from_user, text, done) values ($1, true, 'hi', true)",
+        &[&tg_task.id],
+    )
+    .await
+    .unwrap();
+    history
+        .add_numbered(&tg_task, "function_call_output", |id| {
+            json!({
+                "type": "function_call_output",
+                "call_id": "c_tg",
+                "output": [
+                    { "type": "input_text", "text": format!("File /tmp/tg.pdf\n[step {id}]") },
+                    { "type": "input_file", "filename": "tg.pdf", "file_data": "data:application/pdf;base64,TGBLOB" }
+                ]
+            })
+        })
+        .await
+        .unwrap();
+
+    pg.execute(
+        "update tasks set updated_at = now() - interval '10 days' where id = any($1)",
+        &[&vec![cli_task.id, tg_task.id]],
+    )
+    .await
+    .unwrap();
+
+    drop(history);
+    let other = History::open(&db, "").await.unwrap();
+    for _ in 0..50 {
+        if !other
+            .active_task_ids()
+            .await
+            .unwrap()
+            .contains(&cli_task.id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let active = other.active_task_ids().await.unwrap();
+    assert!(
+        !active.contains(&cli_task.id),
+        "killed CLI task stayed active: {active:?}"
+    );
+    assert!(
+        active.contains(&tg_task.id),
+        "interrupted Telegram task missing: {active:?}"
+    );
+
+    assert_eq!(
+        other
+            .prune_old_media(Duration::from_secs(3 * 86_400))
+            .await
+            .unwrap(),
+        1
+    );
+    let cli_has_blob: bool = pg
+        .query_one(
+            "select item::text like '%CLIBLOB%' from steps where task_id = $1",
+            &[&cli_task.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let tg_has_blob: bool = pg
+        .query_one(
+            "select item::text like '%TGBLOB%' from steps where task_id = $1",
+            &[&tg_task.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!cli_has_blob);
+    assert!(tg_has_blob);
+}
+
+#[tokio::test]
+async fn unsent_reply_note_is_persisted_in_steps() {
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let (pg, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let task_id_slot = std::sync::Arc::new(Mutex::new(0i64));
+    let slot_for_fake = task_id_slot.clone();
+    let db_for_fake = db.clone();
+    let calls = std::sync::Arc::new(Mutex::new(0u32));
+    let calls_for_fake = calls.clone();
+    // Insert a concurrent unread message while the model is generating turn 1 so
+    // `finish()` returns false and persists the unsent-reply note into `steps`.
+    let fake_concurrent = think(move |_| {
+        let mut n = calls_for_fake.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            let tid = *slot_for_fake.lock().unwrap();
+            let status = std::process::Command::new("psql")
+                .args([
+                    &db_for_fake,
+                    "-c",
+                    &format!(
+                        "insert into messages (task_id, from_user, text) \
+                         values ({tid}, true, 'concurrent follow-up')"
+                    ),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            answer("Suppressed draft.")
+        } else {
+            answer("Combined final.")
+        }
+    })
+    .await;
+
+    let (mut agent, task) = place.agent(&fake_concurrent).await;
+    *task_id_slot.lock().unwrap() = task.id;
+    agent.report = Some(zosima::history::Report {
+        start: String::new(),
+        started: Instant::now(),
+    });
+    pg.execute(
+        "insert into messages (task_id, from_user, text, done) values ($1, true, 'initial', true)",
+        &[&task.id],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        agent.run(&task, Some("initial"), &|_| {}).await.unwrap(),
+        "Combined final."
+    );
+    // The unsent-reply note was persisted into `steps` so it would survive a crash/restart.
+    let note_count: i64 = pg
+        .query_one(
+            "select count(*) from steps where task_id = $1 and text like '%previous reply was not sent%'",
+            &[&task.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(note_count, 1);
+    // And the model received both the note and the concurrent follow-up in turn 2.
+    let turn2 = fake_concurrent.body(1).to_string();
+    assert!(turn2.contains("previous reply was not sent"), "{turn2}");
+    assert!(turn2.contains("concurrent follow-up"), "{turn2}");
 }

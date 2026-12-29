@@ -33,6 +33,8 @@ pub struct Incoming {
 
 pub struct Message {
     pub id: i64,
+    /// Unix timestamp in seconds from Telegram, when present.
+    pub date: Option<i64>,
     pub reply_to: Option<i64>,
     /// Quoted excerpt or shortened text of the message being replied to.
     pub quote: Option<String>,
@@ -43,11 +45,24 @@ pub struct Message {
 
 /// Telegram refused a request, and would refuse it again.
 #[derive(Debug)]
-pub struct Refused(pub String);
+pub struct Refused {
+    pub reason: String,
+    /// True for HTTP 403 (bot blocked / forbidden), where notifying the user would also fail.
+    pub forbidden: bool,
+}
+
+impl Refused {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            forbidden: false,
+        }
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Telegram refused it: {}", self.0)
+        write!(f, "Telegram refused it: {}", self.reason)
     }
 }
 
@@ -197,6 +212,7 @@ impl Telegram {
             .map(|s| shorten_quote(s, 500));
         Some(Message {
             id: message["message_id"].as_i64()?,
+            date: message["date"].as_i64(),
             reply_to: message["reply_to_message"]["message_id"].as_i64(),
             quote,
             text: text.unwrap_or_default().to_string(),
@@ -314,11 +330,14 @@ impl Telegram {
             tokio::task::spawn_blocking(move || -> Result<(u64, Option<&'static str>)> {
                 let meta = std::fs::metadata(&owned).map_err(|error| unreadable(&owned, error))?;
                 if !meta.is_file() {
-                    bail!(Refused(format!("{}: not a regular file", owned.display())));
+                    bail!(Refused::new(format!(
+                        "{}: not a regular file",
+                        owned.display()
+                    )));
                 }
                 let size = meta.len();
                 if size > MAX_FILE {
-                    bail!(Refused("the file is larger than 50 MB".into()));
+                    bail!(Refused::new("the file is larger than 50 MB"));
                 }
                 let kind = media_type(&owned).unwrap_or_default();
                 Ok((size, kind))
@@ -340,7 +359,7 @@ impl Telegram {
             .await
             .context("reading file failed")??;
             if content.len() as u64 > MAX_FILE {
-                bail!(Refused("the file is larger than 50 MB".into()));
+                bail!(Refused::new("the file is larger than 50 MB"));
             }
             if iter.peek().is_none() {
                 return self.upload(&name, content, method, field).await;
@@ -392,7 +411,7 @@ impl Telegram {
 }
 
 fn unreadable(path: &Path, error: std::io::Error) -> Refused {
-    Refused(format!("{}: {error}", path.display()))
+    Refused::new(format!("{}: {error}", path.display()))
 }
 
 /// The methods to try for this type of file, from richest to plain document.
@@ -422,7 +441,11 @@ async fn answer(request: reqwest::RequestBuilder) -> Result<Value> {
     let answer = request.send().await.map_err(|e| e.without_url())?;
     let status = answer.status().as_u16();
     let text = answer.text().await.map_err(|e| e.without_url())?;
-    let mut json: Value = serde_json::from_str(&text).map_err(|_| {
+    parse_response(status, &text)
+}
+
+fn parse_response(status: u16, text: &str) -> Result<Value> {
+    let mut json: Value = serde_json::from_str(text).map_err(|_| {
         ServerError(format!(
             "Telegram answered with status {status} and no JSON"
         ))
@@ -439,7 +462,10 @@ async fn answer(request: reqwest::RequestBuilder) -> Result<Value> {
         });
     }
     match status {
-        400 | 403 | 413 => bail!(Refused(reason.into())),
+        400..=499 if !matches!(status, 401 | 408 | 409 | 429) => bail!(Refused {
+            reason: reason.into(),
+            forbidden: status == 403,
+        }),
         _ => bail!(ServerError(format!(
             "Telegram answered with status {status}: {reason}"
         ))),
@@ -745,5 +771,32 @@ mod tests {
         // A directory at telegram-user fails with IsADirectory instead of being ignored.
         std::fs::create_dir(dir.path().join("telegram-user")).unwrap();
         assert!(Telegram::open("http://127.0.0.1:1", dir.path()).is_err());
+    }
+
+    #[test]
+    fn parses_telegram_error_statuses() {
+        let err = parse_response(404, r#"{"ok":false,"description":"Not Found"}"#).unwrap_err();
+        let refused = err.downcast_ref::<Refused>().unwrap();
+        assert!(!refused.forbidden);
+        assert_eq!(refused.reason, "Not Found");
+
+        let err = parse_response(403, r#"{"ok":false,"description":"Forbidden"}"#).unwrap_err();
+        assert!(err.downcast_ref::<Refused>().unwrap().forbidden);
+
+        let err = parse_response(409, r#"{"ok":false,"description":"Conflict"}"#).unwrap_err();
+        assert!(err.is::<ServerError>());
+
+        let err = parse_response(401, r#"{"ok":false,"description":"Unauthorized"}"#).unwrap_err();
+        assert!(err.is::<ServerError>());
+
+        let err = parse_response(
+            429,
+            r#"{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":7}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<RateLimited>().unwrap().after,
+            Duration::from_secs(7)
+        );
     }
 }
