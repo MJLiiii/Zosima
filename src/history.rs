@@ -399,7 +399,7 @@ impl History {
     /// Ensures the PostgreSQL connection is open, retrying briefly if PostgreSQL
     /// restarted mid-task so completed model replies and tool outputs are not lost.
     pub async fn ensure_connected(&mut self, task: Option<i64>) -> Result<()> {
-        if !self.db.is_closed() {
+        if !self.db.is_closed() && self.db.simple_query("").await.is_ok() {
             return Ok(());
         }
         let delays = [
@@ -789,6 +789,22 @@ impl History {
         folder: &str,
         models: &str,
     ) -> Result<ReceiveOutcome> {
+        self.receive_with_stops(message, folder, models, false, &[])
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Like `receive`, and atomically marks the message `done = true` (and any
+    /// newly created task `waiting`) when `superseded_all` is true or the target
+    /// task is listed in `superseded_tasks`. Returns `(outcome, was_superseded)`.
+    pub async fn receive_with_stops(
+        &mut self,
+        message: &Received,
+        folder: &str,
+        models: &str,
+        superseded_all: bool,
+        superseded_tasks: &[i64],
+    ) -> Result<(ReceiveOutcome, bool)> {
         let text = clean(message.text.trim());
         let only_new = message.new && text.is_empty();
         let ago = message
@@ -808,7 +824,7 @@ impl History {
             )
             .await?;
         if known.is_some() {
-            return Ok(ReceiveOutcome::Duplicate);
+            return Ok((ReceiveOutcome::Duplicate, false));
         }
         if only_new {
             change
@@ -819,7 +835,7 @@ impl History {
                 )
                 .await?;
             change.commit().await?;
-            return Ok(ReceiveOutcome::Saved(None));
+            return Ok((ReceiveOutcome::Saved(None), false));
         }
         let mut task: Option<i64> = None;
         if !message.new {
@@ -836,7 +852,7 @@ impl History {
         if let Some(models) = &message.models {
             let reply_scoped = message.reply_to.is_some();
             if reply_scoped && task.is_none() {
-                return Ok(ReceiveOutcome::UnknownReply);
+                return Ok((ReceiveOutcome::UnknownReply, false));
             }
             let sql = "update tasks set model = $2 where id = $1";
             change.execute(sql, &[&task, models]).await?;
@@ -851,34 +867,37 @@ impl History {
                 .execute(sql, &[&stored, &message.telegram_id, &ago])
                 .await?;
             change.commit().await?;
-            return Ok(ReceiveOutcome::Saved(task));
+            return Ok((ReceiveOutcome::Saved(task), false));
         }
-        let task: i64 = match task {
-            Some(id) => id,
+        let (task, superseded): (i64, bool) = match task {
+            Some(id) => (id, superseded_all || superseded_tasks.contains(&id)),
             None => {
                 let title: String = text.chars().take(100).collect();
                 let chosen = change.query_opt(CHOSEN_MODELS, &[]).await?;
                 let chosen: Option<String> = chosen.and_then(|row| row.get(0));
                 let models = chosen.as_deref().unwrap_or(models);
-                change
+                let state = if superseded_all { "waiting" } else { "running" };
+                let id = change
                     .query_one(
-                        "insert into tasks (title, folder, model, created_at)
-                         values ($1, $2, $3, now() - make_interval(secs => $4)) returning id",
-                        &[&title, &folder, &models, &ago],
+                        "insert into tasks (title, folder, model, state, created_at, updated_at)
+                         values ($1, $2, $3, $4, now() - make_interval(secs => $5),
+                             now() - make_interval(secs => $5)) returning id",
+                        &[&title, &folder, &models, &state, &ago],
                     )
                     .await?
-                    .get(0)
+                    .get(0);
+                (id, superseded_all)
             }
         };
         change
             .execute(
-                "insert into messages (task_id, from_user, text, telegram_id, created_at)
-                 values ($1, true, $2, $3, now() - make_interval(secs => $4))",
-                &[&task, &text, &message.telegram_id, &ago],
+                "insert into messages (task_id, from_user, text, telegram_id, done, created_at)
+                 values ($1, true, $2, $3, $4, now() - make_interval(secs => $5))",
+                &[&task, &text, &message.telegram_id, &superseded, &ago],
             )
             .await?;
         change.commit().await?;
-        Ok(ReceiveOutcome::Saved(Some(task)))
+        Ok((ReceiveOutcome::Saved(Some(task)), superseded))
     }
 
     /// The task that a message on Telegram belongs to.
@@ -1390,6 +1409,33 @@ impl History {
                 &[&id, &telegram_id, &error],
             )
             .await?;
+        Ok(())
+    }
+
+    /// Marks an outgoing message as sent with its final Telegram message ID and
+    /// records any earlier split-chunk IDs for reply routing in one transaction.
+    pub async fn sent_many(&mut self, id: i64, task: Option<i64>, numbers: &[i64]) -> Result<()> {
+        let (last, others) = numbers.split_last().context("nothing was sent")?;
+        let change = self.db.transaction().await?;
+        if let Some(task) = task {
+            for number in others {
+                change
+                    .execute(
+                        "insert into messages (task_id, from_user, text, telegram_id, done)
+                         select $1, false, '', $2, true
+                         where exists (select 1 from tasks where id = $1)",
+                        &[&task, number],
+                    )
+                    .await?;
+            }
+        }
+        change
+            .execute(
+                "update messages set done = true, telegram_id = $2 where id = $1",
+                &[&id, last],
+            )
+            .await?;
+        change.commit().await?;
         Ok(())
     }
 

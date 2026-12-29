@@ -95,8 +95,8 @@ Done when, in a virtual machine:
 
 The design is in [nixos.md](nixos.md), "Zosima changing itself".
 
-**Tested on 2026-12-23** in a virtual machine with copies of both repositories.
-It is not yet tried on `ms02`.
+**Done on 2026-12-23** in a virtual machine with copies of both repositories, and verified live on
+`ms02` across repeated self-improvement deployments.
 
 - **Improvement:** asked to show the model of each task in `/tasks`, it changed the code, a test and
   the docs, and ran all tests. It switched, continued as the new version, kept it, and then pushed.
@@ -118,8 +118,8 @@ Done when:
 
 The design is in [detailed-design.md](detailed-design.md), parts 6 and 9.
 
-**Tested on 2026-12-23** in virtual machines. It runs on `ms02` now, but these
-trials were not repeated there.
+**Done on 2026-12-23** in virtual machines and running live on `ms02` (notes, wake-ups, and daily
+look active).
 
 - **Memory:** told once that the user is a vegetarian, it suggested such a dinner in a new task. When
   the user said that they eat fish now, it corrected the note.

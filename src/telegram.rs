@@ -3,9 +3,10 @@
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
-use zosima::tools::media_type;
+use zosima::tools::media_type_bytes;
 
 /// Telegram's limit is 4096. Counted in UTF-16, as Telegram does.
 const MAX_TEXT: usize = 4000;
@@ -13,6 +14,8 @@ const MAX_TEXT: usize = 4000;
 const MAX_MARKDOWN: usize = 30_000;
 const MAX_PHOTO: u64 = 10_000_000;
 const MAX_FILE: u64 = 50_000_000;
+/// Telegram Bot API file download limit (20 MiB).
+const MAX_DOWNLOAD: u64 = 20 * 1024 * 1024;
 /// How long Telegram waits for a new message before it answers with nothing.
 const LONG_POLL: u64 = 50;
 
@@ -130,24 +133,35 @@ impl Telegram {
     }
 
     async fn call(&self, method: &str, arguments: Value) -> Result<Value> {
+        self.call_with_timeout(method, arguments, Duration::from_secs(30))
+            .await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        method: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let request = self
             .http
             .post(format!("{}/bot{}/{method}", self.address, self.token))
             .header("content-type", "application/json")
             .body(arguments.to_string())
-            .timeout(Duration::from_secs(LONG_POLL + 20));
+            .timeout(timeout);
         answer(request).await
     }
 
     /// Whether Telegram can be reached, and accepts the token.
     pub async fn check(&self) -> Result<()> {
-        self.call("getMe", json!({})).await?;
+        self.call_with_timeout("getMe", json!({}), Duration::from_secs(10))
+            .await?;
         Ok(())
     }
 
     /// Confirms all updates before `first` without waiting.
     pub async fn confirm(&self, first: i64) -> Result<()> {
-        self.call(
+        self.call_with_timeout(
             "getUpdates",
             json!({
                 "offset": first,
@@ -155,6 +169,7 @@ impl Telegram {
                 "timeout": 0,
                 "allowed_updates": ["message"],
             }),
+            Duration::from_secs(10),
         )
         .await?;
         Ok(())
@@ -163,13 +178,14 @@ impl Telegram {
     /// Everything new from `first` on. Telegram forgets what comes before it.
     pub async fn updates(&self, first: i64, wait: bool) -> Result<Vec<Incoming>> {
         let updates = self
-            .call(
+            .call_with_timeout(
                 "getUpdates",
                 json!({
                     "offset": first,
                     "timeout": if wait { LONG_POLL } else { 0 },
                     "allowed_updates": ["message"],
                 }),
+                Duration::from_secs(LONG_POLL + 20),
             )
             .await?;
         let updates = updates.as_array().context("no list of updates")?;
@@ -304,16 +320,35 @@ impl Telegram {
 
     /// Sends a text, in several messages if it is long. Returns their numbers.
     pub async fn send(&self, text: &str, silent: bool) -> Result<Vec<i64>> {
+        let (sent, error) = self.send_parts(&split(text), silent).await;
+        match error {
+            None => Ok(sent),
+            Some(error) => Err(error),
+        }
+    }
+
+    /// Sends plain-text chunks sequentially and returns every message ID delivered
+    /// so far alongside any error, so callers can resume at the failed chunk without
+    /// duplicating earlier parts.
+    pub async fn send_parts(
+        &self,
+        parts: &[String],
+        silent: bool,
+    ) -> (Vec<i64>, Option<anyhow::Error>) {
         let mut sent = Vec::new();
-        for part in split(text) {
+        for part in parts {
             let mut attempt = 0u32;
             let mut rate_limits = 0u32;
             let message = loop {
+                let chat_id = match self.user() {
+                    Ok(id) => id,
+                    Err(error) => return (sent, Some(error)),
+                };
                 match self
                     .call(
                         "sendMessage",
                         json!({
-                            "chat_id": self.user()?,
+                            "chat_id": chat_id,
                             "text": part,
                             "disable_notification": silent,
                             "link_preview_options": { "is_disabled": true },
@@ -322,47 +357,74 @@ impl Telegram {
                     .await
                 {
                     Ok(message) => break message,
-                    // Once an earlier part has been sent, retry here so the caller
-                    // does not resend parts that already arrived.
+                    // Short internal retries after an earlier chunk succeeded avoid
+                    // churning the caller on brief glitches while bounding loop stalls.
                     Err(error)
-                        if !sent.is_empty() && error.is::<RateLimited>() && rate_limits < 20 =>
+                        if !sent.is_empty()
+                            && rate_limits < 3
+                            && error
+                                .downcast_ref::<RateLimited>()
+                                .is_some_and(|r| r.after <= Duration::from_secs(15)) =>
                     {
                         rate_limits += 1;
                         let wait = error.downcast_ref::<RateLimited>().unwrap().after;
                         eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
                         tokio::time::sleep(wait).await;
                     }
-                    Err(error) if !sent.is_empty() && !error.is::<Refused>() && attempt < 8 => {
+                    Err(error) if !sent.is_empty() && !error.is::<Refused>() && attempt < 3 => {
                         attempt += 1;
                         eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
-                        let secs = 1u64 << (attempt - 1).min(5);
+                        let secs = 1u64 << (attempt - 1);
                         tokio::time::sleep(Duration::from_secs(secs)).await;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return (sent, Some(error)),
                 }
             };
-            sent.push(message["message_id"].as_i64().context("no number")?);
-        }
-        Ok(sent)
-    }
-
-    /// Sends Markdown. If Telegram refuses it, the user gets it as it is written.
-    pub async fn send_markdown(&self, text: &str) -> Result<Vec<i64>> {
-        let markdown = markdown(text);
-        if !markdown.is_empty() && markdown.encode_utf16().count() <= MAX_MARKDOWN {
-            let arguments = json!({
-                "chat_id": self.user()?,
-                "rich_message": { "markdown": markdown },
-            });
-            match self.call("sendRichMessage", arguments).await {
-                Ok(message) => {
-                    return Ok(vec![message["message_id"].as_i64().context("no number")?]);
-                }
-                Err(error) if error.is::<Refused>() => eprintln!("sent without format: {error:#}"),
-                Err(error) => return Err(error),
+            match message["message_id"].as_i64().context("no number") {
+                Ok(id) => sent.push(id),
+                Err(error) => return (sent, Some(error)),
             }
         }
-        self.send(text, false).await
+        (sent, None)
+    }
+
+    /// Sends Markdown (when `!use_plain && skip_parts == 0`), falling back to plain
+    /// text chunks if Telegram refuses the formatting. Returns every delivered
+    /// message ID alongside any error so callers can resume at `skip_parts + delivered`.
+    pub async fn send_text(
+        &self,
+        text: &str,
+        use_plain: bool,
+        skip_parts: usize,
+    ) -> (Vec<i64>, Option<anyhow::Error>) {
+        if !use_plain && skip_parts == 0 {
+            let markdown = markdown(text);
+            if !markdown.is_empty() && markdown.encode_utf16().count() <= MAX_MARKDOWN {
+                let chat_id = match self.user() {
+                    Ok(id) => id,
+                    Err(error) => return (Vec::new(), Some(error)),
+                };
+                let arguments = json!({
+                    "chat_id": chat_id,
+                    "rich_message": { "markdown": markdown },
+                });
+                match self.call("sendRichMessage", arguments).await {
+                    Ok(message) => {
+                        return match message["message_id"].as_i64().context("no number") {
+                            Ok(id) => (vec![id], None),
+                            Err(error) => (Vec::new(), Some(error)),
+                        };
+                    }
+                    Err(error) if error.is::<Refused>() => {
+                        eprintln!("sent without format: {error:#}");
+                    }
+                    Err(error) => return (Vec::new(), Some(error)),
+                }
+            }
+        }
+        let parts = split(text);
+        let rest = &parts[skip_parts.min(parts.len())..];
+        self.send_parts(rest, false).await
     }
 
     pub async fn edit(&self, message: i64, text: &str) -> Result<()> {
@@ -394,28 +456,36 @@ impl Telegram {
     }
 
     /// Sends a file in the way that Telegram shows best. If Telegram refuses that,
-    /// tries simpler ways down to a normal document.
+    /// tries simpler ways down to a normal document. Reads the file once up front.
     pub async fn send_file(&self, path: &Path) -> Result<i64> {
         let owned = path.to_path_buf();
-        let (size, kind) =
-            tokio::task::spawn_blocking(move || -> Result<(u64, Option<&'static str>)> {
-                let meta = std::fs::metadata(&owned).map_err(|error| unreadable(&owned, error))?;
+        let (content, kind) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<&'static str>)> {
+                let file =
+                    std::fs::File::open(&owned).map_err(|error| unreadable(&owned, error))?;
+                let meta = file.metadata().map_err(|error| unreadable(&owned, error))?;
                 if !meta.is_file() {
                     bail!(Refused::new(format!(
                         "{}: not a regular file",
                         owned.display()
                     )));
                 }
-                let size = meta.len();
-                if size > MAX_FILE {
+                if meta.len() > MAX_FILE {
                     bail!(Refused::new("the file is larger than 50 MB"));
                 }
-                let kind = media_type(&owned).unwrap_or_default();
-                Ok((size, kind))
+                let mut content = Vec::with_capacity(meta.len() as usize);
+                file.take(MAX_FILE + 1)
+                    .read_to_end(&mut content)
+                    .map_err(|error| unreadable(&owned, error))?;
+                if content.len() as u64 > MAX_FILE {
+                    bail!(Refused::new("the file is larger than 50 MB"));
+                }
+                let kind = media_type_bytes(&content, &owned);
+                Ok((content, kind))
             })
             .await
-            .context("reading file metadata failed")??;
-        let methods = upload_methods(kind, size);
+            .context("reading file failed")??;
+        let methods = upload_methods(kind, content.len() as u64);
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -423,19 +493,10 @@ impl Telegram {
             .into_owned();
         let mut iter = methods.iter().peekable();
         while let Some(&(method, field)) = iter.next() {
-            let read_path = path.to_path_buf();
-            let content = tokio::task::spawn_blocking(move || {
-                std::fs::read(&read_path).map_err(|error| unreadable(&read_path, error))
-            })
-            .await
-            .context("reading file failed")??;
-            if content.len() as u64 > MAX_FILE {
-                bail!(Refused::new("the file is larger than 50 MB"));
-            }
             if iter.peek().is_none() {
                 return self.upload(&name, content, method, field).await;
             }
-            match self.upload(&name, content, method, field).await {
+            match self.upload(&name, content.clone(), method, field).await {
                 Ok(id) => return Ok(id),
                 Err(error) if error.is::<Refused>() => {
                     let next = iter.peek().map_or("sendDocument", |(m, _)| *m);
@@ -469,15 +530,49 @@ impl Telegram {
 
     pub async fn download(&self, file: &str) -> Result<Vec<u8>> {
         let file = self.call("getFile", json!({ "file_id": file })).await?;
+        if let Some(size) = file["file_size"].as_u64()
+            && size > MAX_DOWNLOAD
+        {
+            bail!(Refused::new("the file is larger than 20 MB"));
+        }
         let path = file["file_path"].as_str().context("no path")?;
         let request = self
             .http
             .get(format!("{}/file/bot{}/{path}", self.address, self.token))
             .timeout(Duration::from_secs(60));
         // The address contains the token.
-        let answer = request.send().await.map_err(|e| e.without_url())?;
-        let answer = answer.error_for_status().map_err(|e| e.without_url())?;
-        Ok(answer.bytes().await.map_err(|e| e.without_url())?.to_vec())
+        let mut answer = request.send().await.map_err(|e| e.without_url())?;
+        let status = answer.status().as_u16();
+        if status == 429 {
+            bail!(RateLimited {
+                after: Duration::from_secs(5),
+                reason: "Too Many Requests".into(),
+            });
+        }
+        if (400..=499).contains(&status) && !matches!(status, 401 | 408 | 409 | 429) {
+            bail!(Refused {
+                reason: format!("HTTP {status}"),
+                forbidden: status == 403,
+            });
+        }
+        if !(200..=299).contains(&status) {
+            bail!(ServerError(format!(
+                "Telegram file download answered with status {status}"
+            )));
+        }
+        if let Some(length) = answer.content_length()
+            && length > MAX_DOWNLOAD
+        {
+            bail!(Refused::new("the file is larger than 20 MB"));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = answer.chunk().await.map_err(|e| e.without_url())? {
+            if bytes.len() as u64 + chunk.len() as u64 > MAX_DOWNLOAD {
+                bail!(Refused::new("the file is larger than 20 MB"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 }
 
@@ -526,7 +621,10 @@ fn parse_response(status: u16, text: &str) -> Result<Value> {
     }
     let reason = json["description"].as_str().unwrap_or("no reason");
     if status == 429 || json["parameters"]["retry_after"].is_u64() {
-        let seconds = json["parameters"]["retry_after"].as_u64().unwrap_or(5);
+        let seconds = json["parameters"]["retry_after"]
+            .as_u64()
+            .unwrap_or(5)
+            .max(1);
         bail!(RateLimited {
             after: Duration::from_secs(seconds),
             reason: reason.into(),
@@ -869,6 +967,66 @@ mod tests {
             err.downcast_ref::<RateLimited>().unwrap().after,
             Duration::from_secs(7)
         );
+
+        let err = parse_response(
+            429,
+            r#"{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":0}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<RateLimited>().unwrap().after,
+            Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn download_classifies_404_and_oversized_as_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("POST /botT/getFile") && req.contains("MISSING") {
+                    let body = r#"{"ok":true,"result":{"file_path":"docs/gone.bin"}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req.contains("GET /file/botT/docs/gone.bin") {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = format!(
+                        r#"{{"ok":true,"result":{{"file_path":"docs/huge.bin","file_size":{}}}}}"#,
+                        MAX_DOWNLOAD + 1
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let telegram = Telegram {
+            http: reqwest::Client::new(),
+            address: format!("http://{addr}"),
+            token: "T".into(),
+            user: Some(1),
+        };
+        let err = telegram.download("MISSING").await.unwrap_err();
+        assert!(err.is::<Refused>(), "404 should be Refused: {err:#}");
+
+        let err = telegram.download("HUGE").await.unwrap_err();
+        assert!(err.is::<Refused>(), "oversized should be Refused: {err:#}");
+        server.await.unwrap();
     }
 
     #[test]

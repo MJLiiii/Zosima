@@ -81,8 +81,10 @@ One table in PostgreSQL, `messages`, holds the whole chat:
 - `zosima send` only adds a row. The service sends it.
 - It knows which task each message belongs to, so that you can reply to it.
 
-While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`, `/help` and
-`/rollback` still work.
+While PostgreSQL is down, your messages stay at Telegram, and `/help` and `/rollback` still work.
+`/tasks` shows only the tasks currently running in memory, and `/stop` can stop running tasks (or a
+specific task via `/stop NUMBER` or a reply to a recent message), queuing the database stop until
+PostgreSQL returns. `/wake` requires PostgreSQL.
 
 ## 2. The loop
 
@@ -151,10 +153,10 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
   one goes on at once, with the whole conversation (except reasoning items from other models, which
   are tied to the model that made them and stay in PostgreSQL). If the new model still rejects the
   request format (for example, foreign tool calls without its reasoning, or unsupported file/image
-  attachments), Zosima retries step by step: first flattening foreign tool history and omitting
-  `input_file` parts, then also omitting `input_image` parts (keeping the current model's own tool
-  calls and reasoning), and finally flattening all tool history as a last resort. After other
-  errors, Zosima first tries again for about a minute.
+  attachments), Zosima retries step by step: first flattening foreign tool history while keeping
+  media, then omitting `input_file` parts, then also omitting `input_image` parts (keeping the
+  current model's own tool calls and reasoning), and finally flattening all tool history as a last
+  resort. After other errors, Zosima first tries again for about a minute.
   - The task stays with the new model. The next new task starts with the first one again.
   - You get a message when this happens, and each answer shows its model.
   - The table `usage` has the model and the tokens of each reply. `/tasks` adds them up for today,
@@ -217,9 +219,11 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
 - To keep PostgreSQL and `~/.local/state/zosima/` from growing without bound, inline base64 media
   payloads are replaced with compact placeholders once a step leaves the active conversation (or
   after a finished task has been inactive for three days), a running or background command is
-  stopped early if its output log exceeds 512 MB, oversized finished command logs (> 16 MB) have
-  their middle trimmed,
-  and old logs, sandbox folders and downloaded Telegram attachments are removed after 14 days.
+  stopped early if its output log exceeds 512 MB, oversized finished or orphaned command logs
+  (> 16 MB when finished, or > 512 MB when orphaned) have their middle trimmed,
+  and old logs, sandbox folders and downloaded Telegram attachments are removed after 14 days
+  (logs and sandbox folders skip active tasks; downloaded attachments in `received/` expire after
+  14 days regardless of task state).
 
 ## 8. System changes
 

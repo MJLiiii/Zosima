@@ -23,6 +23,7 @@ struct Chat {
     delay_send_message: Duration,
     flaky_502_upload: u32,
     fail_plain_after: Option<u32>,
+    fail_plain_count: u32,
     plain_sent: u32,
     fail_edit: u32,
     delay_edit: Duration,
@@ -81,6 +82,9 @@ impl Telegram {
                         }
                     } else if path == "/file/botTEST:TOKEN/docs/broken.txt" {
                         "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .into()
+                    } else if path == "/file/botTEST:TOKEN/docs/missing.txt" {
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                             .into()
                     } else {
                         let method = path.strip_prefix("/botTEST:TOKEN/").unwrap();
@@ -197,7 +201,12 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             } else {
                 let mut chat = chat.lock().unwrap();
                 if chat.fail_plain_after == Some(chat.plain_sent) {
-                    chat.fail_plain_after = None;
+                    if chat.fail_plain_count > 1 {
+                        chat.fail_plain_count -= 1;
+                    } else {
+                        chat.fail_plain_after = None;
+                        chat.fail_plain_count = 0;
+                    }
                     return (
                         "502 Bad Gateway",
                         json!({"ok": false, "description": "part glitch"}),
@@ -305,6 +314,7 @@ async fn respond(chat: &Mutex<Chat>, method: &str, body: &str) -> (&'static str,
             "F_SLOW" => ok(json!({"file_path": "docs/slow.txt"})),
             "F_FLAKY" => ok(json!({"file_path": "docs/flaky.txt"})),
             "F_BROKEN" => ok(json!({"file_path": "docs/broken.txt"})),
+            "F_404" => ok(json!({"file_path": "docs/missing.txt"})),
             "F_BIG" => (
                 "400 Bad Request",
                 json!({"ok": false, "description": "Bad Request: file is too big"}),
@@ -2027,4 +2037,262 @@ async fn terminal_continue_answer_is_not_resent_on_later_telegram_message() {
         1,
         "terminal answer was re-sent on Telegram: {new_messages:#?}"
     );
+}
+
+#[tokio::test]
+async fn double_stop_during_shutdown_cancels_intermediate_message() {
+    let mut world = World::new().await;
+    // 1. Live shutdown grace-period race (requires systemd user units so `stop_commands`
+    // waits the full 5 s SIGTERM grace period on `trap '' TERM`).
+    if has_units() {
+        let t = &world.telegram;
+        t.user("run: trap '' TERM; touch shutting; sleep 60");
+        wait_for(|| world.path("shutting").exists()).await;
+
+        t.user("/stop 1");
+        t.gets("Stopping task 1").await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        t.user("MID_SHUTDOWN_CANCELLED");
+        for _ in 0..60 {
+            let rows = world
+                .place
+                .sql(
+                    "zosima",
+                    "select count(*) from messages where task_id = 1 and text = 'MID_SHUTDOWN_CANCELLED'",
+                )
+                .await
+                .unwrap();
+            if rows == ["1"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        t.user("/stop 1");
+        t.gets("Task 1 is stopped.").await;
+        world.is_state(1, "waiting").await;
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(world.state(1).await, "waiting");
+        assert!(
+            !t.texts()
+                .iter()
+                .any(|s| s.contains("MID_SHUTDOWN_CANCELLED")),
+            "second /stop during shutdown failed to cancel intermediate message: {:#?}",
+            t.texts()
+        );
+
+        t.user("AFTER_DOUBLE_STOP");
+        let (_, reply) = t.gets("AFTER_DOUBLE_STOP").await;
+        assert!(!reply.contains("MID_SHUTDOWN_CANCELLED"), "{reply}");
+    }
+
+    // 2. Shutdown blocked in `pause()` during a PostgreSQL outage (runs everywhere,
+    // including the Nix build sandbox without systemd).
+    world.telegram.user("/new run: touch shutting2; sleep 60");
+    wait_for(|| world.path("shutting2").exists()).await;
+    let task_id: i64 = world
+        .place
+        .sql("zosima", "select max(id) from tasks")
+        .await
+        .unwrap()
+        .remove(0)
+        .parse()
+        .unwrap();
+
+    world.place.stop_postgres();
+    world.telegram.user(&format!("/stop {task_id}"));
+    world
+        .telegram
+        .gets(&format!("Task {task_id} is stopped."))
+        .await;
+
+    // Task is still in `self.running` (blocked in `pause()`). Send a follow-up message
+    // followed by a second `/stop` before PostgreSQL returns.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    world.telegram.user("MID_PAUSE_CANCELLED");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = world.telegram.texts().len();
+    world.telegram.user(&format!("/stop {task_id}"));
+    let start = Instant::now();
+    loop {
+        let texts = world.telegram.texts();
+        if texts[before..]
+            .iter()
+            .any(|s| s.contains(&format!("Stopping task {task_id}")))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "second /stop during pause was not acknowledged: {:#?}",
+            &texts[before..]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    world.place.start_postgres();
+    for _ in 0..100 {
+        if world.place.sql("zosima", "select 1").await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    world.is_state(task_id, "waiting").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.state(task_id).await, "waiting");
+    assert!(
+        !world
+            .telegram
+            .texts()
+            .iter()
+            .any(|s| s.contains("MID_PAUSE_CANCELLED")),
+        "second /stop during pause failed to cancel intermediate message: {:#?}",
+        world.telegram.texts()
+    );
+
+    world.telegram.user("AFTER_PAUSE_DOUBLE_STOP");
+    let (_, reply) = world.telegram.gets("AFTER_PAUSE_DOUBLE_STOP").await;
+    assert!(!reply.contains("MID_PAUSE_CANCELLED"), "{reply}");
+}
+
+#[tokio::test]
+async fn multipart_exhausting_internal_retries_resumes_without_duplicating_part_one() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    // Fail part 2 five times in a row (exceeding send_parts's 3 internal retries) so
+    // send_once must defer and retry part 2 on a later tick without re-sending part 1.
+    {
+        let mut chat = t.chat.lock().unwrap();
+        chat.fail_plain_after = Some(1);
+        chat.fail_plain_count = 5;
+    }
+    t.user("run: for i in $(seq 1300); do echo chunkline $i; done; echo BAD FORMAT");
+    t.gets("BAD FORMAT\n").await;
+
+    let sent = t.chat.lock().unwrap().sent.clone();
+    let part1: Vec<_> = sent
+        .iter()
+        .filter(|(_, text, _)| text.contains("chunkline 1\n"))
+        .collect();
+    assert_eq!(part1.len(), 1, "part 1 was duplicated: {part1:#?}");
+    let part1_id = part1[0].0;
+
+    // Replying to part 1 (an earlier split chunk) routes back to task 1.
+    t.user("/new other");
+    t.gets("HEARD other").await;
+    t.write(
+        USER,
+        "about chunk 1",
+        json!({"reply_to_message": {"message_id": part1_id}}),
+    );
+    let (_, reply) = t.gets("about chunk 1").await;
+    assert!(reply.contains("[task 1 · "), "{reply}");
+}
+
+#[tokio::test]
+async fn download_404_is_refused_without_retrying() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    let start = Instant::now();
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_404", "file_name": "gone.bin"}, "caption": "gone-cap"}),
+    );
+    let (_, text) = t.gets("gone-cap").await;
+    assert!(text.contains("HTTP 404"), "{text}");
+    assert!(text.contains("The limit is 20 MB."), "{text}");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "404 download should fail immediately without backoff: {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn reply_stop_uses_shown_fallback_and_offline_plain_stop_does_not_drop_later_messages() {
+    let mut world = World::new().await;
+    world
+        .telegram
+        .user("run: touch live1; while [ ! -e go1 ]; do sleep 0.1; done");
+    wait_for(|| world.path("live1").exists()).await;
+
+    // 1. Plain /stop while PG is down and nothing is running must NOT set last_idle_stop.
+    world.place.stop_postgres();
+    world
+        .telegram
+        .gets("PostgreSQL does not work, so all tasks pause")
+        .await;
+    std::fs::write(world.path("go1"), "").unwrap();
+    world.telegram.gets("Paused. Task 1").await;
+
+    world.telegram.user("/stop");
+    world
+        .telegram
+        .gets("PostgreSQL does not answer, so I do not know which tasks are paused.")
+        .await;
+
+    // A message with a pre-startup Telegram date sent while PG is down must NOT be
+    // dropped when PostgreSQL comes back (since offline plain /stop did not set idle_stop).
+    let older_date = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 60;
+    world.telegram.write(
+        USER,
+        "/new MUST_SURVIVE_OFFLINE_STOP",
+        json!({"date": older_date}),
+    );
+
+    world.place.start_postgres();
+    world.telegram.gets("PostgreSQL is back").await;
+    world.telegram.gets("HEARD MUST_SURVIVE_OFFLINE_STOP").await;
+
+    // 2. Replying `/stop` to an unflushed message in `self.shown` resolves the task while PG is down.
+    world
+        .telegram
+        .user("/new run: touch live3; while [ ! -e go3 ]; do sleep 0.1; done");
+    wait_for(|| world.path("live3").exists()).await;
+    world.place.stop_postgres();
+    world.telegram.user("/stop 3");
+    let (stopping_id, _) = world.telegram.gets("Stopping task 3").await;
+    let before = world.telegram.texts().len();
+    world.telegram.write(
+        USER,
+        "/stop",
+        json!({"reply_to_message": {"message_id": stopping_id}}),
+    );
+    let start = Instant::now();
+    loop {
+        let texts = world.telegram.texts();
+        if texts[before..]
+            .iter()
+            .any(|s| s.contains("Stopping task 3"))
+        {
+            break;
+        }
+        assert!(
+            !texts[before..]
+                .iter()
+                .any(|s| s.contains("I cannot find the task")),
+            "reply /stop missed self.shown fallback: {:#?}",
+            &texts[before..]
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "timed out waiting for reply /stop: {:#?}",
+            &texts[before..]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    world.place.start_postgres();
+    for _ in 0..100 {
+        if world.place.sql("zosima", "select 1").await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    world.is_state(3, "waiting").await;
 }

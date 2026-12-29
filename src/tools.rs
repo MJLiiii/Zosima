@@ -882,7 +882,7 @@ pub fn media_type(path: &Path) -> Result<Option<&'static str>> {
     Ok(media_type_bytes(&start, path))
 }
 
-fn media_type_bytes(start: &[u8], path: &Path) -> Option<&'static str> {
+pub fn media_type_bytes(start: &[u8], path: &Path) -> Option<&'static str> {
     // Magic checks below expect at most 12 bytes so 4-byte kind/brand slices match.
     let start = &start[..start.len().min(12)];
     match start {
@@ -997,7 +997,27 @@ fn read_file(path: &Path, first: u64, timeout: Duration) -> Result<Output> {
         .metadata()
         .with_context(|| format!("cannot read {}", path.display()))?;
     if meta.is_file() {
-        read_stream(BufReader::new(file), path, true, meta.len(), first)
+        let mut file = file;
+        let mut head = [0u8; 8192];
+        let mut n = 0;
+        while n < head.len() {
+            match file.read(&mut head[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot read {}", path.display()));
+                }
+            }
+        }
+        file.seek(SeekFrom::Start(0))
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        if n > 0
+            && let Some(kind) = media_type_bytes(&head[..n], path)
+        {
+            return read_media(file, path, kind);
+        }
+        read_stream(BufReader::new(file), path, meta.len(), first)
     } else if meta.file_type().is_fifo() {
         let reader = FifoReader {
             file,
@@ -1005,7 +1025,7 @@ fn read_file(path: &Path, first: u64, timeout: Duration) -> Result<Output> {
             timeout,
             display: path.display().to_string(),
         };
-        read_stream(BufReader::new(reader), path, false, 0, first)
+        read_stream(BufReader::new(reader), path, 0, first)
     } else {
         bail!("{} is not a regular file", path.display());
     }
@@ -1014,7 +1034,6 @@ fn read_file(path: &Path, first: u64, timeout: Duration) -> Result<Output> {
 fn read_stream<R: Read>(
     mut reader: BufReader<R>,
     path: &Path,
-    is_regular: bool,
     size: u64,
     first: u64,
 ) -> Result<Output> {
@@ -1042,10 +1061,6 @@ fn read_stream<R: Read>(
         }
         if !checked_start {
             checked_start = true;
-            if is_regular && let Some(kind) = media_type_bytes(chunk, path) {
-                drop(reader);
-                return read_media(path, kind);
-            }
             // Catch binary files right away, even when skipping to a later line.
             if std::str::from_utf8(trim_utf8_end(chunk)).is_err() {
                 bail!("{} is not a text file", path.display());
@@ -1147,21 +1162,32 @@ fn read_stream<R: Read>(
     Ok(Output::text(true, text))
 }
 
-/// The file itself, for the model.
-fn read_media(path: &Path, kind: &str) -> Result<Output> {
+/// The file itself, for the model. Reads from the already-opened regular file
+/// descriptor to avoid TOCTOU path swaps between detection and reading.
+fn read_media(file: std::fs::File, path: &Path, kind: &str) -> Result<Output> {
     let is_image = kind.starts_with("image/");
     let (what, limit) = if is_image {
         ("Image", MAX_IMAGE)
     } else {
         ("File", MAX_FILE)
     };
-    if std::fs::metadata(path)?.len() > limit {
+    if file.metadata()?.len() > limit {
         bail!(
             "this {kind} file is larger than {} MB; make a smaller copy or a part of it first",
             limit / 1_000_000
         );
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path)?);
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        bail!(
+            "this {kind} file is larger than {} MB; make a smaller copy or a part of it first",
+            limit / 1_000_000
+        );
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     let data = format!("data:{kind};base64,{data}");
     let media = if is_image {
         json!({ "type": "input_image", "image_url": data })
@@ -1288,22 +1314,46 @@ pub fn stop_all(task: i64) {
 
 /// Scans `state_dir` and its `sandbox-*` subdirectories for command logs larger
 /// than `max_bytes`. Stops any still-running systemd scope unit that owns such
-/// a log, trims the stopped log to reclaim disk space, and returns the stopped
-/// scopes with their pre-trim sizes.
+/// a log, trims stopped or already-exited oversized logs to reclaim disk space,
+/// and returns the stopped scopes with their pre-trim sizes.
 pub fn stop_oversized_logs(state_dir: &Path, max_bytes: u64) -> Vec<(String, u64)> {
     if !has_units() {
         return Vec::new();
     }
     let prefix = names();
+    stop_oversized_logs_with(
+        state_dir,
+        max_bytes,
+        &prefix,
+        MAX_KEPT_LOG,
+        TRIM_LOG_KEEP,
+        unit_has_processes,
+        stop_units,
+    )
+}
+
+fn stop_oversized_logs_with(
+    state_dir: &Path,
+    max_bytes: u64,
+    prefix: &str,
+    kept_max: u64,
+    keep_edge: u64,
+    has_procs: impl Fn(&str) -> bool,
+    stop: impl Fn(&str),
+) -> Vec<(String, u64)> {
     let mut stopped = Vec::new();
-    for (path, unit, size) in find_oversized_logs(state_dir, max_bytes, &prefix) {
+    for (path, unit, size) in find_oversized_logs(state_dir, max_bytes, prefix) {
         let scope = format!("{unit}.scope");
-        if unit_has_processes(&scope) {
-            stop_units(&scope);
-            if !unit_has_processes(&scope) {
-                let _ = trim_log(&path, MAX_KEPT_LOG, TRIM_LOG_KEEP, TRIM_LOG_KEEP);
+        if has_procs(&scope) {
+            stop(&scope);
+            if !has_procs(&scope) {
+                let _ = trim_log(&path, kept_max, keep_edge, keep_edge);
             }
             stopped.push((scope, size));
+        } else {
+            // Reclaim orphaned oversized logs whose scope already exited (for example
+            // after a crash before `shell()` could trim them).
+            let _ = trim_log(&path, kept_max, keep_edge, keep_edge);
         }
     }
     stopped
@@ -1409,8 +1459,19 @@ fn trim_log(path: &Path, max_bytes: u64, keep_head: u64, keep_tail: u64) -> std:
     if size <= max_bytes || size <= keep_head.saturating_add(keep_tail) {
         return Ok(false);
     }
-    let tmp_path = path.with_extension("log.tmp");
-    let mut tmp = std::fs::File::create(&tmp_path)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = COMMANDS.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cmd.log");
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.{}.{stamp:x}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut tmp = std::fs::File::create_new(&tmp_path)?;
     let result = (|| -> std::io::Result<()> {
         let head_prefix = keep_head.saturating_sub(4);
         let head_copied = std::io::copy(&mut (&file).take(head_prefix), &mut tmp)?;
@@ -1664,5 +1725,67 @@ mod tests {
             .await;
         assert!(!res.ok);
         assert_eq!(res.text, "Error: old_text is not in the file");
+    }
+
+    #[test]
+    fn concurrent_trim_log_and_dead_scope_reclaim_work_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zosima-7-100-1.log");
+        let content = format!("{}{}{}", "A".repeat(100), "M".repeat(800), "Z".repeat(100));
+        std::fs::write(&path, &content).unwrap();
+
+        // 8 threads trim the same log concurrently without temp-file collisions.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let p = path.clone();
+                s.spawn(move || {
+                    let _ = trim_log(&p, 200, 40, 40);
+                });
+            }
+        });
+        let trimmed = std::fs::read_to_string(&path).unwrap();
+        assert!(trimmed.starts_with(&"A".repeat(40)), "{trimmed}");
+        assert!(trimmed.ends_with(&"Z".repeat(40)), "{trimmed}");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // Orphaned dead-scope oversized log is trimmed by stop_oversized_logs_with.
+        let orphan = dir.path().join("zosima-8-200-1.log");
+        std::fs::write(&orphan, &content).unwrap();
+        let stopped =
+            stop_oversized_logs_with(dir.path(), 500, "zosima", 200, 50, |_| false, |_| {});
+        assert!(stopped.is_empty());
+        let orphan_trimmed = std::fs::read_to_string(&orphan).unwrap();
+        assert!(
+            orphan_trimmed.len() < 200 && orphan_trimmed.contains("bytes trimmed from log"),
+            "{orphan_trimmed}"
+        );
+    }
+
+    #[test]
+    fn read_media_uses_opened_fd_after_path_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("img.png");
+        let png = b"\x89PNG\r\n\x1a\nPAYLOAD";
+        std::fs::write(&path, png).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        // Unlink and replace the path with a different inode after opening the fd.
+        let replacement = dir.path().join("other.bin");
+        std::fs::write(&replacement, b"SWAPPED_INODE_NOT_PNG").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let out = read_media(file, &path, "image/png").unwrap();
+        let url = out.media.unwrap()["image_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        );
+        assert_eq!(url, expected);
     }
 }
