@@ -119,6 +119,32 @@ impl Agent {
         message: Option<&str>,
         on: OnEvent<'_>,
     ) -> Result<String> {
+        self.run_inner(task, message, on, false).await
+    }
+
+    /// Like `run`, for callers that already marked `task` as `running`: if another
+    /// process stopped the task before or during entry, returns `Stopped` instead
+    /// of setting `state = 'running'` again.
+    pub async fn run_while_running(
+        &mut self,
+        task: &Task,
+        message: Option<&str>,
+        on: OnEvent<'_>,
+    ) -> Result<String> {
+        self.run_inner(task, message, on, true).await
+    }
+
+    async fn run_inner(
+        &mut self,
+        task: &Task,
+        message: Option<&str>,
+        on: OnEvent<'_>,
+        expected_running: bool,
+    ) -> Result<String> {
+        let was_running = self.history.is_running(task).await?;
+        if expected_running && !was_running {
+            bail!(Stopped);
+        }
         let mut items = self.history.items(task).await?;
         let interrupted = interrupted_calls(&items);
         let last_meaningful = items.iter().rev().find(|i| i.value["type"] != "reasoning");
@@ -128,7 +154,7 @@ impl Agent {
             let has_unread = self.history.has_unread_messages(task).await?;
             if message.is_none() && !has_unread {
                 // It stopped between the answer and the end of the task.
-                if !items.is_empty() && self.history.is_running(task).await? {
+                if !items.is_empty() && was_running {
                     let answer = trailing_answer(&items);
                     if self
                         .history
@@ -164,13 +190,22 @@ impl Agent {
                 }
             }
         }
+        if was_running && !self.history.is_running(task).await? {
+            bail!(Stopped);
+        }
         // Results come directly after their calls, so messages wait for them.
         let new = if interrupted.is_empty() {
             self.history.take_messages(task).await?
         } else {
             Vec::new()
         };
-        self.history.set_state(task, "running").await?;
+        if was_running {
+            if !self.history.is_running(task).await? {
+                bail!(Stopped);
+            }
+        } else {
+            self.history.set_state(task, "running").await?;
+        }
         for (call, text) in interrupted {
             let item = |step| result(&call, format!("{text}\n[step {step}]").into());
             items.push(Item::plain(
@@ -528,19 +563,24 @@ fn prepare_items<'a>(items: &'a [Item], model: &str, level: u8) -> Vec<Cow<'a, V
             }
             continue;
         }
-        if kind == "function_call" && (flatten_all || item.model != model) {
-            if let Some(call_id) = item.value["call_id"].as_str() {
-                flattened_calls.insert(call_id);
+        if kind == "function_call" {
+            if flatten_all || item.model != model {
+                if let Some(call_id) = item.value["call_id"].as_str() {
+                    flattened_calls.insert(call_id);
+                }
+                out.push(Cow::Owned(json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": format!("[tool call: {}]", item_text(&item.value))
+                    }]
+                })));
+                continue;
             }
-            out.push(Cow::Owned(json!({
-                "type": "message",
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": format!("[tool call: {}]", item_text(&item.value))
-                }]
-            })));
-            continue;
+            if let Some(call_id) = item.value["call_id"].as_str() {
+                flattened_calls.remove(call_id);
+            }
         }
         if kind == "function_call_output"
             && (flatten_all
@@ -660,4 +700,57 @@ fn interrupted_calls(items: &[Item]) -> Vec<(Value, &'static str)> {
         .zip(texts)
         .map(|(call, text)| (call.clone(), text))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_items_keeps_reused_call_id_for_current_model() {
+        let items = vec![
+            Item {
+                value: json!({
+                    "type": "function_call",
+                    "call_id": "c0",
+                    "name": "shell",
+                    "arguments": "{\"command\":\"echo old\"}"
+                }),
+                model: "model-old".into(),
+            },
+            Item::plain(json!({
+                "type": "function_call_output",
+                "call_id": "c0",
+                "output": "old output"
+            })),
+            Item {
+                value: json!({
+                    "type": "function_call",
+                    "call_id": "c0",
+                    "name": "shell",
+                    "arguments": "{\"command\":\"echo new\"}"
+                }),
+                model: "model-new".into(),
+            },
+            Item::plain(json!({
+                "type": "function_call_output",
+                "call_id": "c0",
+                "output": "new output"
+            })),
+        ];
+
+        for level in [1, 2] {
+            let prepared = prepare_items(&items, "model-new", level);
+            assert_eq!(prepared.len(), 4, "level={level}");
+            // Foreign call + its output are flattened to messages.
+            assert_eq!(prepared[0]["type"], "message", "level={level}");
+            assert_eq!(prepared[1]["type"], "message", "level={level}");
+            // Current model's call + its output with the same call_id "c0" are BOTH preserved.
+            assert_eq!(prepared[2]["type"], "function_call", "level={level}");
+            assert_eq!(prepared[2]["call_id"], "c0", "level={level}");
+            assert_eq!(prepared[3]["type"], "function_call_output", "level={level}");
+            assert_eq!(prepared[3]["call_id"], "c0", "level={level}");
+            assert_eq!(prepared[3]["output"], "new output", "level={level}");
+        }
+    }
 }

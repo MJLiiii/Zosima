@@ -1550,7 +1550,32 @@ async fn stop_stops_external_run_and_helpers() {
         ])
         .spawn()
         .unwrap();
-    wait_for(|| world.path("ext").exists() && world.path("helper").exists()).await;
+    for _ in 0..600 {
+        if world.path("ext").exists() && world.path("helper").exists() {
+            break;
+        }
+        if let Some(status) = ext.try_wait().unwrap() {
+            let out = ext.wait_with_output().unwrap();
+            panic!(
+                "ext exited early ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !(world.path("ext").exists() && world.path("helper").exists()) {
+        let _ = ext.kill();
+        let out = ext.wait_with_output().unwrap();
+        panic!(
+            "timed out waiting for ext={} helper={}: stdout={} stderr={} service={}",
+            world.path("ext").exists(),
+            world.path("helper").exists(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            std::fs::read_to_string(world.path("service.log")).unwrap_or_default(),
+        );
+    }
 
     t.user("/stop 1");
     t.gets("Stopping task 1.").await;
@@ -1875,4 +1900,131 @@ async fn external_waiting_stop_uses_db_timestamp_and_preserves_newer_message() {
     // Task 1 stops the old run, then immediately resumes and answers the newer message!
     let (_, reply) = t.gets("AFTER EXTERNAL STOP").await;
     assert!(reply.contains("[task 1 · "), "{reply}");
+}
+
+#[tokio::test]
+async fn stop_cancels_messages_still_downloading_when_idle_and_when_running() {
+    let world = World::new().await;
+    let t = &world.telegram;
+
+    // 1. Nothing running: send a slow file, then immediately /stop.
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_SLOW", "file_name": "idle.txt"}, "caption": "IDLE_CANCELLED"}),
+    );
+    wait_for(|| t.chat.lock().unwrap().slow_downloading).await;
+    t.user("/stop");
+    t.gets("No task is running").await;
+
+    // Wait for the slow download (5 s) to finish and confirm it did NOT start the task.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        !t.texts().iter().any(|s| s.contains("IDLE_CANCELLED")),
+        "stopped idle download started anyway: {:#?}",
+        t.texts()
+    );
+    world.is_state(1, "waiting").await;
+
+    // A later message must run without resurrecting the cancelled idle download.
+    t.user("AFTER_IDLE_STOP");
+    let (_, reply) = t.gets("AFTER_IDLE_STOP").await;
+    assert!(
+        !reply.contains("IDLE_CANCELLED"),
+        "cancelled idle download resurrected: {reply}"
+    );
+
+    // 2. Task running: send a slow file, then /stop while it is still downloading.
+    t.user("run: touch busy_dl; sleep 60");
+    wait_for(|| world.path("busy_dl").exists()).await;
+    t.chat.lock().unwrap().slow_downloading = false;
+    t.write(
+        USER,
+        "",
+        json!({"document": {"file_id": "F_SLOW", "file_name": "busy.txt"}, "caption": "BUSY_CANCELLED"}),
+    );
+    wait_for(|| t.chat.lock().unwrap().slow_downloading).await;
+    t.user("/stop");
+    t.gets("Task 1 is stopped.").await;
+    world.is_state(1, "waiting").await;
+
+    // Wait for the slow download to finish, then send a new message.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    t.user("AFTER_BUSY_STOP");
+    let (_, reply) = t.gets("AFTER_BUSY_STOP").await;
+    assert!(
+        !reply.contains("BUSY_CANCELLED"),
+        "cancelled running download resurrected: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn forwarded_command_from_other_user_does_not_execute_and_is_labeled() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("run: touch fwd_running; while [ ! -e fwd_go ]; do sleep 0.1; done");
+    wait_for(|| world.path("fwd_running").exists()).await;
+
+    // Forward `/stop` from another person: must NOT stop task 1, and must reach the model labeled.
+    t.write(
+        USER,
+        "/stop",
+        json!({
+            "forward_origin": {
+                "type": "user",
+                "date": 1_700_000_000,
+                "sender_user": { "id": 999, "first_name": "Mallory" }
+            }
+        }),
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.state(1).await, "running");
+
+    std::fs::write(world.path("fwd_go"), "").unwrap();
+    let (_, reply) = t
+        .gets("Forwarded from Mallory; not written by the user")
+        .await;
+    assert!(reply.contains("/stop"), "{reply}");
+}
+
+#[tokio::test]
+async fn terminal_continue_answer_is_not_resent_on_later_telegram_message() {
+    let world = World::new().await;
+    let t = &world.telegram;
+    t.user("tg first");
+    t.gets("HEARD tg first").await;
+    world.is_state(1, "finished").await;
+
+    // Continue task 1 from the terminal (printed to stdout, not Telegram).
+    let out = tokio::process::Command::from(world.command(&[
+        "run",
+        "--continue",
+        "1",
+        "cli only prompt",
+    ]))
+    .output()
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cli only prompt"));
+    world.is_state(1, "finished").await;
+
+    let before = t.texts().len();
+    // Follow up on Telegram: the earlier terminal answer must NOT be re-sent as a separate message.
+    t.user("tg second");
+    t.gets("HEARD tg first | cli only prompt | tg second").await;
+    let all_messages = t.texts();
+    let new_messages: Vec<&String> = all_messages[before..]
+        .iter()
+        .filter(|s| s.contains("HEARD tg first | cli only prompt"))
+        .collect();
+    assert_eq!(
+        new_messages.len(),
+        1,
+        "terminal answer was re-sent on Telegram: {new_messages:#?}"
+    );
 }

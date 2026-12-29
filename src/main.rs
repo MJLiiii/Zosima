@@ -164,7 +164,44 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
 
     let is_helper = task.parent.is_some();
-    let mut agent = setup.agent(history, &task, is_helper, None).await?;
+    let (gateway, tools) = setup.prepare_tools(&task, is_helper)?;
+    // Install signal handlers before marking `running` and fetching `/v1/models`,
+    // so Ctrl-C/SIGTERM during startup leaves the task `waiting` cleanly.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = if sighup_ignored() {
+        None
+    } else {
+        Some(signal(SignalKind::hangup())?)
+    };
+    let expected_running = if old_task.is_none() {
+        true
+    } else if message.is_some() {
+        history.set_state(&task, "running").await?;
+        true
+    } else {
+        history.is_running(&task).await?
+    };
+    let mut stopped = false;
+    let instructions = tokio::select! {
+        text = instructions(&task, &gateway, &setup.home, is_helper) => Some(text),
+        _ = interrupt.recv() => { stopped = true; None }
+        _ = terminate.recv() => { stopped = true; None }
+        _ = async {
+            match hangup.as_mut() {
+                Some(sig) => { sig.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => { stopped = true; None }
+    };
+    let mut agent = Agent {
+        gateway,
+        history,
+        tools,
+        instructions: instructions.unwrap_or_default(),
+        max_context: setup.max_context.clone(),
+        report: None,
+    };
     // Progress is for people. Another program only gets the answer.
     let watched = std::io::stderr().is_terminal();
     let show = move |event: Event<'_>| {
@@ -172,36 +209,38 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             show(event);
         }
     };
-    // The agent uses its own connection all the time.
-    let mut watcher = setup.history().await?;
-    // Mark `running` before starting the watcher whenever this run is guaranteed
-    // to execute, so a `/stop` arriving in the first second cannot be missed.
-    let already_running = if old_task.is_none() || message.is_some() {
-        agent.history.set_state(&task, "running").await?;
-        true
+    let result = if stopped {
+        Err(anyhow::Error::new(Stopped))
     } else {
-        agent.history.is_running(&task).await?
-    };
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = if sighup_ignored() {
-        None
-    } else {
-        Some(signal(SignalKind::hangup())?)
-    };
-    let mut stopped = false;
-    let result = tokio::select! {
-        result = agent.run(&task, message, &show) => result,
-        _ = tokio::signal::ctrl_c() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-        _ = terminate.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-        _ = async {
-            match hangup.as_mut() {
-                Some(sig) => { sig.recv().await; }
-                None => std::future::pending::<()>().await,
-            }
-        } => { stopped = true; Err(anyhow::Error::new(Stopped)) }
-        _ = watcher.stop_requested(task.id, already_running) => {
+        // The agent uses its own connection all the time.
+        let mut watcher = setup.history().await?;
+        let stopped_during_startup = expected_running && !agent.history.is_running(&task).await?;
+        if stopped_during_startup {
             stopped = true;
             Err(anyhow::Error::new(Stopped))
+        } else {
+            let run_future = async {
+                if expected_running {
+                    agent.run_while_running(&task, message, &show).await
+                } else {
+                    agent.run(&task, message, &show).await
+                }
+            };
+            tokio::select! {
+                result = run_future => result,
+                _ = interrupt.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+                _ = terminate.recv() => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+                _ = async {
+                    match hangup.as_mut() {
+                        Some(sig) => { sig.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => { stopped = true; Err(anyhow::Error::new(Stopped)) }
+                _ = watcher.stop_requested(task.id, expected_running) => {
+                    stopped = true;
+                    Err(anyhow::Error::new(Stopped))
+                }
+            }
         }
     };
     let is_stopped = stopped || result.as_ref().is_err_and(|e| e.is::<Stopped>());
@@ -217,17 +256,60 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             // Another process (for example, `zosima serve` after a PostgreSQL restart)
             // now holds this task's advisory lock. Exit without disturbing it.
         }
-        Err(_) => {
+        Err(error) => {
+            let mut lost = false;
             if agent.history.is_closed() {
-                let _ = agent.history.reconnect_once(None).await;
+                lost = agent
+                    .history
+                    .reconnect_once(Some(task.id))
+                    .await
+                    .is_err_and(|e| e.chain().any(|c| c.is::<AlreadyRunning>()));
             }
-            if is_stopped || agent.history.is_running(&task).await.unwrap_or(true) {
-                tools::stop_all(task.id);
-                if let Err(error) = agent.history.set_state(&task, "waiting").await {
-                    eprintln!("task {}: {error:#}", task.id);
+            let still_running = if lost {
+                false
+            } else {
+                match agent.history.is_running(&task).await {
+                    Ok(running) => running,
+                    Err(_) if agent.history.is_closed() => {
+                        lost = agent
+                            .history
+                            .reconnect_once(Some(task.id))
+                            .await
+                            .is_err_and(|e| e.chain().any(|c| c.is::<AlreadyRunning>()));
+                        if lost {
+                            false
+                        } else {
+                            agent.history.is_running(&task).await.unwrap_or(true)
+                        }
+                    }
+                    Err(_) => true,
                 }
-                if let Err(error) = agent.history.stop_helpers(task.id).await {
-                    eprintln!("task {}: {error:#}", task.id);
+            };
+            if !lost && (is_stopped || still_running) {
+                tools::stop_all(task.id);
+                if still_running && let Err(err) = agent.history.set_state(&task, "waiting").await {
+                    eprintln!("task {}: {err:#}", task.id);
+                }
+                if let Err(err) = agent.history.stop_helpers(task.id).await {
+                    eprintln!("task {}: {err:#}", task.id);
+                }
+            }
+            if !lost
+                && !is_stopped
+                && (agent.history.took_telegram()
+                    || agent
+                        .history
+                        .has_unread_messages(&task)
+                        .await
+                        .unwrap_or(false))
+            {
+                let text = format!(
+                    "Task {} stopped because of a problem: {error:#}\n\n\
+                     Send a message to continue it.",
+                    task.id
+                );
+                if let Err(err) = agent.history.send(Some(task.id), &text, None).await {
+                    eprintln!("task {}: {err:#}", task.id);
                 }
             }
         }
@@ -289,6 +371,10 @@ impl Setup {
         Gateway::new(&self.gateway, &key)
     }
 
+    fn prepare_tools(&self, task: &Task, is_helper: bool) -> Result<(Gateway, Tools)> {
+        Ok((self.gateway()?, make_tools(task, &self.home, is_helper)?))
+    }
+
     /// With `report`, the user gets the answer on Telegram.
     async fn agent(
         &self,
@@ -297,7 +383,7 @@ impl Setup {
         is_helper: bool,
         report: Option<Report>,
     ) -> Result<Agent> {
-        let gateway = self.gateway()?;
+        let (gateway, tools) = self.prepare_tools(task, is_helper)?;
         let mut instructions = instructions(task, &gateway, &self.home, is_helper).await;
         if report.is_some() {
             instructions += include_str!("prompts/telegram.md");
@@ -305,7 +391,7 @@ impl Setup {
         Ok(Agent {
             gateway,
             history,
-            tools: make_tools(task, &self.home, is_helper)?,
+            tools,
             instructions,
             max_context: self.max_context.clone(),
             report,

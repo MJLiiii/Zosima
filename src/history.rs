@@ -104,6 +104,17 @@ impl EventTime {
             .unwrap_or(Duration::ZERO)
             .as_secs_f64()
     }
+
+    /// True when `self` happened at or before `other` (strictly before when both
+    /// are 1-second-granularity wall-clock timestamps, so a replayed message sent
+    /// in the same second after `/stop` is not wrongly cancelled).
+    pub fn is_at_or_before(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Monotonic(a), Self::Monotonic(b)) => a <= b,
+            (Self::Wall(a), Self::Wall(b)) => a < b,
+            _ => self.unix_secs() < other.unix_secs(),
+        }
+    }
 }
 
 /// Another process already holds the advisory lock of this task.
@@ -214,9 +225,15 @@ impl History {
             let mark = db.query_one(mark, &[&schema]).await?;
             if !mark.get::<_, bool>(1) {
                 // Shorter than `deadlock_timeout`, so that a working task never fails.
-                db.batch_execute("set local lock_timeout = '500ms'").await?;
-                db.batch_execute(schema).await?;
-                db.batch_execute(mark.get(0)).await?;
+                db.batch_execute("set local lock_timeout = '500ms'")
+                    .await
+                    .context("setting schema lock_timeout")?;
+                db.batch_execute(schema)
+                    .await
+                    .context("applying history schema")?;
+                db.batch_execute(mark.get(0))
+                    .await
+                    .context("marking history schema")?;
             }
             db.batch_execute("commit").await?;
         }
@@ -241,8 +258,11 @@ impl History {
                 db.batch_execute(
                     "begin; select pg_advisory_xact_lock(0); set local lock_timeout = '500ms'",
                 )
-                .await?;
-                db.batch_execute(row.get(0)).await?;
+                .await
+                .context("locking for history grant")?;
+                db.batch_execute(row.get(0))
+                    .await
+                    .context("granting history read access")?;
                 db.batch_execute("commit").await?;
             }
         }
@@ -509,6 +529,18 @@ impl History {
                         "insert into messages (task_id, from_user, text)
                          values ($1, false, $2)",
                         &[&task.id, &clean(&text)],
+                    )
+                    .await?;
+            } else {
+                // Record terminal-printed answers on Telegram tasks as already delivered so
+                // `has_undelivered_answer` does not mistake them for a crashed Telegram run.
+                change
+                    .execute(
+                        "insert into messages (task_id, from_user, text, done)
+                         select $1, false, $2, true where exists (
+                             select 1 from messages where task_id = $1 and from_user
+                                 and due_at is null)",
+                        &[&task.id, &clean(answer)],
                     )
                     .await?;
             }
@@ -1002,6 +1034,43 @@ impl History {
             )
             .await?;
         self.stop_helpers(id).await?;
+        Ok(())
+    }
+
+    /// Cancels unread user messages on task `id` that arrived at or before `now() - ago`
+    /// (for example, a file that was still downloading when `/stop` arrived). Only sets
+    /// the task itself to `waiting` when it is an unlocked, brand-new task with no steps
+    /// and no newer unread messages, so concurrent or newer work is never disturbed.
+    pub async fn cancel_superseded_message(&self, id: i64, ago: Duration) -> Result<()> {
+        let sql = format!(
+            "with stop_time as (
+                 select now() - make_interval(secs => $2) as at
+             ),
+             cancelled as (
+                 update messages m
+                 set done = true
+                 from stop_time
+                 where m.task_id = $1
+                     and m.from_user
+                     and not m.done
+                     and m.created_at <= stop_time.at
+                 returning m.id
+             )
+             update tasks t
+             set state = 'waiting', updated_at = (select at from stop_time)
+             where t.id = $1
+                 and t.state = 'running'
+                 and not {}
+                 and exists (select 1 from cancelled)
+                 and not exists (select 1 from steps s where s.task_id = t.id)
+                 and not exists (
+                     select 1 from messages m
+                     where m.task_id = t.id and m.from_user and not m.done
+                         and m.id not in (select id from cancelled)
+                 )",
+            is_locked("t")
+        );
+        self.db.execute(&sql, &[&id, &ago.as_secs_f64()]).await?;
         Ok(())
     }
 

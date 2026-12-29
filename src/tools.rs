@@ -25,7 +25,7 @@ const MAX_KEPT_LOG: u64 = 16 * 1024 * 1024;
 /// How much of the start and end to keep when trimming an oversized finished log.
 const TRIM_LOG_KEEP: u64 = 1024 * 1024;
 /// Largest log file a running command may produce before Zosima stops it early.
-const MAX_LIVE_LOG: u64 = 512 * 1024 * 1024;
+pub const MAX_LIVE_LOG: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE: u64 = 10_000_000;
 /// For audio, video and PDF.
 const MAX_FILE: u64 = 20_000_000;
@@ -1219,6 +1219,79 @@ pub fn stop_all(task: i64) {
     }
 }
 
+/// Scans `state_dir` and its `sandbox-*` subdirectories for command logs larger
+/// than `max_bytes`. Stops any still-running systemd scope unit that owns such
+/// a log, trims the stopped log to reclaim disk space, and returns the stopped
+/// scopes with their pre-trim sizes.
+pub fn stop_oversized_logs(state_dir: &Path, max_bytes: u64) -> Vec<(String, u64)> {
+    if !has_units() {
+        return Vec::new();
+    }
+    let prefix = names();
+    let mut stopped = Vec::new();
+    for (path, unit, size) in find_oversized_logs(state_dir, max_bytes, &prefix) {
+        let scope = format!("{unit}.scope");
+        if unit_has_processes(&scope) {
+            stop_units(&scope);
+            if !unit_has_processes(&scope) {
+                let _ = trim_log(&path, MAX_KEPT_LOG, TRIM_LOG_KEEP, TRIM_LOG_KEEP);
+            }
+            stopped.push((scope, size));
+        }
+    }
+    stopped
+}
+
+/// Finds regular `.log` files in `state_dir` and its `sandbox-*` subdirectories
+/// whose stem starts with `{prefix}-` and whose size exceeds `max_bytes`.
+fn find_oversized_logs(
+    state_dir: &Path,
+    max_bytes: u64,
+    prefix: &str,
+) -> Vec<(PathBuf, String, u64)> {
+    let mut dirs = vec![state_dir.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(state_dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("sandbox-"))
+            {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    let unit_prefix = format!("{prefix}-");
+    let mut oversized = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".log") else {
+                continue;
+            };
+            if !stem.starts_with(&unit_prefix) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && meta.len() > max_bytes
+            {
+                oversized.push((entry.path(), stem.to_string(), meta.len()));
+            }
+        }
+    }
+    oversized
+}
+
 /// Whether the user's systemd is there. It is not while Nix builds this program.
 fn has_units() -> bool {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -1408,5 +1481,55 @@ mod tests {
         let meta = std::fs::metadata(&file).unwrap();
         write_atomic(&file, b"updated\n", meta.permissions()).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "updated\n");
+    }
+
+    #[test]
+    fn find_oversized_logs_scans_state_and_sandbox_dirs_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        // Top-level oversized log matching prefix -> found.
+        let big = state.join("zosima-7-100-1.log");
+        std::fs::write(&big, vec![b'x'; 200]).unwrap();
+        // Top-level small log -> ignored.
+        let small = state.join("zosima-7-100-2.log");
+        std::fs::write(&small, vec![b'x'; 50]).unwrap();
+        // Other prefix -> ignored.
+        let other = state.join("other-7-100-3.log");
+        std::fs::write(&other, vec![b'x'; 200]).unwrap();
+        // Non-.log file -> ignored.
+        let not_log = state.join("zosima-7-100-4.txt");
+        std::fs::write(&not_log, vec![b'x'; 200]).unwrap();
+        // Symlink to oversized file -> ignored.
+        let target = state.join("real.bin");
+        std::fs::write(&target, vec![b'x'; 300]).unwrap();
+        let link = state.join("zosima-7-100-5.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Oversized log inside sandbox-9 -> found.
+        let sandbox = state.join("sandbox-9");
+        std::fs::create_dir(&sandbox).unwrap();
+        let sb_big = sandbox.join("zosima-9-200-1.log");
+        std::fs::write(&sb_big, vec![b'y'; 250]).unwrap();
+        let sb_small = sandbox.join("zosima-9-200-2.log");
+        std::fs::write(&sb_small, vec![b'y'; 10]).unwrap();
+
+        // Unrelated subdir -> ignored.
+        let unrelated = state.join("received");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("zosima-9-200-3.log"), vec![b'z'; 300]).unwrap();
+
+        let mut found: Vec<(String, u64)> = find_oversized_logs(state, 100, "zosima")
+            .into_iter()
+            .map(|(_, unit, size)| (unit, size))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("zosima-7-100-1".to_string(), 200),
+                ("zosima-9-200-1".to_string(), 250),
+            ]
+        );
     }
 }

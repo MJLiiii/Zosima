@@ -3054,3 +3054,241 @@ async fn already_running_on_cli_reconnect_does_not_kill_new_owner() {
         "stale CLI run overwrote new owner's running state"
     );
 }
+
+#[tokio::test]
+async fn failing_cli_run_after_pg_disconnect_does_not_kill_new_owner() {
+    use tokio::io::AsyncWriteExt;
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let in_model = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let in_model_srv = in_model.clone();
+    let release_srv = release.clone();
+    let db_srv = db.clone();
+    tokio::spawn(async move {
+        let mut post_count = 0u32;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let (head, _) = receive(&mut socket).await;
+            if head.starts_with("GET") {
+                let names = error("200 OK", "", json!({ "data": [{"id": "gpt-test"}] }));
+                let _ = socket.write_all(names.as_bytes()).await;
+                let _ = socket.shutdown().await;
+                continue;
+            }
+            post_count += 1;
+            let response = if post_count == 1 {
+                answer("initial")
+            } else {
+                let db_kill = db_srv.clone();
+                tokio::task::spawn_blocking(move || {
+                    let status = std::process::Command::new("psql")
+                        .args([
+                            &db_kill,
+                            "-c",
+                            "select pg_terminate_backend(pid) from pg_locks \
+                             where locktype = 'advisory' and objid = 1",
+                        ])
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                })
+                .await
+                .unwrap();
+                in_model_srv.notify_one();
+                release_srv.notified().await;
+                // Fatal model error so Agent::run returns Err without calling ensure_connected.
+                error(
+                    "401 Unauthorized",
+                    "",
+                    json!({"error": {"type": "authentication_error", "message": "bad key"}}),
+                )
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let fake = Fake {
+        url,
+        requests: Default::default(),
+    };
+
+    let first = tokio::process::Command::from(place.program(&fake, &["run", "hello"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success());
+
+    let mut cont = place
+        .program(&fake, &["run", "--continue", "1", "follow up"])
+        .spawn()
+        .unwrap();
+    in_model.notified().await;
+
+    // Rival process takes ownership of task 1 and sets it running.
+    let rival = History::open(&db, "").await.unwrap();
+    let rival_task = rival.open_task(1).await.unwrap();
+    rival.set_state(&rival_task, "running").await.unwrap();
+
+    // Release the failing model response; the CLI must see AlreadyRunning on reconnect
+    // and leave the rival's running state intact.
+    release.notify_one();
+    let status = tokio::task::spawn_blocking(move || cont.wait().unwrap())
+        .await
+        .unwrap();
+    assert!(!status.success());
+    assert!(
+        rival.is_running(&rival_task).await.unwrap(),
+        "failing CLI run overwrote new owner's running state"
+    );
+}
+
+#[tokio::test]
+async fn cli_failure_notifies_telegram_when_telegram_message_involved() {
+    let place = Place::new().await;
+    let fake = serve(vec![
+        answer("first"),
+        error(
+            "401 Unauthorized",
+            "",
+            json!({"error": {"type": "authentication_error", "message": "boom"}}),
+        ),
+    ])
+    .await;
+
+    let first = tokio::process::Command::from(place.program(&fake, &["run", "start"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success());
+
+    // Queue an unread Telegram message for task 1, then run `zosima run --continue 1` which fails.
+    place
+        .sql(
+            "zosima",
+            "insert into messages (task_id, from_user, text, telegram_id, done) \
+             values (1, true, 'from telegram', 55, false)",
+        )
+        .await
+        .unwrap();
+    let second = tokio::process::Command::from(place.program(&fake, &["run", "--continue", "1"]))
+        .output()
+        .await
+        .unwrap();
+    assert!(!second.status.success());
+
+    let notices = place
+        .sql(
+            "zosima",
+            "select text from messages where task_id = 1 and not from_user and not done",
+        )
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("Task 1 stopped because of a problem"),
+        "{notices:?}"
+    );
+    assert!(notices[0].contains("boom"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn stop_during_slow_cli_startup_is_not_overwritten() {
+    use tokio::io::AsyncWriteExt;
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let in_models = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let in_models_srv = in_models.clone();
+    let release_srv = release.clone();
+    let post_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let post_seen_srv = post_seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let (head, _) = receive(&mut socket).await;
+            if head.starts_with("GET") {
+                in_models_srv.notify_one();
+                release_srv.notified().await;
+                let names = error("200 OK", "", json!({ "data": [{"id": "gpt-test"}] }));
+                let _ = socket.write_all(names.as_bytes()).await;
+            } else {
+                post_seen_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket.write_all(answer("should not run").as_bytes()).await;
+            }
+            let _ = socket.shutdown().await;
+        }
+    });
+    let fake = Fake {
+        url,
+        requests: Default::default(),
+    };
+
+    let mut child = place.program(&fake, &["run", "hello"]).spawn().unwrap();
+    in_models.notified().await;
+
+    // `/stop 1` arrives while CLI is waiting on `/v1/models`.
+    let stopper = History::open(&db, "").await.unwrap();
+    stopper.mark_stopped(1, Duration::ZERO).await.unwrap();
+    release.notify_one();
+
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    assert!(!status.success(), "CLI ignored /stop during startup");
+    assert!(
+        !post_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "CLI called the model despite /stop during startup"
+    );
+    assert_eq!(
+        place
+            .sql("zosima", "select state from tasks where id = 1")
+            .await
+            .unwrap(),
+        ["waiting"]
+    );
+}
+
+#[tokio::test]
+async fn terminal_continue_on_telegram_task_does_not_mark_answer_undelivered() {
+    let place = Place::new().await;
+    let fake = serve(vec![answer("terminal answer")]).await;
+    let (mut agent, task) = place.agent(&fake).await;
+
+    // Task 1 originated from Telegram.
+    place
+        .sql(
+            "zosima",
+            "insert into messages (task_id, from_user, text, telegram_id, done) \
+             values (1, true, 'from tg', 10, true)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.run(&task, Some("from cli"), &|_| {}).await.unwrap(),
+        "terminal answer"
+    );
+    // Must not queue an unsent Telegram message, AND must not report an undelivered answer.
+    assert!(
+        place
+            .sql(
+                "zosima",
+                "select id from messages where task_id = 1 and not from_user and not done"
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !agent.history.has_undelivered_answer(&task).await.unwrap(),
+        "terminal answer was mistaken for an undelivered Telegram answer"
+    );
+}

@@ -66,7 +66,9 @@ For everything else, Zosima gives the model information and advice, not fixed ru
 - Each task is told which other tasks are running and in which folder. If the project is already
   in use, the new task works in its own Git worktree and merges at the end. Outside Git, it waits
   for the other task. This is a rule for the model, not a lock.
-- Commands work with both `/` and the full-width `／`.
+- Commands work with both `/` and the full-width `／`. Messages forwarded from someone other than
+  you are prefixed with `[Forwarded from ...; not written by the user]` so the model does not
+  treat them as your instructions and forwarded `/commands` do not execute.
 
 ### How messages are kept
 
@@ -159,8 +161,9 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
     "unknown model".
   - The order can end with a paid key, if you put one there. (Before 2026-12-23, Zosima never
     switched to a paid key by itself.)
-- When only one model is left and its limit is reached, the task pauses. Zosima tells you, with the
-  time of the reset if the provider reports it, and continues by itself after that.
+- When only one model is left and its limit is reached, the task pauses. Zosima tells you once per
+  pause episode (with the time of the reset if the provider reports it), logs retries and model
+  switches to the service journal, and continues by itself after that.
 - **You choose with `/model` on Telegram**, for the newest task and all new ones, also while a task
   works. Reply to a message to choose for its task without changing the choice for new tasks.
   - `/model` shows what is used now, and all models.
@@ -211,8 +214,9 @@ While PostgreSQL is down, your messages stay at Telegram, and `/stop`, `/tasks`,
   provider receives them too.
 - To keep PostgreSQL and `~/.local/state/zosima/` from growing without bound, inline base64 media
   payloads are replaced with compact placeholders once a step leaves the active conversation (or
-  after a finished task has been inactive for three days), a running command is stopped early if its
-  output log exceeds 512 MB, oversized finished command logs (> 16 MB) have their middle trimmed,
+  after a finished task has been inactive for three days), a running or background command is
+  stopped early if its output log exceeds 512 MB, oversized finished command logs (> 16 MB) have
+  their middle trimmed,
   and old logs, sandbox folders and downloaded Telegram attachments are removed after 14 days.
 
 ## 8. System changes

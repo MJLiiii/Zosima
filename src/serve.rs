@@ -35,6 +35,8 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const MEDIA_MAX_AGE: Duration = Duration::from_secs(3 * 86_400);
 /// Keep old command logs, sandbox folders, and received Telegram files for this long.
 const STATE_MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
+/// How often the service checks background command logs for runaway disk growth.
+const LOG_WATCH_INTERVAL: Duration = Duration::from_secs(30);
 
 const COMMANDS: [(&str, &str); 5] = [
     ("new", "Start a new task"),
@@ -72,6 +74,11 @@ struct Service {
     shown: Mutex<VecDeque<(i64, i64)>>,
     /// `/stop NUMBER` requests received while PostgreSQL was down, applied once it returns.
     pending_stops: Mutex<BTreeMap<i64, EventTime>>,
+    /// Recent `/stop` times per task so messages still downloading when `/stop` arrived
+    /// are cancelled once saved.
+    recent_stops: Mutex<BTreeMap<i64, EventTime>>,
+    /// Latest `/stop` received when no task was running, to cancel in-flight downloads.
+    last_idle_stop: Mutex<Option<EventTime>>,
     /// Wakes `receive` when `inbox` or `pending` drains so long-polling resumes immediately.
     saved: Notify,
     /// Wakes `manage` immediately when `inbox`, `shown`, or `pending_stops` has new work.
@@ -148,6 +155,8 @@ pub async fn serve(setup: Setup) -> Result<()> {
         inbox: Mutex::default(),
         shown: Mutex::default(),
         pending_stops: Mutex::new(pending_stops),
+        recent_stops: Mutex::default(),
+        last_idle_stop: Mutex::default(),
         saved: Notify::new(),
         inbox_ready: Notify::new(),
         started_at: SystemTime::now(),
@@ -162,6 +171,7 @@ pub async fn serve(setup: Setup) -> Result<()> {
         _ = service.manage() => {}
         _ = service.send() => {}
         _ = service.maintain() => {}
+        _ = service.watch_logs() => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
@@ -633,6 +643,31 @@ impl Service {
         }
     }
 
+    fn record_recent_stop(&self, id: i64, at: EventTime) {
+        let mut stops = lock(&self.recent_stops);
+        if stops.get(&id).is_none_or(|prev| prev.is_at_or_before(&at)) {
+            stops.insert(id, at);
+        }
+        stops.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
+    }
+
+    fn record_idle_stop(&self, at: EventTime) {
+        let mut idle = lock(&self.last_idle_stop);
+        if idle.is_none_or(|prev| prev.is_at_or_before(&at)) {
+            *idle = Some(at);
+        }
+    }
+
+    fn superseded_stop(&self, id: i64, received_at: EventTime) -> Option<EventTime> {
+        let task_stop = lock(&self.recent_stops).get(&id).copied();
+        let idle_stop = *lock(&self.last_idle_stop);
+        let latest = match (task_stop, idle_stop) {
+            (Some(a), Some(b)) => Some(if a.is_at_or_before(&b) { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        latest.filter(|stop_at| received_at.is_at_or_before(stop_at))
+    }
+
     async fn stop(&self, number: &str, reply_to: Option<i64>, stop_at: EventTime) {
         let running = lock(&self.running).clone();
         let mut task = None;
@@ -665,20 +700,25 @@ impl Service {
             .or_else(|| running.iter().next_back())
             .map(|(&id, _)| id);
         let Some(id) = task.or(default) else {
+            self.record_idle_stop(stop_at);
+            let has_arriving = !lock(&self.pending).is_empty() || !lock(&self.inbox).is_empty();
             let db_ok = lock(&self.works).1
                 || matches!(
                     tokio::time::timeout(Duration::from_secs(1), self.setup.history()).await,
                     Ok(Ok(_))
                 );
-            let text = if db_ok {
-                "No task is running."
-            } else {
+            let text = if !db_ok {
                 "PostgreSQL does not answer, so I do not know which tasks are paused. \
                  Use /stop NUMBER."
+            } else if has_arriving {
+                "No task is running. Any message still arriving will be stopped."
+            } else {
+                "No task is running."
             };
             self.say(text).await;
             return;
         };
+        self.record_recent_stop(id, stop_at);
         let Some(this) = running.get(&id) else {
             // Mark the task waiting in PostgreSQL before stopping its commands, so
             // an external `zosima run` does not treat the killed command as a tool
@@ -922,6 +962,15 @@ impl Service {
                     self.tell("I do not know which task that message belongs to.".into());
                 }
                 ReceiveOutcome::Saved(task) => {
+                    if let Some(id) = task
+                        && message.models.is_none()
+                        && let Some(received_at) = message.received_at
+                        && let Some(stop_at) = self.superseded_stop(id, received_at)
+                    {
+                        history
+                            .cancel_superseded_message(id, stop_at.elapsed())
+                            .await?;
+                    }
                     if message.new && message.text.is_empty() {
                         self.tell("What is the new task?".into());
                     }
@@ -1136,16 +1185,23 @@ impl Service {
             .setup
             .agent(history, &task, false, Some(report))
             .await?;
+        if !agent.history.is_running(&task).await? {
+            bail!(Stopped);
+        }
         let (news, mut unsaid) = mpsc::unbounded_channel();
         let show = |event: Event<'_>| {
-            let start = match event {
-                Event::Retry { wait, .. } if wait >= LONG_WAIT => Some(" pauses"),
-                Event::Switch { .. } => Some(""),
-                _ => None,
-            };
+            match event {
+                Event::Retry { reason, wait } => {
+                    eprintln!("task {}: retry in {}: {reason}", task.id, duration(wait));
+                }
+                Event::Switch { reason, from, to } => {
+                    eprintln!("task {}: switching from {from} to {to}: {reason}", task.id);
+                }
+                _ => {}
+            }
             let mut progress = lock(progress);
-            progress.add(event);
-            if let (Some(start), Some(line), false) = (start, progress.lines.back(), ready.silent) {
+            let alert = progress.add(event);
+            if let (Some(start), Some(line), false) = (alert, progress.lines.back(), ready.silent) {
                 let _ = news.send(format!("Task {}{start}: {line}", task.id));
             }
         };
@@ -1158,7 +1214,10 @@ impl Service {
                 service.say_for(task_id, &text).await;
             }
         });
-        agent.run(&task, None, &show).await.map(|_| ())
+        agent
+            .run_while_running(&task, None, &show)
+            .await
+            .map(|_| ())
     }
 
     /// Saves that the task does not run, however long PostgreSQL needs. Until
@@ -1496,6 +1555,26 @@ impl Service {
         }
         Ok(())
     }
+
+    /// Periodically stops background commands whose log files exceed `MAX_LIVE_LOG`.
+    async fn watch_logs(self: &Arc<Self>) {
+        loop {
+            sleep(LOG_WATCH_INTERVAL).await;
+            let state_dir = self.setup.home.join(".local/state/zosima");
+            let stopped = tokio::task::spawn_blocking(move || {
+                tools::stop_oversized_logs(&state_dir, tools::MAX_LIVE_LOG)
+            })
+            .await
+            .unwrap_or_default();
+            for (scope, size) in stopped {
+                eprintln!(
+                    "stopped {scope}: background output log exceeded {} MB ({} MB)",
+                    tools::MAX_LIVE_LOG / (1024 * 1024),
+                    size / (1024 * 1024),
+                );
+            }
+        }
+    }
 }
 
 enum SeenUpdate {
@@ -1652,10 +1731,14 @@ struct Progress {
     steps: u32,
     note: String,
     lines: VecDeque<String>,
+    /// True once a long-wait pause alert has been sent, until work resumes or switches models.
+    paused: bool,
 }
 
 impl Progress {
-    fn add(&mut self, event: Event<'_>) {
+    /// Records an event and returns the alert prefix (`" pauses"` or `""`)
+    /// when the user should be notified immediately on Telegram.
+    fn add(&mut self, event: Event<'_>) -> Option<&'static str> {
         let short = |text: &str, length: usize| {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             match text.char_indices().nth(length) {
@@ -1663,9 +1746,14 @@ impl Progress {
                 None => text,
             }
         };
+        let mut alert = None;
         match event {
-            Event::Note(text) => self.note = short(text, 500),
+            Event::Note(text) => {
+                self.paused = false;
+                self.note = short(text, 500);
+            }
             Event::ToolStart { name, detail } => {
+                self.paused = false;
                 self.steps += 1;
                 self.lines
                     .push_back(format!("{name}: {}", short(detail, 100)));
@@ -1676,19 +1764,30 @@ impl Progress {
                     *line += " (failed)";
                 }
             }
-            Event::Retry { reason, wait } => self.lines.push_back(format!(
-                "{}; trying again in {}",
-                short(reason, 200),
-                duration(wait)
-            )),
-            Event::Switch { reason, from, to } => self.lines.push_back(format!(
-                "{from} does not work: {}. {to} goes on.",
-                short(reason, 200)
-            )),
+            Event::Retry { reason, wait } => {
+                self.lines.push_back(format!(
+                    "{}; trying again in {}",
+                    short(reason, 200),
+                    duration(wait)
+                ));
+                if wait >= LONG_WAIT && !self.paused {
+                    self.paused = true;
+                    alert = Some(" pauses");
+                }
+            }
+            Event::Switch { reason, from, to } => {
+                self.paused = false;
+                self.lines.push_back(format!(
+                    "{from} does not work: {}. {to} goes on.",
+                    short(reason, 200)
+                ));
+                alert = Some("");
+            }
         }
         while self.lines.len() > 4 {
             self.lines.pop_front();
         }
+        alert
     }
 
     /// Nothing, while there is nothing to show yet.
@@ -1950,5 +2049,65 @@ mod tests {
         assert!(link.symlink_metadata().is_ok());
         assert!(active_sandbox.exists());
         assert!(fresh_file.exists());
+    }
+
+    #[test]
+    fn progress_pause_alert_fires_once_per_pause_episode() {
+        let mut p = Progress::default();
+        // Short retries never send a Telegram pause alert.
+        assert_eq!(
+            p.add(Event::Retry {
+                reason: "timeout",
+                wait: Duration::from_secs(30),
+            }),
+            None
+        );
+        // First long retry triggers the pause alert.
+        assert_eq!(
+            p.add(Event::Retry {
+                reason: "usage limit",
+                wait: Duration::from_secs(900),
+            }),
+            Some(" pauses")
+        );
+        // Repeated long retries during the same pause stay quiet.
+        assert_eq!(
+            p.add(Event::Retry {
+                reason: "usage limit",
+                wait: Duration::from_secs(900),
+            }),
+            None
+        );
+        // Resuming work (ToolStart) clears the pause flag.
+        assert_eq!(
+            p.add(Event::ToolStart {
+                name: "shell",
+                detail: "echo ok",
+            }),
+            None
+        );
+        assert_eq!(
+            p.add(Event::Retry {
+                reason: "usage limit again",
+                wait: Duration::from_secs(900),
+            }),
+            Some(" pauses")
+        );
+        // Switching models alerts and also clears the pause flag for the next model.
+        assert_eq!(
+            p.add(Event::Switch {
+                reason: "limit",
+                from: "m1",
+                to: "m2",
+            }),
+            Some("")
+        );
+        assert_eq!(
+            p.add(Event::Retry {
+                reason: "m2 limit",
+                wait: Duration::from_secs(600),
+            }),
+            Some(" pauses")
+        );
     }
 }
