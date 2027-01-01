@@ -107,6 +107,7 @@ per use. Google AI Pro includes $10 of API credit a month, which you must claim 
 
 | Topic | Choice | Why |
 | --- | --- | --- |
+| Chat platforms | Plugins in `src/platforms/`, compiled in, all equal | A new platform changes nothing else. See [platforms.md](platforms.md). |
 | Telegram | A few direct HTTP calls | We need about six methods, so a bot framework is not worth it. |
 | Task storage | PostgreSQL | It already runs on the server and is in the nightly backup, and the model can search old messages with SQL. The cost: Zosima depends on it, so a broken PostgreSQL must count as an unhealthy system. |
 | Memory and skills | Markdown files in Git, only on `ms02` | You can read, edit and undo them. Nothing personal goes to GitHub. |

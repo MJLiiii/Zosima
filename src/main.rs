@@ -1,8 +1,8 @@
 //! The command line of Zosima.
 
+mod platforms;
 mod serve;
 mod switch;
-mod telegram;
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -28,10 +28,10 @@ Usage:
   zosima run [--model NAMES] [--sandbox] TASK  Do a task and print the answer; - reads from stdin
   zosima run --continue ID [MESSAGE]           Continue a task; - reads MESSAGE from stdin
   zosima tasks                                 Show running and recent tasks, wake-ups and tokens
-  zosima send [--file PATH] [TEXT]             Send the user a message on Telegram; - reads from stdin
+  zosima send [--file PATH] [TEXT]             Send the user a message; - reads from stdin
   zosima wake TIME TEXT                        Start a task later; - reads TEXT from stdin
   zosima wake [--cancel ID]                    Show or cancel what is planned
-  zosima serve                                 The service: Telegram and its tasks
+  zosima serve                                 The service: the chats and their tasks
   zosima switch SYSTEM                         Try a built NixOS system
   zosima switch --keep | --back                Then keep it, or go back
   zosima switch --previous                     Go to the system before this one
@@ -49,9 +49,12 @@ Settings, as environment variables:
                     start with that prefix get their own limit
   ZOSIMA_GATEWAY    Default: http://127.0.0.1:8317/v1
   ZOSIMA_DATABASE   Default: host=/run/postgresql user=zosima dbname=zosima
+";
 
-In ~/.config/zosima/ are the files gateway-key, telegram-token (from @BotFather)
-and telegram-user (the number of the only account that may use the bot).";
+/// The platforms add their own part.
+fn help() -> String {
+    format!("{HELP}  {}", platforms::help())
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -69,10 +72,10 @@ async fn main() -> Result<()> {
         Some("guard") => switch::guard(Setup::read()?, args).await,
         Some("tool") => tool(args).await,
         Some("help" | "--help" | "-h") => {
-            println!("{HELP}");
+            println!("{}", help());
             Ok(())
         }
-        _ => bail!("{HELP}"),
+        _ => bail!("{}", help()),
     }
 }
 
@@ -90,7 +93,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 break;
             }
             "--help" | "-h" => {
-                println!("{HELP}");
+                println!("{}", help());
                 return Ok(());
             }
             "--sandbox" => sandbox = true,
@@ -106,7 +109,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
                     .with_context(|| format!("{option} needs a value"))?;
                 old_task = Some(value.parse().context("the task ID is a number")?);
             }
-            other => bail!("unknown option {other}\n\n{HELP}"),
+            other => bail!("unknown option {other}\n\n{}", help()),
         }
     }
     let rest: Vec<String> = args.collect();
@@ -124,7 +127,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
     let message = Some(message.trim()).filter(|m| !m.is_empty());
     if from_stdin && message.is_none() {
-        bail!("standard input is empty\n\n{HELP}");
+        bail!("standard input is empty\n\n{}", help());
     }
 
     if old_task.is_some() && sandbox {
@@ -191,7 +194,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 .new_task(&title, &folder, &model, caller_parent, sandbox)
                 .await?
         }
-        (None, None) => bail!("what is the task?\n\n{HELP}"),
+        (None, None) => bail!("what is the task?\n\n{}", help()),
     };
 
     let is_helper = task.parent.is_some();
@@ -338,7 +341,7 @@ async fn run(args: impl Iterator<Item = String>) -> Result<()> {
             }
             if !lost
                 && !is_stopped
-                && (agent.history.took_telegram()
+                && (agent.history.took_message()
                     || agent
                         .history
                         .has_unread_messages(&task)
@@ -420,19 +423,21 @@ impl Setup {
         Ok((self.gateway()?, make_tools(task, &self.home, is_helper)?))
     }
 
-    /// With `report`, the user gets the answer on Telegram.
+    /// With `report`, the user gets the answer in a chat. Its text tells the model
+    /// how to write there.
     async fn agent(
         &self,
         history: History,
         task: &Task,
         is_helper: bool,
-        report: Option<Report>,
+        report: Option<(Report, &str)>,
     ) -> Result<Agent> {
         let (gateway, tools) = self.prepare_tools(task, is_helper)?;
         let mut instructions =
             instructions(task, &history, &gateway, &self.home, is_helper).await?;
-        if report.is_some() {
-            instructions += include_str!("prompts/telegram.md");
+        if let Some((_, advice)) = &report {
+            instructions += include_str!("prompts/chat.md");
+            instructions += advice;
         }
         Ok(Agent {
             gateway,
@@ -440,7 +445,7 @@ impl Setup {
             tools,
             instructions,
             max_context: self.max_context.clone(),
-            report,
+            report: report.map(|(report, _)| report),
         })
     }
 }
@@ -454,10 +459,10 @@ async fn tasks(mut args: impl Iterator<Item = String>) -> Result<()> {
             Ok(())
         }
         Some("--help" | "-h") => {
-            println!("{HELP}");
+            println!("{}", help());
             Ok(())
         }
-        Some(other) => bail!("unknown option {other}\n\n{HELP}"),
+        Some(other) => bail!("unknown option {other}\n\n{}", help()),
     }
 }
 
@@ -473,7 +478,7 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
                 break;
             }
             "--help" | "-h" => {
-                println!("{HELP}");
+                println!("{}", help());
                 return Ok(());
             }
             "--file" => {
@@ -488,7 +493,7 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
                 }
                 file = Some(path.display().to_string());
             }
-            other => bail!("unknown option {other}\n\n{HELP}"),
+            other => bail!("unknown option {other}\n\n{}", help()),
         }
     }
     let rest: Vec<String> = args.collect();
@@ -504,7 +509,7 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
         rest.join(" ")
     };
     if text.trim().is_empty() && file.is_none() {
-        bail!("what is the message?\n\n{HELP}");
+        bail!("what is the message?\n\n{}", help());
     }
     let task = match std::env::var(PARENT) {
         Err(_) => None,
@@ -544,7 +549,7 @@ async fn send(args: impl Iterator<Item = String>) -> Result<()> {
 async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
     let first = args.next();
     if matches!(first.as_deref(), Some("--help" | "-h")) {
-        println!("{HELP}");
+        println!("{}", help());
         return Ok(());
     }
     let task = match std::env::var(PARENT) {
@@ -574,7 +579,7 @@ async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             println!("canceled");
         }
-        Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}\n\n{HELP}"),
+        Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}\n\n{}", help()),
         Some(time) => {
             let text = match rest.as_slice() {
                 [first, tail @ ..] if first == "--" => tail.join(" "),
@@ -586,7 +591,7 @@ async fn wake(mut args: impl Iterator<Item = String>) -> Result<()> {
             };
             let text = text.trim();
             if text.is_empty() {
-                bail!("what is the task?\n\n{HELP}");
+                bail!("what is the task?\n\n{}", help());
             }
             let history = Setup::open_history().await?;
             let wake = history.plan(time, text, task).await?;

@@ -105,6 +105,7 @@ impl Place {
             // Zosima runs these tests too, and has settings of its own.
             .env_remove("ZOSIMA_MODEL")
             .env_remove("ZOSIMA_CONTEXT")
+            .env_remove("ZOSIMA_PLATFORMS")
             .env_remove("ZOSIMA_PARENT")
             // Otherwise a test at 09:00 has one more task.
             .env("ZOSIMA_DAILY", "no")

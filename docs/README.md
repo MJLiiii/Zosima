@@ -28,3 +28,4 @@ databases, or messages already sent. Most of the risks come from that gap.
 6. [backup.md](backup.md): nightly backup on `ms02`, needed first
 7. [detailed-design.md](detailed-design.md): how Zosima behaves, topic by topic
 8. [plan.md](plan.md): build order, and how we know each step works
+9. [platforms.md](platforms.md): chat platforms as plugins, and the plan for Discord

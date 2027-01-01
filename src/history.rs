@@ -5,7 +5,7 @@ use crate::gateway::{self, Usage, item_text};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, GenericClient, NoTls};
 
 /// How many helpers of one task may run at once.
 const MAX_HELPERS: i32 = 3;
@@ -16,7 +16,7 @@ pub struct History {
     db: Client,
     address: String,
     helper_place: Option<(i32, i32)>,
-    took_telegram: bool,
+    took_message: bool,
 }
 
 pub struct Task {
@@ -44,7 +44,7 @@ impl Item {
     }
 }
 
-/// How the user gets the answer of a task on Telegram.
+/// How the user gets the answer of a task in the chat.
 pub struct Report {
     /// Comes before the answer. Can be empty.
     pub start: String,
@@ -71,9 +71,9 @@ impl EventTime {
         }
     }
 
-    /// Uses Telegram's message timestamp for messages created before `started_at`
+    /// Uses the date of the message, in seconds since 1970, for messages created before `started_at`
     /// (replayed on startup), and monotonic `Instant::now()` for live messages.
-    pub fn from_telegram_date(date: Option<i64>, started_at: SystemTime) -> Self {
+    pub fn from_date(date: Option<i64>, started_at: SystemTime) -> Self {
         if let Some(secs) = date
             && secs > 0
             && let Some(wall) = UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
@@ -129,13 +129,34 @@ impl std::fmt::Display for AlreadyRunning {
 
 impl std::error::Error for AlreadyRunning {}
 
-/// A message from the user on Telegram.
+/// What the user wrote a message to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The newest task on this platform.
+    Newest,
+    New,
+    /// The task of the message with this number.
+    Reply(String),
+    /// The task of the place where the message is.
+    Place,
+}
+
+impl Target {
+    /// Whether the user chose one existing task.
+    pub fn is_one_task(&self) -> bool {
+        matches!(self, Self::Reply(_) | Self::Place)
+    }
+}
+
+/// A message from the user in a chat.
 #[derive(Clone)]
 pub struct Received {
-    pub telegram_id: i64,
-    pub reply_to: Option<i64>,
-    /// Starts a new task.
-    pub new: bool,
+    pub platform: String,
+    /// Its number there.
+    pub id: String,
+    /// Where it was written.
+    pub place: String,
+    pub target: Target,
     /// Chooses these models. Then the text is "/model NAMES" or "/model auto".
     pub models: Option<String>,
     pub text: String,
@@ -144,10 +165,10 @@ pub struct Received {
     pub received_at: Option<EventTime>,
 }
 
-/// The result of saving a message from Telegram.
+/// The result of saving a message from the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiveOutcome {
-    /// Already saved earlier (Telegram redelivered the update).
+    /// Already saved earlier (the platform delivered it again).
     Duplicate,
     /// A reply-scoped command (such as `/model`) replied to an unknown message.
     UnknownReply,
@@ -163,6 +184,18 @@ pub struct Ready {
     pub old: bool,
     /// Zosima started it with a wake-up, and the user has not written in it.
     pub silent: bool,
+    /// Where it is. Missing when Zosima started it, and it has not run yet.
+    pub platform: Option<String>,
+}
+
+/// Where a task writes to the user.
+pub struct TaskPlace {
+    pub platform: String,
+    /// Missing until it is made.
+    pub place: Option<String>,
+    pub title: String,
+    /// The number of the message that started the task, if it came from there.
+    pub message: Option<String>,
 }
 
 /// What `/stop NUMBER` found in PostgreSQL when the task was not running in the service.
@@ -337,15 +370,15 @@ impl History {
             db,
             address: address.to_string(),
             helper_place: None,
-            took_telegram: false,
+            took_message: false,
         };
         history.use_time_zone().await;
         Ok(history)
     }
 
-    /// True when this run consumed at least one unread message sent from Telegram.
-    pub fn took_telegram(&self) -> bool {
-        self.took_telegram
+    /// True when this run consumed at least one unread message from a chat.
+    pub fn took_message(&self) -> bool {
+        self.took_message
     }
 
     /// True when the underlying PostgreSQL connection has closed (for example,
@@ -555,12 +588,16 @@ impl History {
         }
     }
 
-    /// The user's choice for new tasks, if there is one, and the newest task with
-    /// its models.
-    pub async fn chosen_models(&self) -> Result<(Option<String>, Option<(i64, String)>)> {
+    /// The user's choice for new tasks, if there is one, and the task that a message
+    /// to `target` would reach, with its models.
+    pub async fn chosen_models(
+        &self,
+        platform: &str,
+        place: &str,
+        target: &Target,
+    ) -> Result<(Option<String>, Option<(i64, String)>)> {
         let chosen = self.db.query_opt(CHOSEN_MODELS, &[]).await?;
-        let task: Option<i64> = self.db.query_one(CURRENT_TASK, &[]).await?.get(0);
-        let task = match task {
+        let task = match find_task(&self.db, platform, place, target).await? {
             Some(id) => Some((id, self.models_of(id).await?)),
             None => None,
         };
@@ -635,7 +672,7 @@ impl History {
                         &[&task.id, &clean(&text)],
                     )
                     .await?;
-            } else if self.took_telegram {
+            } else if self.took_message {
                 let text = format!("{answer}\n\n[task {} · {}]", task.id, first(&models));
                 change
                     .execute(
@@ -645,8 +682,8 @@ impl History {
                     )
                     .await?;
             } else {
-                // Record terminal-printed answers on Telegram tasks as already delivered so
-                // `has_undelivered_answer` does not mistake them for a crashed Telegram run.
+                // Record terminal-printed answers of tasks from a chat as already delivered so
+                // `has_undelivered_answer` does not mistake them for a crashed run.
                 change
                     .execute(
                         "insert into messages (task_id, from_user, text, done, is_answer)
@@ -660,7 +697,7 @@ impl History {
         }
         change.commit().await?;
         if finished {
-            self.took_telegram = false;
+            self.took_message = false;
         }
         Ok(finished)
     }
@@ -680,7 +717,7 @@ impl History {
         Ok(row.get(0))
     }
 
-    /// True when the latest assistant message step was never delivered to Telegram
+    /// True when the latest assistant message step was never delivered to the user
     /// (for example, a crash between `add` and `finish`), and the task already had
     /// a user message before that step (not a silent wake-up).
     pub async fn has_undelivered_answer(&self, task: &Task) -> Result<bool> {
@@ -717,7 +754,7 @@ impl History {
         let change = self.db.transaction().await?;
         let new = change
             .query(
-                "select id, text, due_at is not null, telegram_id is not null from messages
+                "select id, text, due_at is not null, platform_id is not null from messages
                  where task_id = $1 and from_user and not done order by id for update",
                 &[&task.id],
             )
@@ -725,7 +762,7 @@ impl History {
         if new.is_empty() {
             return Ok(Vec::new());
         }
-        let saw_telegram = new.iter().any(|row| row.get::<_, bool>(3));
+        let saw_message = new.iter().any(|row| row.get::<_, bool>(3));
         let others_sql = format!(
             "select t.id, t.title, t.folder from tasks t
              where t.state = 'running' and t.parent is null and t.id <> $1
@@ -775,8 +812,8 @@ impl History {
             items.push(item);
         }
         change.commit().await?;
-        if saw_telegram {
-            self.took_telegram = true;
+        if saw_message {
+            self.took_message = true;
         }
         Ok(items)
     }
@@ -806,23 +843,23 @@ impl History {
         superseded_tasks: &[i64],
     ) -> Result<(ReceiveOutcome, bool)> {
         let text = clean(message.text.trim());
-        let only_new = message.new && text.is_empty();
+        let only_new = message.target == Target::New && text.is_empty();
         let change = self.db.transaction().await?;
         // Compute elapsed age right as the transaction starts so
         // `now() - make_interval(secs => secs)` matches PostgreSQL's transaction timestamp.
         let secs = message
             .received_at
             .map_or(0.0, |at| at.elapsed().as_secs_f64());
-        // Telegram sends a message again when we stopped before we confirmed it.
-        // The number alone is not enough: another bot starts again at 1.
+        // A platform gives a message again when we stopped before we saved it.
+        // The number alone is not enough: another bot can start again at 1.
         let dedup_text = if only_new { "/new" } else { text.as_str() };
         let known = change
             .query_opt(
-                "select 1 from messages where telegram_id = $1 and from_user
+                "select 1 from messages where platform = $3 and platform_id = $1 and from_user
                      and (text = $2 or (starts_with(text, 'reply:') and strpos(text, ' ') > 0
                          and substr(text, strpos(text, ' ') + 1) = $2))
                      and created_at > now() - interval '2 days' limit 1",
-                &[&message.telegram_id, &dedup_text],
+                &[&message.id, &dedup_text, &message.platform],
             )
             .await?;
         if known.is_some() {
@@ -831,28 +868,21 @@ impl History {
         if only_new {
             change
                 .execute(
-                    "insert into messages (from_user, text, telegram_id, done, created_at)
-                     values (true, '/new', $1, true, now() - make_interval(secs => $2))",
-                    &[&message.telegram_id, &secs],
+                    "insert into messages (from_user, text, platform, platform_id, done, created_at)
+                     values (true, '/new', $1, $2, true, now() - make_interval(secs => $3))",
+                    &[&message.platform, &message.id, &secs],
                 )
                 .await?;
             change.commit().await?;
             return Ok((ReceiveOutcome::Saved(None), false));
         }
-        let mut task: Option<i64> = None;
-        if !message.new {
-            if let Some(id) = message.reply_to {
-                task = change
-                    .query_opt(TASK_OF_MESSAGE, &[&id])
-                    .await?
-                    .map(|row| row.get(0));
-            }
-            if task.is_none() && !(message.models.is_some() && message.reply_to.is_some()) {
-                task = change.query_one(CURRENT_TASK, &[]).await?.get(0);
-            }
+        let (platform, target) = (&message.platform, &message.target);
+        let mut task = find_task(&change, platform, &message.place, target).await?;
+        if task.is_none() && matches!(target, Target::Reply(_)) && message.models.is_none() {
+            task = find_task(&change, platform, &message.place, &Target::Newest).await?;
         }
         if let Some(models) = &message.models {
-            let reply_scoped = message.reply_to.is_some();
+            let reply_scoped = target.is_one_task();
             if reply_scoped && task.is_none() {
                 return Ok((ReceiveOutcome::UnknownReply, false));
             }
@@ -863,10 +893,11 @@ impl History {
                 Some(id) if reply_scoped => format!("reply:{id} {text}"),
                 _ => text,
             };
-            let sql = "insert into messages (from_user, text, telegram_id, done, created_at)
-                       values (true, $1, $2, true, now() - make_interval(secs => $3))";
+            let sql =
+                "insert into messages (from_user, text, platform, platform_id, done, created_at)
+                       values (true, $1, $2, $3, true, now() - make_interval(secs => $4))";
             change
-                .execute(sql, &[&stored, &message.telegram_id, &secs])
+                .execute(sql, &[&stored, platform, &message.id, &secs])
                 .await?;
             change.commit().await?;
             return Ok((ReceiveOutcome::Saved(task), false));
@@ -879,12 +910,15 @@ impl History {
                 let chosen: Option<String> = chosen.and_then(|row| row.get(0));
                 let models = chosen.as_deref().unwrap_or(models);
                 let state = if superseded_all { "waiting" } else { "running" };
+                // For other targets, the platform makes the place later.
+                let place = (*target == Target::Place).then_some(&message.place);
                 let id = change
                     .query_one(
-                        "insert into tasks (title, folder, model, state, created_at, updated_at)
-                         values ($1, $2, $3, $4, now() - make_interval(secs => $5),
+                        "insert into tasks (title, folder, model, state, platform, place,
+                             created_at, updated_at)
+                         values ($1, $2, $3, $4, $6, $7, now() - make_interval(secs => $5),
                              now() - make_interval(secs => $5)) returning id",
-                        &[&title, &folder, &models, &state, &secs],
+                        &[&title, &folder, &models, &state, &secs, platform, &place],
                     )
                     .await?
                     .get(0);
@@ -893,29 +927,70 @@ impl History {
         };
         change
             .execute(
-                "insert into messages (task_id, from_user, text, telegram_id, done, created_at)
-                 values ($1, true, $2, $3, $4, now() - make_interval(secs => $5))",
-                &[&task, &text, &message.telegram_id, &superseded, &secs],
+                "insert into messages
+                     (task_id, from_user, text, platform, platform_id, done, created_at)
+                 values ($1, true, $2, $3, $4, $5, now() - make_interval(secs => $6))",
+                &[&task, &text, platform, &message.id, &superseded, &secs],
             )
             .await?;
         change.commit().await?;
         Ok((ReceiveOutcome::Saved(Some(task)), superseded))
     }
 
-    /// The task that a message on Telegram belongs to.
-    pub async fn task_of_message(&self, telegram_id: i64) -> Result<Option<i64>> {
-        let row = self.db.query_opt(TASK_OF_MESSAGE, &[&telegram_id]).await?;
-        Ok(row.map(|row| row.get(0)))
+    /// The task that a message to `target` would reach, if there is one.
+    pub async fn find_task(
+        &self,
+        platform: &str,
+        place: &str,
+        target: &Target,
+    ) -> Result<Option<i64>> {
+        find_task(&self.db, platform, place, target).await
     }
 
-    /// Tasks from Telegram with work to do, that no program is working on: they
+    /// Where a task writes to the user. Without a platform, or when that one is off,
+    /// it is the one of `enabled` where the user wrote last.
+    pub async fn task_place(&self, id: i64, enabled: &[&str]) -> Result<TaskPlace> {
+        let sql = format!(
+            "update tasks set platform = {LAST_PLATFORM}, place = null
+             where id = $2 and (platform is null or platform <> all($1))"
+        );
+        self.db.execute(&sql, &[&enabled, &id]).await?;
+        let row = self
+            .db
+            .query_opt(
+                "select platform, place, title, (
+                     select platform_id from messages m
+                     where m.task_id = t.id and m.from_user and m.platform = t.platform
+                         and m.platform_id is not null
+                     order by m.id limit 1)
+                 from tasks t where id = $1",
+                &[&id],
+            )
+            .await?
+            .with_context(|| format!("there is no task {id}"))?;
+        Ok(TaskPlace {
+            platform: row.get(0),
+            place: row.get(1),
+            title: row.get(2),
+            message: row.get(3),
+        })
+    }
+
+    pub async fn set_place(&self, id: i64, place: &str) -> Result<()> {
+        let sql = "update tasks set place = $2 where id = $1";
+        self.db.execute(sql, &[&id, &place]).await?;
+        Ok(())
+    }
+
+    /// Tasks from a chat with work to do, that no program is working on: they
     /// were interrupted, or have a new message. A message from before a task
     /// was stopped does not start it again.
     pub async fn ready_tasks(&self) -> Result<Vec<Ready>> {
         let sql = format!(
             "select t.id, t.title, t.updated_at < now() - interval '6 hours', not exists (
                  select 1 from messages m
-                 where m.task_id = t.id and m.from_user and m.due_at is null) as silent
+                 where m.task_id = t.id and m.from_user and m.due_at is null) as silent,
+                 t.platform
              from tasks t
              where t.parent is null
                  and exists (select 1 from messages m where m.task_id = t.id and m.from_user)
@@ -935,6 +1010,7 @@ impl History {
                 title: row.get(1),
                 old: row.get(2),
                 silent: row.get(3),
+                platform: row.get(4),
             })
             .collect())
     }
@@ -1310,7 +1386,7 @@ impl History {
         Ok(row.get(0))
     }
 
-    /// Queues a recovered assistant answer for Telegram and marks it `is_answer = true`
+    /// Queues a recovered assistant answer for the user and marks it `is_answer = true`
     /// so `has_undelivered_answer` treats it as delivered.
     pub async fn send_answer(&self, task: i64, text: &str) -> Result<i64> {
         let row = self
@@ -1331,7 +1407,7 @@ impl History {
         let row = self
             .db
             .query_one(
-                "select done, telegram_id, error from messages where id = $1",
+                "select done, platform_id, error from messages where id = $1",
                 &[&id],
             )
             .await?;
@@ -1339,9 +1415,9 @@ impl History {
         if !done {
             return Ok(Delivery::Pending);
         }
-        let telegram_id: Option<i64> = row.get(1);
+        let number: Option<String> = row.get(1);
         let error: Option<String> = row.get(2);
-        match (telegram_id, error) {
+        match (number, error) {
             (Some(_), None) => Ok(Delivery::Sent),
             (Some(_), Some(err)) => Ok(Delivery::TextOnly(err)),
             (None, Some(err)) => bail!("not sent: {err}"),
@@ -1349,13 +1425,29 @@ impl History {
         }
     }
 
-    pub async fn unsent(&self) -> Result<Vec<Unsent>> {
+    /// The messages that `platform` must send. Each one goes where its task is, and
+    /// those of no task to the one of `enabled` where the user wrote last.
+    pub async fn unsent(&self, platform: &str, enabled: &[&str]) -> Result<Vec<Unsent>> {
+        let of_task = format!(
+            "update tasks set platform = {LAST_PLATFORM}, place = null
+             where (platform is null or platform <> all($1)) and id in (
+                 select task_id from messages where not from_user and not done)"
+        );
+        let of_message = format!(
+            "update messages m
+             set platform = coalesce(
+                 (select t.platform from tasks t where t.id = m.task_id), {LAST_PLATFORM})
+             where not from_user and not done and (platform is null or platform <> all($1))"
+        );
+        for sql in [of_task, of_message] {
+            self.db.execute(&sql, &[&enabled]).await?;
+        }
         let rows = self
             .db
             .query(
                 "select id, task_id, text, file from messages
-                 where not from_user and not done order by id limit 20",
-                &[],
+                 where not from_user and not done and platform = $1 order by id limit 20",
+                &[&platform],
             )
             .await?;
         Ok(rows
@@ -1370,7 +1462,7 @@ impl History {
     }
 
     /// Marks the file part of an unsent message as already delivered so retries only send its text.
-    pub async fn file_sent(&mut self, id: i64, task: Option<i64>, telegram_id: i64) -> Result<()> {
+    pub async fn file_sent(&mut self, id: i64, task: Option<i64>, number: &str) -> Result<()> {
         let change = self.db.transaction().await?;
         change
             .execute("update messages set file = null where id = $1", &[&id])
@@ -1378,9 +1470,9 @@ impl History {
         if let Some(task) = task {
             change
                 .execute(
-                    "insert into messages (task_id, from_user, text, telegram_id, done)
-                     values ($1, false, '', $2, true)",
-                    &[&task, &telegram_id],
+                    "insert into messages (task_id, from_user, text, platform, platform_id, done)
+                     select $1, false, '', platform, $2, true from messages where id = $3",
+                    &[&task, &number, &id],
                 )
                 .await?;
         }
@@ -1400,41 +1492,46 @@ impl History {
         Ok(())
     }
 
-    pub async fn sent(&self, id: i64, result: Result<i64, String>) -> Result<()> {
-        let (telegram_id, error) = match result {
-            Ok(telegram_id) => (Some(telegram_id), None),
+    pub async fn sent(&self, id: i64, result: Result<String, String>) -> Result<()> {
+        let (number, error) = match result {
+            Ok(number) => (Some(number), None),
             Err(error) => (None, Some(error)),
         };
         self.db
             .execute(
-                "update messages set done = true, telegram_id = $2, error = coalesce($3, error)
+                "update messages set done = true, platform_id = $2, error = coalesce($3, error)
                  where id = $1",
-                &[&id, &telegram_id, &error],
+                &[&id, &number, &error],
             )
             .await?;
         Ok(())
     }
 
-    /// Marks an outgoing message as sent with its final Telegram message ID and
-    /// records any earlier split-chunk IDs for reply routing in one transaction.
-    pub async fn sent_many(&mut self, id: i64, task: Option<i64>, numbers: &[i64]) -> Result<()> {
+    /// Marks an outgoing message as sent with its final message number and
+    /// records any earlier split-chunk numbers for reply routing in one transaction.
+    pub async fn sent_many(
+        &mut self,
+        id: i64,
+        task: Option<i64>,
+        numbers: &[String],
+    ) -> Result<()> {
         let (last, others) = numbers.split_last().context("nothing was sent")?;
         let change = self.db.transaction().await?;
         if let Some(task) = task {
             for number in others {
                 change
                     .execute(
-                        "insert into messages (task_id, from_user, text, telegram_id, done)
-                         select $1, false, '', $2, true
-                         where exists (select 1 from tasks where id = $1)",
-                        &[&task, number],
+                        "insert into messages (task_id, from_user, text, platform, platform_id, done)
+                         select $1, false, '', platform, $2, true from messages
+                         where id = $3 and exists (select 1 from tasks where id = $1)",
+                        &[&task, number, &id],
                     )
                     .await?;
             }
         }
         change
             .execute(
-                "update messages set done = true, telegram_id = $2 where id = $1",
+                "update messages set done = true, platform_id = $2 where id = $1",
                 &[&id, last],
             )
             .await?;
@@ -1443,13 +1540,13 @@ impl History {
     }
 
     /// Remembers a message that was sent directly, so that the user can reply to it.
-    pub async fn add_sent(&self, task: i64, telegram_id: i64) -> Result<()> {
+    pub async fn add_sent(&self, task: i64, platform: &str, number: &str) -> Result<()> {
         self.db
             .execute(
-                "insert into messages (task_id, from_user, text, telegram_id, done)
-                 select $1, false, '', $2, true
+                "insert into messages (task_id, from_user, text, platform, platform_id, done)
+                 select $1, false, '', $2, $3, true
                  where exists (select 1 from tasks where id = $1)",
-                &[&task, &telegram_id],
+                &[&task, &platform, &number],
             )
             .await?;
         Ok(())
@@ -2069,7 +2166,33 @@ fn is_locked(alias: &str) -> String {
     )
 }
 
-/// The newest task of the user, unless "/new" came after it.
+/// The task that a message to `target` would reach, if there is one.
+async fn find_task(
+    db: &impl GenericClient,
+    platform: &str,
+    place: &str,
+    target: &Target,
+) -> Result<Option<i64>> {
+    let row = match target {
+        Target::New => None,
+        Target::Newest => db.query_opt(CURRENT_TASK, &[&platform]).await?,
+        Target::Reply(id) => db.query_opt(TASK_OF_MESSAGE, &[&platform, id]).await?,
+        Target::Place => {
+            let sql = "select id from tasks where platform = $1 and place = $2
+                       order by id desc limit 1";
+            db.query_opt(sql, &[&platform, &place]).await?
+        }
+    };
+    Ok(row.and_then(|row| row.get(0)))
+}
+
+/// SQL: the platform where the user wrote last. All are equal, so when the user has
+/// written on none of them yet, any will do.
+const LAST_PLATFORM: &str = "coalesce((
+    select platform from messages where from_user and platform = any($1)
+    order by id desc limit 1), ($1::text[])[1])";
+
+/// The newest task of the user on a platform, unless "/new" came after it.
 /// Not one that Zosima started, unless the user has replied in it.
 /// Ordered by the monotonic message ID of each task's first user message so
 /// silent wake-ups replied to after `/new` become current and clock steps
@@ -2078,12 +2201,13 @@ const CURRENT_TASK: &str = "select (
     select u.task_id from (
         select task_id, min(id) as first_msg
         from messages
-        where from_user and due_at is null and task_id is not null
+        where from_user and due_at is null and task_id is not null and platform = $1
         group by task_id
     ) u
     where u.first_msg > coalesce((
         select max(id) from messages
         where from_user and task_id is null and due_at is null and text = '/new'
+            and platform = $1
     ), 0)
     order by u.first_msg desc, u.task_id desc
     limit 1
@@ -2105,7 +2229,7 @@ fn wake(row: &tokio_postgres::Row) -> Wake {
 }
 
 const TASK_OF_MESSAGE: &str = "select task_id from messages
-    where telegram_id = $1 and task_id is not null order by id desc limit 1";
+    where platform = $1 and platform_id = $2 and task_id is not null order by id desc limit 1";
 
 /// SQL predicate: `s.item` contains an inline `input_image` or `input_file` payload.
 const HAS_MEDIA: &str = "(
@@ -2270,25 +2394,25 @@ mod tests {
     }
 
     #[test]
-    fn event_time_uses_telegram_date_only_for_pre_startup_messages() {
+    fn event_time_uses_the_date_only_for_pre_startup_messages() {
         let started = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
         // Earlier than startup -> Wall timestamp.
-        let earlier = EventTime::from_telegram_date(Some(1_700_000_050), started);
+        let earlier = EventTime::from_date(Some(1_700_000_050), started);
         assert_eq!(
             earlier,
             EventTime::Wall(UNIX_EPOCH + Duration::from_secs(1_700_000_050))
         );
         // At or after startup -> Monotonic.
         assert!(matches!(
-            EventTime::from_telegram_date(Some(1_700_000_100), started),
+            EventTime::from_date(Some(1_700_000_100), started),
             EventTime::Monotonic(_)
         ));
         assert!(matches!(
-            EventTime::from_telegram_date(Some(1_700_000_200), started),
+            EventTime::from_date(Some(1_700_000_200), started),
             EventTime::Monotonic(_)
         ));
         assert!(matches!(
-            EventTime::from_telegram_date(None, started),
+            EventTime::from_date(None, started),
             EventTime::Monotonic(_)
         ));
     }

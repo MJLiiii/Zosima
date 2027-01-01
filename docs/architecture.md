@@ -1,11 +1,11 @@
 # Architecture
 
 ```text
- You (Telegram)
+ You (on a chat platform)
       |
       v
 +-------------------- zosima.service (runs as mjli) ---------------------+
-|  Telegram  -->  Task manager  -->  Agent loop  -->  CLIProxyAPI  ------|--> models
+|  Platforms --> Task manager   -->  Agent loop  -->  CLIProxyAPI  ------|--> models
 |                      |                 |                               |
 |                      v                 v                               |
 |                 PostgreSQL           Tools: shell, read, edit, context |
@@ -67,6 +67,13 @@ included, because the Nix daemon runs them.
 Both are Markdown notes in a Git repository, and the model decides what to write. A skill is a note
 that explains how to do something. The index of the notes is part of the instructions of each task.
 See [detailed-design.md](detailed-design.md), part 6.
+
+## Chat platforms
+
+Each platform is a plugin: one file in `src/platforms/` behind one small interface. The rest of
+Zosima never names a platform, and all platforms are equal. `ZOSIMA_PLATFORMS` says which are on.
+Today there is one, Telegram. [platforms.md](platforms.md) explains the design, and Discord, which
+comes next.
 
 ## Telegram
 

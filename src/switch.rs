@@ -5,13 +5,15 @@
 //! is also the lock: only one change at a time. It writes to `STATE` how far it
 //! is, and gets the decision as a signal.
 
-use crate::telegram::Telegram;
+use crate::platforms::{self, HOME, Platform, Plugin, Style};
 use crate::{Setup, setting};
 use anyhow::{Context, Result, bail};
+use futures_util::future::join_all;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{sleep, timeout};
@@ -26,9 +28,8 @@ const PROFILE: &str = "/nix/var/nix/profiles/system";
 const UNDONE: &str = "/var/lib/zosima-undone";
 
 const ACTIVATION_LIMIT: Duration = Duration::from_secs(600);
-/// The names of the two ways into the machine.
+/// A way into the machine. Each platform is another one.
 const SSH: &str = "SSH";
-const TELEGRAM: &str = "Telegram";
 
 // --- What the model and the user call.
 
@@ -150,15 +151,15 @@ async fn start(args: &[&str]) -> Result<()> {
         format!("--working-directory={old}"),
         format!("--setenv=PATH={old}/sw/bin"),
     ];
-    for name in [
+    let own = [
         "HOME",
         "USER",
         "ZOSIMA_DATABASE",
         "ZOSIMA_DECISION",
         "ZOSIMA_GATEWAY",
         "ZOSIMA_PATIENCE",
-        "ZOSIMA_TELEGRAM",
-    ] {
+    ];
+    for name in own.into_iter().chain(platforms::settings()) {
         if let Ok(value) = std::env::var(name) {
             settings.push(format!("--setenv={name}={value}"));
         }
@@ -215,6 +216,7 @@ async fn follow(states: &[&str]) -> Result<(String, String)> {
 
 struct Guard {
     setup: Setup,
+    platforms: Vec<&'static Plugin>,
     user: String,
     old: PathBuf,
     /// The generation that was the boot default.
@@ -249,6 +251,7 @@ pub async fn guard(setup: Setup, mut args: impl Iterator<Item = String>) -> Resu
     let system = std::fs::canonicalize(system)?;
     let mut guard = Guard {
         setup,
+        platforms: platforms::enabled()?,
         user: setting("USER", ""),
         old: std::fs::canonicalize(RUNNING)?,
         default: default_generation()?,
@@ -272,7 +275,7 @@ pub async fn guard(setup: Setup, mut args: impl Iterator<Item = String>) -> Resu
             "A system change starts. These did not work before it, so they are not checked: {}",
             guard.broken.join(", ")
         );
-        // It must not hold up the change when Telegram is what is broken.
+        // It must not hold up the change when a platform is what is broken.
         let _ = timeout(Duration::from_secs(5), guard.tell(&text)).await;
     }
 
@@ -337,8 +340,9 @@ impl Guard {
         let number = default_generation()?;
         Ok(match generation {
             Some(_) => format!(
-                "System {number} runs now, and starts at the next boot. SSH, Telegram and the rest \
-                 work.\n{report}\n~/Nixdotfiles still has what you undid. The next task will notice that."
+                "System {number} runs now, and starts at the next boot. {} and the rest \
+                 work.\n{report}\n~/Nixdotfiles still has what you undid. The next task will notice that.",
+                self.ways().join(", ")
             ),
             None => format!(
                 "The new system is kept. It is system {number}.{}",
@@ -413,7 +417,10 @@ impl Guard {
             output("runuser", &["-l", &self.user, "-c", test]).await?;
             Ok(String::new())
         };
-        let telegram = async { self.telegram()?.check().await.map(|()| String::new()) };
+        let platforms = join_all(self.platforms.iter().map(|plugin| async {
+            let check = async { self.open(plugin)?.check().await.map(|()| String::new()) };
+            (plugin.title, limited(check).await)
+        }));
         let service = async {
             let show = [
                 "show",
@@ -438,27 +445,32 @@ impl Guard {
             self.setup.gateway()?.models().await?;
             Ok(String::new())
         };
-        let (ssh, keys, sudo, telegram, service, gateway) = tokio::join!(
+        let (ssh, keys, sudo, platforms, service, gateway) = tokio::join!(
             limited(ssh),
             limited(keys),
             limited(sudo),
-            limited(telegram),
+            platforms,
             limited(service),
             limited(gateway)
         );
-        vec![
+        let mut all = vec![
             (SSH, ssh),
             ("Your SSH keys", keys),
             ("Login and sudo", sudo),
-            (TELEGRAM, telegram),
-            ("Zosima", service),
-            ("The model gateway", gateway),
-        ]
+        ];
+        all.extend(platforms);
+        all.extend([("Zosima", service), ("The model gateway", gateway)]);
+        all
     }
 
-    fn telegram(&self) -> Result<Telegram> {
-        let address = setting("ZOSIMA_TELEGRAM", "https://api.telegram.org");
-        Telegram::open(&address, &self.setup.home.join(".config/zosima"))
+    fn open(&self, plugin: &Plugin) -> Result<Arc<dyn Platform>> {
+        (plugin.open)(&self.setup.home.join(".config/zosima"))
+    }
+
+    /// The ways into the machine, by the names of their checks.
+    fn ways(&self) -> Vec<&'static str> {
+        let platforms = self.platforms.iter().map(|plugin| plugin.title);
+        std::iter::once(SSH).chain(platforms).collect()
     }
 
     fn read_keys(&self) -> BTreeSet<String> {
@@ -531,13 +543,14 @@ impl Guard {
             return Ok(());
         };
         text += &format!("\n\nThe old system runs again, but not everything works. {problem:#}");
-        let ways = [SSH, TELEGRAM];
+        let ways = self.ways();
         let now = self.checks().await;
         let lost = now
             .iter()
             .filter(|(name, result)| ways.contains(name) && result.is_err());
         // Unless it was already like this before the change.
-        let restart = lost.count() == 2 && !ways.iter().all(|way| self.broken.contains(way));
+        let restart =
+            lost.count() == ways.len() && !ways.iter().all(|way| self.broken.contains(way));
         if restart {
             text += "\n\nNobody can reach the machine, so it restarts.";
         }
@@ -549,15 +562,17 @@ impl Guard {
         Ok(())
     }
 
-    /// Directly, because the service may not work.
+    /// Directly, because the service may not work. On every platform, because one of
+    /// them may not work either.
     async fn tell(&self, text: &str) {
-        for attempt in 0..4 {
-            let send = async { self.telegram()?.send(text, false).await };
-            match limited(send).await {
-                Ok(_) => return,
-                Err(error) => log(&format!("Telegram: {error:#}")),
-            }
-            sleep(Duration::from_secs(2 << attempt)).await;
+        let sent = join_all(
+            self.platforms
+                .iter()
+                .map(|plugin| self.tell_on(plugin, text)),
+        )
+        .await;
+        if sent.contains(&true) {
+            return;
         }
         // Then the service sends it later.
         let program = std::env::current_exe().unwrap_or_default();
@@ -567,6 +582,24 @@ impl Guard {
         if let Err(error) = output("runuser", &send).await {
             log(&format!("the message is lost: {error:#}"));
         }
+    }
+
+    async fn tell_on(&self, plugin: &Plugin, text: &str) -> bool {
+        let mut sent = 0;
+        for attempt in 0..4 {
+            let send = async {
+                let platform = self.open(plugin)?;
+                let (more, error) = platform.send(HOME, text, Style::Plain, sent).await;
+                sent += more.len();
+                error.map_or(Ok(()), Err)
+            };
+            match limited(send).await {
+                Ok(()) => return true,
+                Err(error) => log(&format!("{}: {error:#}", plugin.title)),
+            }
+            sleep(Duration::from_secs(2 << attempt)).await;
+        }
+        false
     }
 }
 

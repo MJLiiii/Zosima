@@ -11,7 +11,7 @@ Code does only three kinds of things:
 1. What the model cannot do: receive messages, record every step, retry a failed model request,
    and show the model facts such as conversation size, cost and other running tasks.
 2. What must work when the model is wrong or offline: `/stop`, `/rollback`, the health check
-   after a system change, and accepting only your Telegram account.
+   after a system change, and accepting only your account on each chat platform.
 3. Limits that protect the machine: memory, the number of tasks and helpers, and one system
    change at a time.
 
@@ -30,7 +30,7 @@ For everything else, Zosima gives the model information and advice, not fixed ru
 
   | Command | Use |
   | --- | --- |
-  | `zosima serve` | The service: Telegram and running tasks |
+  | `zosima serve` | The service: the chat platforms and running tasks |
   | `zosima run` | Do one task and print the answer (`-` reads the text from stdin). You use it in a terminal, and the model uses it to start a helper. |
   | `zosima tasks` | Show running and recent tasks (with context size and last tool call for running ones), planned wake-ups and today's tokens |
   | `zosima send` | Send you a message or file (`-` reads the text from stdin) |
@@ -62,8 +62,8 @@ For everything else, Zosima gives the model information and advice, not fixed ru
   in PostgreSQL, and the model searches them by itself when it needs to. It writes its own SQL
   through `psql` in the `shell` tool, so no extra tool is needed. It searches with a read-only
   database user, so a wrong query cannot change the history.
-- When PostgreSQL is down, Zosima pauses its tasks, tells you on Telegram, and continues when
-  the database is back. `/stop` and `/rollback` never need the database.
+- When PostgreSQL is down, Zosima pauses its tasks, tells you on every chat platform, and
+  continues when the database is back. `/stop` and `/rollback` never need the database.
 - Each task is told which other tasks are running and in which folder. If the project is already
   in use, the new task works in its own Git worktree and merges at the end. Outside Git, it waits
   for the other task. This is a rule for the model, not a lock.
@@ -76,12 +76,13 @@ For everything else, Zosima gives the model information and advice, not fixed ru
 One table in PostgreSQL, `messages`, holds the whole chat:
 
 - A message from you waits there until the model gets it, between two of its steps.
-- An answer waits there until Telegram has it. It is saved together with the end of the task, so it
-  is not lost when Telegram or the service is down.
+- An answer waits there until the chat platform has it. It is saved together with the end of the task, so it
+  is not lost when the platform or the service is down.
 - `zosima send` only adds a row. The service sends it.
-- It knows which task each message belongs to, so that you can reply to it.
+- It knows which task and which platform each message belongs to, so that you can reply to it. A task
+  stays on its platform. See [platforms.md](platforms.md).
 
-While PostgreSQL is down, your messages stay at Telegram, and `/help` and `/rollback` still work.
+While PostgreSQL is down, your messages stay at the platform, and `/help` and `/rollback` still work.
 `/tasks` shows only the tasks currently running in memory, and `/stop` can stop running tasks (or a
 specific task via `/stop NUMBER` or a reply to a recent message), queuing the database stop until
 PostgreSQL returns. `/wake` requires PostgreSQL.
@@ -233,12 +234,12 @@ PostgreSQL returns. `/wake` requires PostgreSQL.
   only a finished system.
 - The model may add its own checks for a change, for example that a new service answers.
 - Code and the model decide together whether the new system is healthy. Code rolls back when a way
-  to control the machine is lost: SSH, `sudo`, Telegram, Zosima, PostgreSQL or CLIProxyAPI. All
+  to control the machine is lost: SSH, `sudo`, a chat platform, Zosima, PostgreSQL or CLIProxyAPI. All
   other failures go to the model, which fixes them, keeps the change or rolls back. If the model
   does not confirm within 15 minutes, code rolls back.
 - Zosima asks you before it reboots the machine. A rollback cannot help when the machine does not
   start. This is an instruction to the model, not a block in code.
-- One exception: when SSH and Telegram are both still dead after going back, code restarts the
+- One exception: when SSH and all chat platforms are still dead after going back, code restarts the
   machine once, because nobody could reach it anyway.
 - If `~/Nixdotfiles` has changes that are not committed or pushed, Zosima does not switch. It tells
   you what is there and asks. Otherwise the switch could remove work you are still testing.

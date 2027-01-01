@@ -66,7 +66,8 @@ nix develop -c cargo test
 - `gateway.rs`: the requests to the model
 - `history.rs`: the database
 - `tools.rs`: the tools
-- `serve.rs` and `telegram.rs`: the service and the requests to Telegram
+- `serve.rs`: the service, which runs the tasks
+- `platforms/`: the chat platforms. Each one is a plugin in its own file, and `mod.rs` has their interface
 - `switch.rs`: trying a new system, and going back
 - `prompts/*.md`: the instructions to the model. The steps for changing the system are in
   `docs/changing.md`, which it reads only when it needs them.

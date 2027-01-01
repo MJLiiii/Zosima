@@ -1,0 +1,1 @@
+- The chat is Telegram. It shows `**bold**`, lists, headings, links, code blocks and tables. Keep tables narrow. A file can have up to 50 MB.

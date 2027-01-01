@@ -50,7 +50,7 @@ alter table usage add column if not exists model text not null default '';
 create index if not exists usage_task on usage (task_id);
 create index if not exists usage_created on usage (created_at);
 
--- The chat with the user on Telegram. A message to the user waits here until the
+-- The chat with the user. A message to the user waits here until the
 -- service sends it, and a message from the user until the model gets it.
 create table if not exists messages (
     id bigint generated always as identity primary key,
@@ -76,3 +76,35 @@ create index if not exists messages_due on messages (due_at) where task_id is nu
 -- Added later. True for delivered final answers, false for status/error/send notices,
 -- null for rows written by older versions (treated as answers for compatibility).
 alter table messages add column if not exists is_answer boolean;
+
+-- Added later. Where a task is: the platform, such as 'telegram', and what that
+-- platform calls the place. Work that Zosima starts gets a platform when it runs. The
+-- place is empty until the task first writes to the user.
+alter table tasks add column if not exists platform text;
+alter table tasks add column if not exists place text;
+-- Added later. The platform of a message, and its number there.
+alter table messages add column if not exists platform text;
+alter table messages add column if not exists platform_id text;
+create index if not exists messages_platform on messages (platform, platform_id)
+    where platform_id is not null;
+
+-- Older versions know only telegram_id. This keeps both in step, so that going back
+-- to one of them, and forward again, loses nothing.
+create or replace function messages_telegram() returns trigger language plpgsql as $$
+begin
+    if new.platform = 'telegram' and new.platform_id is not null then
+        new.telegram_id := new.platform_id::bigint;
+    elsif new.telegram_id is not null and new.platform_id is null then
+        new.platform := 'telegram';
+        new.platform_id := new.telegram_id::text;
+    end if;
+    return new;
+end $$;
+create or replace trigger messages_telegram before insert or update on messages
+    for each row execute function messages_telegram();
+
+-- Rows from before.
+update messages set platform = 'telegram', platform_id = telegram_id::text
+    where telegram_id is not null and platform_id is null;
+update tasks t set platform = 'telegram', place = '' where platform is null and exists (
+    select 1 from messages m where m.task_id = t.id and m.platform = 'telegram');

@@ -36,9 +36,9 @@ It gets a finished system and knows nothing about Git or your repository.
 - The new system is active, but **not** the default for the next boot. If the machine freezes or
   loses power during the trial, it boots the old, working system.
 - The guard goes back when a check fails for 90 seconds, or when nobody decides in 15 minutes.
-  Then it tells you on Telegram, directly, without PostgreSQL and without the model.
-- **Last resort:** if SSH and Telegram are both still dead after going back, the guard restarts the
-  machine once. You agreed to this on 2026-12-22.
+  Then it tells you on every chat platform, directly, without PostgreSQL and without the model.
+- **Last resort:** if SSH and all chat platforms are still dead after going back, the guard restarts
+  the machine once. You agreed to this on 2026-12-22, and to several platforms on 2027-01-01.
 
 ## `/rollback`
 
@@ -71,12 +71,12 @@ overrule this.
 - SSH answers, tested through the firewall from a small separate network
 - At least one of the SSH keys from before is still there
 - You can log in, and `sudo` works
-- Telegram answers, so the network, DNS and the token work
-- Zosima has started, has PostgreSQL and Telegram, and does not start again and again
+- Each chat platform that is on answers, so the network, DNS and the token work
+- Zosima has started, has PostgreSQL and its chat platforms, and does not start again and again
 - CLIProxyAPI answers. Whether DeepSeek works is not checked: that is not the fault of a change.
 
 A check that failed already before the change does not count. Otherwise Zosima could not repair a
-broken system. The guard tells you on Telegram which checks it skips.
+broken system. The guard tells you which checks it skips.
 
 **A change that needs a check to fail**, such as closing port 22, is left to you. The model must not
 try it. It explains what you would lose, and how you can apply it yourself.
@@ -85,7 +85,7 @@ try it. It explains what you would lose, and how you can apply it yourself.
 worked before. The model can also run its own checks. It fixes the problem, keeps the change and
 reports the failure to you, or rolls back.
 
-This keeps two ways into the machine: SSH and Telegram. It cannot fully prove that SSH
+This keeps your ways into the machine: SSH and each chat platform. It cannot fully prove that SSH
 works from outside, because the check runs on `ms02` itself.
 
 A new kernel only starts after a reboot, so this check does not test it. Zosima tells you

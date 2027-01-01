@@ -109,7 +109,7 @@ pub struct Agent {
     pub instructions: String,
     /// The longest conversation that each model can read, in tokens.
     pub max_context: ContextLimits,
-    /// Set when the user gets the answer on Telegram.
+    /// Set when the user gets the answer in the chat.
     pub report: Option<Report>,
 }
 
@@ -169,7 +169,7 @@ impl Agent {
                     if !self.history.is_running(task).await? {
                         bail!(Stopped);
                     }
-                    if self.report.is_some() || self.history.took_telegram() {
+                    if self.report.is_some() || self.history.took_message() {
                         items.push(Item::plain(
                             self.history.add_message(task, UNSENT_NOTE).await?,
                         ));
@@ -420,7 +420,7 @@ impl Agent {
                 if !self.history.is_running(task).await? {
                     bail!(Stopped);
                 }
-                if self.report.is_some() || self.history.took_telegram() {
+                if self.report.is_some() || self.history.took_message() {
                     items.push(Item::plain(
                         self.history.add_message(task, UNSENT_NOTE).await?,
                     ));

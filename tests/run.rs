@@ -2910,14 +2910,14 @@ async fn plan_rejects_infinity_and_history_handles_continue_telegram_waiting_and
     history.set_state(&task, "running").await.unwrap();
     let taken = history.take_messages(&task).await.unwrap();
     assert_eq!(taken.len(), 1);
-    assert!(history.took_telegram());
+    assert!(history.took_message());
     assert!(
         history
             .finish(&task, "answered cli+tg", None)
             .await
             .unwrap()
     );
-    assert!(!history.took_telegram());
+    assert!(!history.took_message());
     let outgoing = place
         .sql(
             "zosima",
@@ -3683,7 +3683,7 @@ async fn status_notice_does_not_swallow_undelivered_answer() {
 
 #[tokio::test]
 async fn receive_dedup_escapes_sql_like_metacharacters() {
-    use zosima::history::{ReceiveOutcome, Received};
+    use zosima::history::{ReceiveOutcome, Received, Target};
     let place = Place::new().await;
     let db = place.database("zosima");
     let mut history = History::open(&db, "").await.unwrap();
@@ -3706,9 +3706,10 @@ async fn receive_dedup_escapes_sql_like_metacharacters() {
 
     // A different message with the same telegram_id matching LIKE wildcard (`fooxbar`) must NOT dedup.
     let diff = Received {
-        telegram_id: 42,
-        reply_to: None,
-        new: false,
+        platform: "telegram".into(),
+        id: "42".into(),
+        place: String::new(),
+        target: Target::Newest,
         models: None,
         text: "fooxbar".into(),
         received_at: None,
@@ -3720,9 +3721,10 @@ async fn receive_dedup_escapes_sql_like_metacharacters() {
 
     // Exact match (`foo_bar`) still deduplicates.
     let same = Received {
-        telegram_id: 42,
-        reply_to: None,
-        new: false,
+        platform: "telegram".into(),
+        id: "42".into(),
+        place: String::new(),
+        target: Target::Newest,
         models: None,
         text: "foo_bar".into(),
         received_at: None,
@@ -3782,7 +3784,7 @@ async fn was_sent_waits_for_file_refused_text_fallback_and_reports_text_only() {
     assert_eq!(history.was_sent(id).await.unwrap(), Delivery::Pending);
 
     // Service delivers the fallback text.
-    history.sent(id, Ok(1234)).await.unwrap();
+    history.sent(id, Ok("1234".into())).await.unwrap();
     assert_eq!(
         history.was_sent(id).await.unwrap(),
         Delivery::TextOnly("file not sent: too big".into())
@@ -4077,4 +4079,200 @@ async fn stop_pending_does_not_stop_helpers_when_task_is_already_finished() {
         .unwrap();
     assert!(!history.is_running(&parent).await.unwrap());
     assert!(!history.is_running(&helper).await.unwrap());
+}
+
+/// A message from the user, on a platform that exists only here.
+fn written(platform: &str, id: &str, target: zosima::history::Target) -> zosima::history::Received {
+    zosima::history::Received {
+        platform: platform.into(),
+        id: id.into(),
+        place: format!("place {id}"),
+        target,
+        models: None,
+        text: format!("text {id}"),
+        received_at: None,
+    }
+}
+
+#[tokio::test]
+async fn each_platform_has_its_own_tasks_and_messages() {
+    use zosima::history::{ReceiveOutcome, Target};
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let mut history = History::open(&db, "").await.unwrap();
+    let saved = async |history: &mut History, message| match history
+        .receive(&message, "/", "gpt-test")
+        .await
+        .unwrap()
+    {
+        ReceiveOutcome::Saved(task) => task.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let reply = |id: &str| Target::Reply(id.into());
+
+    let one = saved(&mut history, written("one", "5", Target::Newest)).await;
+    let two = saved(&mut history, written("two", "5", Target::Newest)).await;
+    assert_ne!(one, two);
+    // The newest task is that of the same platform, and so is a number.
+    assert_eq!(
+        saved(&mut history, written("one", "6", Target::Newest)).await,
+        one
+    );
+    assert_eq!(
+        saved(&mut history, written("one", "7", reply("5"))).await,
+        one
+    );
+    assert_eq!(
+        saved(&mut history, written("two", "6", reply("5"))).await,
+        two
+    );
+    // So is "/new".
+    let mut new = written("one", "8", Target::New);
+    new.text = String::new();
+    history.receive(&new, "/", "gpt-test").await.unwrap();
+    assert_eq!(
+        saved(&mut history, written("two", "9", Target::Newest)).await,
+        two
+    );
+    let next = saved(&mut history, written("one", "9", Target::Newest)).await;
+    assert_ne!(next, one);
+
+    // A place that nobody knows starts a task, and then belongs to it.
+    let first = written("two", "20", Target::Place);
+    let thread = saved(&mut history, first.clone()).await;
+    assert!(![one, two, next].contains(&thread));
+    let mut second = written("two", "21", Target::Place);
+    second.place = first.place.clone();
+    assert_eq!(saved(&mut history, second.clone()).await, thread);
+    let found = history
+        .find_task("one", &first.place, &Target::Place)
+        .await
+        .unwrap();
+    assert_eq!(found, None, "the same place on another platform");
+
+    // There, /model changes only this task. Where there is no task, it says so.
+    second.id = "22".into();
+    second.models = Some("gpt-other".into());
+    second.text = "/model gpt-other".into();
+    assert_eq!(saved(&mut history, second.clone()).await, thread);
+    assert_eq!(history.models_of(thread).await.unwrap(), "gpt-other");
+    let (chosen, task) = history
+        .chosen_models("two", "", &Target::New)
+        .await
+        .unwrap();
+    assert_eq!((chosen, task), (None, None));
+    second.id = "23".into();
+    second.place = "nowhere".into();
+    let outcome = history.receive(&second, "/", "gpt-test").await.unwrap();
+    assert_eq!(outcome, ReceiveOutcome::UnknownReply);
+}
+
+#[tokio::test]
+async fn messages_go_where_the_task_is_or_the_user_was_last() {
+    use zosima::history::{ReceiveOutcome, Target};
+    let place = Place::new().await;
+    let db = place.database("zosima");
+    let mut history = History::open(&db, "").await.unwrap();
+    let both = ["one", "two"];
+    for platform in both {
+        let message = written(platform, "5", Target::Newest);
+        let outcome = history.receive(&message, "/", "gpt-test").await.unwrap();
+        assert!(matches!(outcome, ReceiveOutcome::Saved(Some(_))));
+    }
+    // Task 3 is of Zosima itself, and the user wrote last on "two".
+    history
+        .new_task("Daily look", "/", "gpt-test", None, false)
+        .await
+        .unwrap();
+    for (task, text) in [(Some(1), "a"), (Some(2), "b"), (Some(3), "c"), (None, "d")] {
+        history.send(task, text, None).await.unwrap();
+    }
+    let texts = async |history: &History, platform: &str, enabled: &[&str]| {
+        let unsent = history.unsent(platform, enabled).await.unwrap();
+        unsent.into_iter().map(|m| m.text).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&history, "one", &both).await, ["a"]);
+    assert_eq!(texts(&history, "two", &both).await, ["b", "c", "d"]);
+
+    // The first message of the task is where a thread can start.
+    let found = history.task_place(1, &both).await.unwrap();
+    assert_eq!((&*found.platform, found.place), ("one", None));
+    assert_eq!(found.message.as_deref(), Some("5"));
+    history.set_place(1, "thread").await.unwrap();
+    let found = history.task_place(1, &both).await.unwrap();
+    assert_eq!(found.place.as_deref(), Some("thread"));
+    // It stays there when the user writes somewhere else.
+    let message = written("two", "6", Target::Newest);
+    history.receive(&message, "/", "gpt-test").await.unwrap();
+    assert_eq!(history.task_place(1, &both).await.unwrap().platform, "one");
+
+    // When "one" is turned off, nothing waits for it.
+    assert_eq!(texts(&history, "two", &["two"]).await, ["a", "b", "c", "d"]);
+    let found = history.task_place(1, &["two"]).await.unwrap();
+    assert_eq!((&*found.platform, found.place), ("two", None));
+    assert_eq!(found.message, None);
+
+    // What was sent there can be answered there.
+    history.add_sent(3, "two", "30").await.unwrap();
+    let reply = Target::Reply("30".into());
+    assert_eq!(history.find_task("two", "", &reply).await.unwrap(), Some(3));
+    assert_eq!(history.find_task("one", "", &reply).await.unwrap(), None);
+}
+
+/// After /rollback, the version before the platforms runs with the new tables.
+#[tokio::test]
+async fn works_with_rows_of_the_version_before_the_platforms() {
+    use zosima::history::Target;
+    let place = Place::new().await;
+    let schema = include_str!("../src/schema.sql");
+    let (old, _) = schema
+        .split_once("-- Added later. Where a task is")
+        .unwrap();
+    let sql = async |text: &str| place.sql("zosima", text).await.unwrap();
+    sql(old).await;
+    sql("insert into tasks (title, folder, model) values ('old', '/', 'm'), ('silent', '/', 'm')")
+        .await;
+    sql(
+        "insert into messages (task_id, from_user, text, telegram_id) values (1, true, 'hi', 41);
+         insert into messages (task_id, from_user, text, due_at) values (2, true, 'wake', now())",
+    )
+    .await;
+
+    let db = place.database("zosima");
+    let history = History::open(&db, "").await.unwrap();
+    let reply = |id: &str| Target::Reply(id.into());
+    let find = async |history: &History, id: &str| {
+        history.find_task("telegram", "", &reply(id)).await.unwrap()
+    };
+    assert_eq!(find(&history, "41").await, Some(1));
+    let tasks = sql("select concat(id, '|', platform, '|', place is null) from tasks order by id");
+    assert_eq!(tasks.await, ["1|telegram|f", "2||t"]);
+
+    // The new version writes what the old one needs.
+    history.add_sent(1, "telegram", "42").await.unwrap();
+    history.add_sent(1, "pigeon", "a7").await.unwrap();
+    let id = history.send(Some(1), "answer", None).await.unwrap();
+    assert_eq!(
+        history
+            .unsent("telegram", &["telegram"])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    history.sent(id, Ok("43".into())).await.unwrap();
+    let numbers = sql("select coalesce(telegram_id::text, platform) from messages order by id");
+    assert_eq!(numbers.await, ["41", "42", "pigeon", "43"]);
+
+    // The new version reads what the old one writes: a message of the user, and
+    // the number of one that the new version had already prepared for sending.
+    let id = history.send(Some(1), "more", None).await.unwrap();
+    history.unsent("telegram", &["telegram"]).await.unwrap();
+    sql(&format!(
+        "update messages set done = true, telegram_id = 44 where id = {id};
+         insert into messages (task_id, from_user, text, telegram_id) values (1, true, 'x', 45)"
+    ))
+    .await;
+    assert_eq!(find(&history, "44").await, Some(1));
+    assert_eq!(find(&history, "45").await, Some(1));
 }

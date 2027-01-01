@@ -1,21 +1,26 @@
-//! The service: messages from Telegram, and up to three tasks at once. What must
+//! The service: messages from the chats, and up to three tasks at once. What must
 //! not get lost is in PostgreSQL, so after a restart it simply goes on.
 
-use crate::telegram::{Message, RateLimited, Refused, ServerError, Telegram};
+use crate::platforms::{
+    self, Core, HOME, Incoming, Platform, RateLimited, Refused, ServerError, Style, Ticket,
+};
 use crate::{Setup, setting};
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use futures_util::future::join_all;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use zosima::Event;
 use zosima::agent::Stopped;
 use zosima::history::{
     AlreadyRunning, EventTime, History, Ready, ReceiveOutcome, Received, Report, StopOutcome,
-    duration, is_database_down,
+    Target, duration, is_database_down,
 };
 use zosima::tools;
 
@@ -24,7 +29,7 @@ const MAX_TASKS: usize = 3;
 const DATABASE_PATIENCE: Duration = Duration::from_secs(5);
 /// Tell the user when the model cannot be used for longer than this.
 const LONG_WAIT: Duration = Duration::from_secs(120);
-/// After this many consecutive 5xx send failures (~6 min of backoff) while Telegram
+/// After this many consecutive 5xx send failures (~6 min of backoff) while the platform
 /// itself is reachable, abandon the message and tell the user so it does not retry forever.
 const MAX_SEND_FAILURES: u32 = 10;
 /// Wait briefly after startup before running background storage maintenance.
@@ -35,7 +40,7 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const MEDIA_MAX_AGE: Duration = Duration::from_secs(3 * 86_400);
 /// Keep old command logs and sandbox folders for this long.
 const STATE_MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
-/// Keep received Telegram attachments for this long.
+/// Keep received attachments for this long.
 const RECEIVED_MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
 /// How often the service re-checks the daily look schedule when idle.
 const DAILY_PLAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -54,32 +59,57 @@ const COMMANDS: [(&str, &str); 5] = [
     ("wake", "Show or cancel planned wake-ups"),
 ];
 
-const HELLO: &str = "\
-I am Zosima. Write what you want done.
-
-A message goes to the newest task, also while I work on it or when it is finished. To reach \
-another task, reply to one of its messages.
-
+/// The platform explains in between how to reach a task.
+const HELLO: [&str; 2] = [
+    "I am Zosima. Write what you want done.",
+    "\
 /new starts a new task. The old one goes on.
 /tasks lists the tasks.
 /stop stops a task and its commands. With several tasks: /stop NUMBER, or reply to a message of \
 the task.
 /model shows the models, and /model NAME chooses one.
 /wake lists planned wake-ups, and /wake cancel NUMBER cancels one.
-/rollback goes back to the system before the last change.";
+/rollback goes back to the system before the last change.",
+];
+
+/// A place on a platform.
+#[derive(Clone)]
+struct Chat {
+    platform: Arc<dyn Platform>,
+    place: String,
+}
+
+impl Chat {
+    fn name(&self) -> &'static str {
+        self.platform.plugin().name
+    }
+
+    fn title(&self) -> &'static str {
+        self.platform.plugin().title
+    }
+
+    fn is(&self, other: &Chat) -> bool {
+        (self.name(), &self.place) == (other.name(), &other.place)
+    }
+}
 
 struct Service {
     setup: Setup,
-    telegram: Telegram,
+    platforms: Vec<Arc<dyn Platform>>,
     running: Mutex<BTreeMap<i64, Running>>,
-    /// Update numbers currently queued for background processing, before entering `inbox`.
-    pending: Mutex<VecDeque<i64>>,
-    /// Sequential channel for downloading files and resolving `/model` without blocking `receive`.
-    downloads: mpsc::UnboundedSender<IncomingWork>,
-    /// Messages of the user that are not in PostgreSQL yet, with their updates.
-    inbox: Mutex<VecDeque<(i64, Received)>>,
-    /// Messages that were sent directly: the task, and Telegram's number.
-    shown: Mutex<VecDeque<(i64, i64)>>,
+    /// Sequential channel for downloading files and resolving `/model` without blocking
+    /// the platforms.
+    downloads: mpsc::UnboundedSender<Work>,
+    /// How many messages of the user are not in PostgreSQL yet.
+    arriving: AtomicUsize,
+    /// Those of them that wait only for PostgreSQL.
+    inbox: Mutex<VecDeque<Arrived>>,
+    /// Messages that were sent directly: the task, the platform and the number there.
+    shown: Mutex<VecDeque<(i64, &'static str, String)>>,
+    /// Where the tasks are, as far as it was needed yet.
+    chats: Mutex<BTreeMap<i64, Chat>>,
+    /// Held while a place is made, so that a task does not get two.
+    opening: tokio::sync::Mutex<()>,
     /// `/stop NUMBER` requests received while PostgreSQL was down, applied once it returns.
     pending_stops: Mutex<BTreeMap<i64, EventTime>>,
     /// Superseded-message cancellations awaiting retry if PostgreSQL blipped right after `receive`.
@@ -89,37 +119,76 @@ struct Service {
     recent_stops: Mutex<BTreeMap<i64, EventTime>>,
     /// Latest `/stop` received when no task was running, to cancel in-flight downloads.
     last_idle_stop: Mutex<Option<EventTime>>,
-    /// Wakes `receive` when `inbox` or `pending` drains so long-polling resumes immediately.
-    saved: Notify,
     /// Wakes `manage` immediately when `inbox`, `shown`, or `pending_stops` has new work.
     inbox_ready: Notify,
     /// Wall-clock time when this service process started, used to recognize pre-startup
-    /// replayed Telegram messages via their `date` field.
+    /// replayed messages via their `date` field.
     started_at: SystemTime,
     /// The time of the daily look, like "09:00".
     daily: Option<String>,
-    /// Whether Telegram and PostgreSQL work.
-    works: Mutex<(bool, bool)>,
+    works: Mutex<Works>,
 }
 
-enum IncomingWork {
-    Message {
-        update: i64,
-        telegram_id: i64,
-        reply_to: Option<i64>,
-        quote: Option<String>,
-        new: bool,
-        text: String,
-        file: Option<(String, String)>,
-        received_at: EventTime,
-    },
-    Model {
-        update: i64,
-        telegram_id: i64,
-        reply_to: Option<i64>,
-        rest: String,
-        received_at: EventTime,
-    },
+#[derive(Clone, Default, PartialEq)]
+struct Works {
+    /// All that are on, by their titles.
+    platforms: BTreeMap<&'static str, bool>,
+    database: bool,
+}
+
+impl Works {
+    fn status(&self) -> String {
+        let broken = self.platforms.iter().find(|(_, works)| !**works);
+        match (broken, self.database) {
+            (Some((title, _)), _) => format!("{title} does not work"),
+            (None, false) => "PostgreSQL does not work".into(),
+            (None, true) => "Ready".into(),
+        }
+    }
+}
+
+/// A message on its way to `inbox`.
+struct Work {
+    chat: Chat,
+    message: Incoming,
+    /// The words after /model. Then it is this command.
+    models: Option<String>,
+    received_at: EventTime,
+}
+
+struct Arrived {
+    /// Goes away only when the message is saved.
+    _ticket: Ticket,
+    chat: Chat,
+    received: Received,
+}
+
+/// The service, as one platform sees it.
+struct Listener {
+    service: Arc<Service>,
+    platform: Arc<dyn Platform>,
+}
+
+#[async_trait]
+impl Core for Listener {
+    async fn handle(&self, message: Incoming) {
+        let chat = Chat {
+            platform: self.platform.clone(),
+            place: message.place.clone(),
+        };
+        self.service.handle(chat, message).await;
+    }
+
+    fn works(&self, works: bool) {
+        let title = self.platform.plugin().title;
+        self.service.report(|all| {
+            all.platforms.insert(title, works);
+        });
+    }
+
+    fn commands(&self) -> &'static [(&'static str, &'static str)] {
+        &COMMANDS
+    }
 }
 
 #[derive(Default)]
@@ -135,6 +204,7 @@ struct StopState {
 struct Running {
     title: String,
     silent: bool,
+    platform: Option<String>,
     stop: Arc<Notify>,
     state: Arc<Mutex<StopState>>,
 }
@@ -161,8 +231,24 @@ impl Drop for StartingGuard<'_> {
 }
 
 pub async fn serve(setup: Setup) -> Result<()> {
-    let address = setting("ZOSIMA_TELEGRAM", "https://api.telegram.org");
-    let telegram = Telegram::open(&address, &setup.home.join(".config/zosima"))?;
+    let folder = setup.home.join(".config/zosima");
+    let mut platforms = Vec::new();
+    let mut works = Works::default();
+    let mut problem = None;
+    for plugin in platforms::enabled()? {
+        works.platforms.insert(plugin.title, false);
+        match (plugin.open)(&folder) {
+            Ok(platform) => platforms.push(platform),
+            Err(error) => {
+                eprintln!("{}: {error:#}", plugin.title);
+                problem = Some(error);
+            }
+        }
+    }
+    // One that is not set up does not stop the others.
+    if let Some(problem) = problem.filter(|_| platforms.is_empty()) {
+        return Err(problem);
+    }
     let pending_stops = load_pending_stops(&setup.home);
     let recent_stops: BTreeMap<i64, EventTime> = pending_stops
         .iter()
@@ -172,29 +258,30 @@ pub async fn serve(setup: Setup) -> Result<()> {
     let (downloads, incoming) = mpsc::unbounded_channel();
     let service = Arc::new(Service {
         setup,
-        telegram,
+        platforms,
         running: Mutex::default(),
-        pending: Mutex::default(),
         downloads,
+        arriving: AtomicUsize::new(0),
         inbox: Mutex::default(),
         shown: Mutex::default(),
+        chats: Mutex::default(),
+        opening: tokio::sync::Mutex::default(),
         pending_stops: Mutex::new(pending_stops),
         pending_cancellations: Mutex::default(),
         recent_stops: Mutex::new(recent_stops),
         last_idle_stop: Mutex::default(),
-        saved: Notify::new(),
         inbox_ready: Notify::new(),
         started_at: SystemTime::now(),
         daily: parse_daily(&setting("ZOSIMA_DAILY", "09:00")),
-        works: Mutex::default(),
+        works: Mutex::new(works),
     });
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
-        _ = service.receive() => {}
+        _ = service.listen() => {}
         _ = service.download_worker(incoming) => {}
         _ = service.manage() => {}
-        _ = service.send() => {}
+        _ = join_all(service.platforms.iter().map(|platform| service.send(platform))) => {}
         _ = service.maintain() => {}
         _ = service.watch_logs() => {}
         _ = terminate.recv() => {}
@@ -210,274 +297,194 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Longer waits after each failure, so that a problem does not fill the log.
-fn wait_after(failures: u32) -> Duration {
+pub fn wait_after(failures: u32) -> Duration {
     Duration::from_secs(2u64.pow(failures.min(6)))
+}
+
+/// The same after a failed request, but as long as the platform wants.
+fn wait_for(error: &anyhow::Error, failures: u32) -> Duration {
+    error.downcast_ref::<RateLimited>().map_or_else(
+        || wait_after(failures),
+        |rate| rate.after.min(Duration::from_secs(60)),
+    )
 }
 
 impl Service {
     /// Shows systemd what works. `zosima switch` relies on the word "Ready".
-    fn report(&self, change: impl Fn(&mut (bool, bool))) {
+    fn report(&self, change: impl FnOnce(&mut Works)) {
         let mut works = lock(&self.works);
-        let before = *works;
+        let before = works.clone();
         change(&mut works);
         if *works != before {
-            zosima::notify(match *works {
-                (true, true) => "STATUS=Ready",
-                (false, _) => "STATUS=Telegram does not work",
-                (_, false) => "STATUS=PostgreSQL does not work",
-            });
+            zosima::notify(&format!("STATUS={}", works.status()));
         }
     }
 
-    /// Earliest Telegram update that is not yet saved in PostgreSQL.
-    fn earliest_unsaved(&self) -> Option<i64> {
-        let in_inbox = lock(&self.inbox).front().map(|(update, _)| *update);
-        let in_pending = lock(&self.pending).front().copied();
-        match (in_inbox, in_pending) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+    fn platform_names(&self) -> Vec<&'static str> {
+        let all = self.platforms.iter();
+        all.map(|platform| platform.plugin().name).collect()
     }
 
-    /// Gets the messages. The commands work here at once, without PostgreSQL
-    /// and without the model.
-    async fn receive(self: &Arc<Self>) {
-        let mut commands_ok = match self.telegram.set_commands(&COMMANDS).await {
-            Ok(()) => {
-                self.report(|works| works.0 = true);
-                true
-            }
-            Err(error) => {
-                eprintln!("Telegram: {error:#}");
-                false
-            }
-        };
-        let mut next = 0;
-        let mut failures = 0;
-        loop {
-            // Telegram keeps the messages that are not in PostgreSQL yet.
-            let unsaved = self.earliest_unsaved();
-            let first = unsaved.unwrap_or(next);
-            let wait = unsaved.is_none() && failures == 0 && commands_ok;
-            match self.telegram.updates(first, wait).await {
-                Ok(updates) => {
-                    failures = 0;
-                    self.report(|works| works.0 = true);
-                    if !commands_ok {
-                        commands_ok = true;
-                        if let Err(error) = self.telegram.set_commands(&COMMANDS).await {
-                            eprintln!("Telegram: {error:#}");
-                        }
-                    }
-                    if updates.is_empty() && unsaved.is_none() {
-                        // Telegram confirmed everything before `next` and had nothing new.
-                        // Reset to 0 so a new random lower `update_id` after >7 idle days
-                        // is still received.
-                        next = 0;
-                    }
-                    for incoming in updates {
-                        if incoming.update < next {
-                            continue;
-                        }
-                        next = incoming.update + 1;
-                        if let Some(message) = incoming.message {
-                            self.handle(incoming.update, message).await;
-                        }
-                    }
-                }
-                Err(error) => {
-                    eprintln!("Telegram: {error:#}");
-                    if let Some(rate) = error.downcast_ref::<RateLimited>() {
-                        sleep(rate.after).await;
-                        continue;
-                    }
-                    self.report(|works| works.0 = false);
-                    failures += 1;
-                    sleep(wait_after(failures)).await;
-                }
-            }
-            if self.earliest_unsaved().is_some() {
-                tokio::select! {
-                    _ = sleep(Duration::from_secs(2)) => {}
-                    _ = self.saved.notified() => {}
-                }
-            }
-        }
+    /// Gets the messages of all platforms at the same time.
+    async fn listen(self: &Arc<Self>) {
+        join_all(self.platforms.iter().map(|platform| async {
+            let listener = Listener {
+                service: self.clone(),
+                platform: platform.clone(),
+            };
+            platform.listen(&listener).await;
+        }))
+        .await;
     }
 
-    async fn handle(self: &Arc<Self>, update: i64, message: Message) {
-        let text = message.text.trim();
+    /// The commands work here at once, without PostgreSQL and without the model.
+    async fn handle(self: &Arc<Self>, chat: Chat, mut message: Incoming) {
+        let text = message.text.trim().to_string();
         let command = text.strip_prefix(['/', '／']).unwrap_or_default();
         let (name, rest) = command
             .split_once(char::is_whitespace)
             .unwrap_or((command, ""));
-        // Telegram may add the name of the bot: /stop@name.
-        let name = name.split('@').next().unwrap_or_default().to_lowercase();
+        let name = name.to_lowercase();
         let rest = rest.trim().to_string();
         let service = self.clone();
-        let received_at = EventTime::from_telegram_date(message.date, self.started_at);
+        let received_at = EventTime::from_date(message.date, self.started_at);
+        let number = message.ticket.number();
         match name.as_str() {
-            "start" | "help" => self.tell(HELLO.into()),
+            "start" | "help" => {
+                let text = format!("{}\n\n{}\n\n{}", HELLO[0], chat.platform.usage(), HELLO[1]);
+                self.tell(&chat, text);
+            }
             "rollback" => {
-                // Not in the menu of the bot, where a wrong touch would send it.
-                let saved = match self.is_new_update("last-rollback", update) {
+                // Not in the menu, where a wrong touch would send it.
+                let saved = match self.is_new_update("last-rollback", number) {
                     SeenUpdate::Duplicate => return,
                     SeenUpdate::New { saved } => saved,
                 };
-                if !saved && self.earliest_unsaved().is_none_or(|first| first > update) {
-                    // Best-effort confirm on Telegram when no earlier unsaved messages
-                    // would be dropped, so a storage failure cannot replay `/rollback`.
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        self.telegram.confirm(update + 1),
-                    )
-                    .await;
+                if !saved {
+                    // So that a storage failure cannot replay `/rollback`.
+                    chat.platform.confirm(number).await;
                 }
                 tokio::spawn(async move {
                     let text = match crate::switch::rollback().await {
                         Ok(text) => text,
                         Err(error) => format!("Going back did not start: {error:#}"),
                     };
-                    service.say(&text).await;
+                    service.say(&chat, &text).await;
                 });
             }
             "stop" => {
                 if matches!(
-                    self.is_new_update("last-stop", update),
+                    self.is_new_update("last-stop", number),
                     SeenUpdate::Duplicate
                 ) {
                     return;
                 }
-                tokio::spawn(
-                    async move { service.stop(&rest, message.reply_to, received_at).await },
-                );
+                let target = message.target;
+                tokio::spawn(async move { service.stop(&rest, &chat, target, received_at).await });
             }
             "tasks" => {
-                tokio::spawn(async move { service.list().await });
+                tokio::spawn(async move { service.list(&chat).await });
             }
             "wake" => {
-                tokio::spawn(async move { service.wake(&rest).await });
+                tokio::spawn(async move { service.wake(&chat, &rest).await });
             }
             "model" if rest.is_empty() => {
-                tokio::spawn(async move { service.show_models().await });
+                let target = message.target;
+                tokio::spawn(async move { service.show_models(&chat, target).await });
             }
             // Processed in order in the background so slow downloads or gateway lookups
-            // do not block /stop or /rollback, and updates stay strictly ordered.
-            "model" => {
-                lock(&self.pending).push_back(update);
-                let _ = self.downloads.send(IncomingWork::Model {
-                    update,
-                    telegram_id: message.id,
-                    reply_to: message.reply_to,
-                    rest,
-                    received_at,
-                });
-            }
+            // do not block /stop or /rollback, and messages stay strictly ordered.
+            "model" => self.queue(Work {
+                chat,
+                message,
+                models: Some(rest),
+                received_at,
+            }),
             _ => {
                 let new = name == "new";
-                let text = if new { rest } else { text.to_string() };
-                if text.is_empty() && message.file.is_none() && !new {
-                    return self.tell("I can read only text and files.".into());
+                message.text = if new { rest } else { text };
+                if message.text.is_empty() && message.file.is_none() && !new {
+                    return self.tell(&chat, "I can read only text and files.".into());
                 }
-                lock(&self.pending).push_back(update);
-                let _ = self.downloads.send(IncomingWork::Message {
-                    update,
-                    telegram_id: message.id,
-                    reply_to: message.reply_to,
-                    quote: message.quote,
-                    new,
-                    text,
-                    file: message.file,
+                if new {
+                    message.target = Target::New;
+                }
+                self.queue(Work {
+                    chat,
+                    message,
+                    models: None,
                     received_at,
                 });
             }
         }
     }
 
+    fn queue(&self, work: Work) {
+        self.arriving.fetch_add(1, Ordering::SeqCst);
+        let _ = self.downloads.send(work);
+    }
+
     /// Processes user messages and `/model` changes in arrival order without stalling
-    /// the Telegram update loop.
-    async fn download_worker(
-        self: &Arc<Self>,
-        mut incoming: mpsc::UnboundedReceiver<IncomingWork>,
-    ) {
-        while let Some(item) = incoming.recv().await {
-            let (update, received) = match item {
-                IncomingWork::Message {
-                    update,
-                    telegram_id,
-                    reply_to,
-                    quote,
-                    new,
-                    mut text,
-                    file,
-                    received_at,
-                } => {
-                    if let Some((file, name)) = &file {
-                        let note = self.save_file(telegram_id, file, name).await;
+    /// the platforms.
+    async fn download_worker(self: &Arc<Self>, mut incoming: mpsc::UnboundedReceiver<Work>) {
+        while let Some(work) = incoming.recv().await {
+            let (chat, message) = (work.chat, work.message);
+            let (text, models) = match work.models {
+                None => {
+                    let mut text = message.text;
+                    if let Some((file, name)) = &message.file {
+                        let platform = &*chat.platform;
+                        let note = self.save_file(platform, &message.id, file, name).await;
                         text = format!("{text}\n\n{note}").trim().to_string();
                     }
                     if !text.is_empty()
-                        && let Some(quote) = &quote
+                        && let Some(quote) = &message.quote
                     {
                         let note = format!("[In reply to: {quote}]");
                         text = format!("{text}\n\n{note}").trim().to_string();
                     }
-                    let received = Received {
-                        telegram_id,
-                        reply_to,
-                        new,
-                        models: None,
-                        text,
-                        received_at: Some(received_at),
-                    };
-                    (update, Some(received))
+                    (text, None)
                 }
-                IncomingWork::Model {
-                    update,
-                    telegram_id,
-                    reply_to,
-                    rest,
-                    received_at,
-                } => {
-                    let auto = rest.eq_ignore_ascii_case("auto");
+                Some(words) => {
+                    let auto = words.eq_ignore_ascii_case("auto");
                     let models = if auto {
                         Ok(self.setup.model.clone())
                     } else {
-                        self.find_models(&rest).await
+                        self.find_models(&words).await
                     };
                     match models {
                         Ok(models) => {
-                            let received = Received {
-                                telegram_id,
-                                reply_to,
-                                new: false,
-                                text: format!("/model {}", if auto { "auto" } else { &models }),
-                                models: Some(models),
-                                received_at: Some(received_at),
-                            };
-                            (update, Some(received))
+                            let text = format!("/model {}", if auto { "auto" } else { &models });
+                            (text, Some(models))
                         }
                         Err(error) => {
-                            self.tell(format!("{error:#}"));
-                            (update, None)
+                            self.tell(&chat, format!("{error:#}"));
+                            self.arriving.fetch_sub(1, Ordering::SeqCst);
+                            continue;
                         }
                     }
                 }
             };
-            // Push to inbox before popping from pending so earliest_unsaved never advances early.
-            if let Some(received) = received {
-                lock(&self.inbox).push_back((update, received));
-                self.inbox_ready.notify_one();
-            }
-            lock(&self.pending).pop_front();
-            if self.earliest_unsaved().is_none() {
-                self.saved.notify_one();
-            }
+            let received = Received {
+                platform: chat.name().into(),
+                id: message.id,
+                place: chat.place.clone(),
+                target: message.target,
+                models,
+                text,
+                received_at: Some(work.received_at),
+            };
+            lock(&self.inbox).push_back(Arrived {
+                _ticket: message.ticket,
+                chat,
+                received,
+            });
+            self.inbox_ready.notify_one();
         }
     }
 
-    /// Guards immediate commands (`/rollback`, `/stop`) against Telegram replaying
-    /// an earlier update after a restart while an older message was unsaved.
+    /// Guards immediate commands (`/rollback`, `/stop`) against a platform replaying
+    /// them after a restart while an older message was unsaved.
     fn is_new_update(&self, name: &str, update: i64) -> SeenUpdate {
         let state_dir = self.setup.home.join(".local/state/zosima");
         let primary = state_dir.join(name);
@@ -486,41 +493,39 @@ impl Service {
         record_seen_update(&primary, fallback.as_deref(), name, update)
     }
 
-    async fn save_file(&self, message: i64, file: &str, name: &str) -> String {
-        let mut last_error = None;
-        for attempt in 1..=3 {
-            match self.download_and_save(message, file, name).await {
+    async fn save_file(
+        &self,
+        platform: &dyn Platform,
+        message: &str,
+        file: &str,
+        name: &str,
+    ) -> String {
+        let mut attempt = 1;
+        let error = loop {
+            match self.download_and_save(platform, message, file, name).await {
                 Ok(path) => return format!("[The user sent this file: {}]", path.display()),
-                Err(error) if error.is::<Refused>() => {
-                    return format!(
-                        "[The user sent the file \"{name}\", but it could not be downloaded: \
-                         {error:#}. The limit is 20 MB.]"
-                    );
-                }
+                Err(error) if error.is::<Refused>() => break error,
                 Err(error) => {
                     eprintln!("download {name} (attempt {attempt}): {error:#}");
-                    let wait = error.downcast_ref::<RateLimited>().map_or_else(
-                        || wait_after(attempt),
-                        |r| r.after.min(Duration::from_secs(60)),
-                    );
-                    last_error = Some(error);
-                    if attempt < 3 {
-                        sleep(wait).await;
+                    if attempt == 3 {
+                        break error;
                     }
+                    sleep(wait_for(&error, attempt)).await;
+                    attempt += 1;
                 }
             }
-        }
-        let error = last_error.unwrap();
+        };
         format!("[The user sent the file \"{name}\", but it could not be downloaded: {error:#}.]")
     }
 
     async fn download_and_save(
         &self,
-        message: i64,
+        platform: &dyn Platform,
+        message: &str,
         file: &str,
         name: &str,
     ) -> Result<std::path::PathBuf> {
-        let bytes = self.telegram.download(file).await?;
+        let bytes = platform.download(file).await?;
         let folder = self.setup.home.join(".local/state/zosima/received");
         let filename = safe_filename(message, name);
         tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf> {
@@ -533,54 +538,113 @@ impl Service {
         .context("saving file failed")?
     }
 
-    /// Like `say`, but without waiting for Telegram.
-    fn tell(self: &Arc<Self>, text: String) {
-        let service = self.clone();
-        tokio::spawn(async move {
-            service.say(&text).await;
-        });
+    /// The chat of a task. Makes its place there if it has none yet.
+    async fn chat_of(&self, task: i64) -> Result<Chat> {
+        let known = || lock(&self.chats).get(&task).cloned();
+        if let Some(chat) = known() {
+            return Ok(chat);
+        }
+        let _one = self.opening.lock().await;
+        if let Some(chat) = known() {
+            return Ok(chat);
+        }
+        let enabled = self.platform_names();
+        let (history, found) = timeout(Duration::from_secs(5), async {
+            let history = self.setup.history().await?;
+            let found = history.task_place(task, &enabled).await?;
+            anyhow::Ok((history, found))
+        })
+        .await
+        .context("PostgreSQL does not answer")??;
+        let platform = self.platform(&found.platform)?;
+        let place = match found.place {
+            Some(place) => place,
+            None => {
+                let message = found.message.as_deref();
+                let place = platform.open(&found.title, message).await?;
+                history.set_place(task, &place).await?;
+                place
+            }
+        };
+        let chat = Chat { platform, place };
+        lock(&self.chats).insert(task, chat.clone());
+        Ok(chat)
     }
 
-    /// Like `say_for`, but without waiting for Telegram.
+    fn platform(&self, name: &str) -> Result<Arc<dyn Platform>> {
+        let found = self.platforms.iter().find(|p| p.plugin().name == name);
+        found
+            .cloned()
+            .with_context(|| format!("the platform {name} is off"))
+    }
+
+    /// On every platform, outside the tasks.
+    fn homes(&self) -> Vec<Chat> {
+        let chat = |platform: &Arc<dyn Platform>| Chat {
+            platform: platform.clone(),
+            place: HOME.into(),
+        };
+        self.platforms.iter().map(chat).collect()
+    }
+
+    /// Like `say`, but without waiting for the platform.
+    fn tell(self: &Arc<Self>, chat: &Chat, text: String) {
+        let (service, chat) = (self.clone(), chat.clone());
+        tokio::spawn(async move { service.say(&chat, &text).await });
+    }
+
+    /// For what matters to all tasks. One of the platforms may not work either.
+    fn tell_everywhere(self: &Arc<Self>, text: &str) {
+        for chat in self.homes() {
+            self.tell(&chat, text.into());
+        }
+    }
+
+    /// Like `say_for`, but in the chat of the task, and without waiting for it.
     fn tell_for(self: &Arc<Self>, task: i64, text: String) {
         let service = self.clone();
-        tokio::spawn(async move { service.say_for(task, &text).await });
+        tokio::spawn(async move { service.say_in_task(task, &text).await });
+    }
+
+    async fn say_in_task(&self, task: i64, text: &str) {
+        let chats = match self.chat_of(task).await {
+            Ok(chat) => vec![chat],
+            Err(error) => {
+                eprintln!("the chat of task {task}: {error:#}");
+                self.homes()
+            }
+        };
+        join_all(chats.iter().map(|chat| self.say_for(task, chat, text))).await;
     }
 
     /// Tells the user something directly, without PostgreSQL, and remembers the
     /// sent message numbers for `task` so replies to it reach that task.
-    async fn say_for(&self, task: i64, text: &str) {
-        let sent = self.say(text).await;
+    async fn say_for(&self, task: i64, chat: &Chat, text: &str) {
+        let sent = self.say(chat, text).await;
         if !sent.is_empty() {
-            lock(&self.shown).extend(sent.into_iter().map(|number| (task, number)));
+            let sent = sent.into_iter().map(|number| (task, chat.name(), number));
+            lock(&self.shown).extend(sent);
             self.inbox_ready.notify_one();
         }
     }
 
-    /// Tells the user something directly, without PostgreSQL. Splits once so
-    /// retries on later chunks never duplicate earlier parts.
-    async fn say(&self, text: &str) -> Vec<i64> {
-        let parts = crate::telegram::split(text);
+    /// Tells the user something directly, without PostgreSQL. Goes on after what
+    /// arrived, so retries never duplicate earlier parts.
+    async fn say(&self, chat: &Chat, text: &str) -> Vec<String> {
         let mut sent = Vec::new();
         for attempt in 1..=3 {
-            let (more, error) = self.telegram.send_parts(&parts[sent.len()..], false).await;
+            let send = chat
+                .platform
+                .send(&chat.place, text, Style::Plain, sent.len());
+            let (more, error) = send.await;
             sent.extend(more);
-            match error {
-                None => return sent,
-                Some(error) if error.is::<Refused>() => {
-                    eprintln!("Telegram: {error:#}");
-                    return sent;
-                }
-                Some(error) => {
-                    eprintln!("Telegram: {error:#}");
-                    if attempt < 3 {
-                        let wait = error.downcast_ref::<RateLimited>().map_or_else(
-                            || wait_after(attempt),
-                            |r| r.after.min(Duration::from_secs(60)),
-                        );
-                        sleep(wait).await;
-                    }
-                }
+            let Some(error) = error else { break };
+            eprintln!("{}: {error:#}", chat.title());
+            if error.is::<Refused>() {
+                break;
+            }
+            if attempt < 3 {
+                sleep(wait_for(&error, attempt)).await;
             }
         }
         sent
@@ -700,27 +764,26 @@ impl Service {
         latest.filter(|stop_at| received_at.is_at_or_before(stop_at))
     }
 
-    async fn stop(&self, number: &str, reply_to: Option<i64>, stop_at: EventTime) {
+    async fn stop(&self, number: &str, chat: &Chat, target: Target, stop_at: EventTime) {
         let mut task = None;
         if !number.is_empty() {
             match number.trim_start_matches('#').parse::<i64>() {
                 Ok(id) => task = Some(id),
                 Err(_) => {
-                    self.say("Write it like this: /stop 12").await;
+                    self.say(chat, "Write it like this: /stop 12").await;
                     return;
                 }
             }
-        } else if let Some(message) = reply_to {
-            // Check in-memory `shown` first so replies to freshly sent direct messages
-            // resolve immediately (even while PostgreSQL is down or before `shown` flushes).
-            task = lock(&self.shown)
-                .iter()
-                .rev()
-                .find(|(_, msg_id)| *msg_id == message)
-                .map(|(task_id, _)| *task_id);
+        } else if target.is_one_task() {
+            // Check in memory first, so replies to freshly sent direct messages resolve
+            // immediately (even while PostgreSQL is down or before `shown` flushes).
+            task = self.known_task(chat, &target);
             if task.is_none() {
-                let search = async { self.setup.history().await?.task_of_message(message).await };
-                let found = tokio::time::timeout(Duration::from_secs(3), search).await;
+                let search = async {
+                    let history = self.setup.history().await?;
+                    history.find_task(chat.name(), &chat.place, &target).await
+                };
+                let found = timeout(Duration::from_secs(3), search).await;
                 task = found.ok().and_then(Result::ok).flatten();
             }
             if task.is_none() {
@@ -729,16 +792,16 @@ impl Service {
                     "I cannot find the task of that message. Use /stop NUMBER.\n{}",
                     names(&running)
                 );
-                self.say(text.trim()).await;
+                self.say(chat, text.trim()).await;
                 return;
             }
         }
         let default_running = |running: &BTreeMap<i64, Running>| {
             // Without a choice, the task that a plain message would reach.
-            running
-                .iter()
-                .rev()
-                .find(|(_, task)| !task.silent)
+            let of_user = || running.iter().rev().filter(|(_, task)| !task.silent);
+            of_user()
+                .find(|(_, task)| task.platform.as_deref() == Some(chat.name()))
+                .or_else(|| of_user().next())
                 .or_else(|| running.iter().next_back())
                 .map(|(&id, _)| id)
         };
@@ -746,7 +809,7 @@ impl Service {
         let mut running = lock(&self.running).clone();
         let mut id = task.or_else(|| default_running(&running));
         if id.is_none() {
-            let has_arriving = !lock(&self.pending).is_empty() || !lock(&self.inbox).is_empty();
+            let has_arriving = self.arriving.load(Ordering::SeqCst) > 0;
             if has_arriving {
                 self.record_idle_stop(stop_at);
             }
@@ -759,10 +822,10 @@ impl Service {
             match ready_lookup {
                 Ok(Ok(ready)) => {
                     id = default_running(&running).or_else(|| {
-                        ready
-                            .iter()
-                            .rev()
-                            .find(|t| !t.silent)
+                        let of_user = || ready.iter().rev().filter(|t| !t.silent);
+                        of_user()
+                            .find(|t| t.platform.as_deref() == Some(chat.name()))
+                            .or_else(|| of_user().next())
                             .or_else(|| ready.last())
                             .map(|t| t.id)
                     });
@@ -772,7 +835,7 @@ impl Service {
                         } else {
                             "No task is running."
                         };
-                        self.say(text).await;
+                        self.say(chat, text).await;
                         return;
                     }
                 }
@@ -787,7 +850,7 @@ impl Service {
                             "PostgreSQL does not answer, so I do not know which tasks are paused. \
                              Use /stop NUMBER."
                         };
-                        self.say(text).await;
+                        self.say(chat, text).await;
                         return;
                     }
                 }
@@ -799,7 +862,7 @@ impl Service {
             // Mark the task waiting in PostgreSQL before stopping its commands, so
             // an external `zosima run` does not treat the killed command as a tool
             // error and keep going. Use a shorter timeout if PG was recently down.
-            let db_timeout = if lock(&self.works).1 {
+            let db_timeout = if lock(&self.works).database {
                 Duration::from_secs(3)
             } else {
                 Duration::from_secs(1)
@@ -818,18 +881,20 @@ impl Service {
             stop_commands(id).await;
             match outcome {
                 Some(StopOutcome::Running) => {
-                    self.say_for(id, &format!("Stopping task {id}.")).await;
+                    self.say_for(id, chat, &format!("Stopping task {id}."))
+                        .await;
                 }
                 Some(StopOutcome::Queued) => {
                     self.say_for(
                         id,
+                        chat,
                         &format!("Task {id} is stopped. It had not started yet."),
                     )
                     .await;
                 }
                 Some(StopOutcome::Idle) => {
                     let text = format!("Task {id} is not running. {}", names(&running));
-                    self.say(text.trim()).await;
+                    self.say(chat, text.trim()).await;
                 }
                 None => {
                     self.record_pending_stop(id, stop_at);
@@ -837,7 +902,7 @@ impl Service {
                         "PostgreSQL does not answer. Commands of task {id} are stopped, \
                          and it will stay stopped when PostgreSQL is back."
                     );
-                    self.say(&text).await;
+                    self.say(chat, &text).await;
                 }
             }
             return;
@@ -862,7 +927,24 @@ impl Service {
         let mut others = running.clone();
         others.remove(&id);
         let text = format!("Stopping task {id}: {}\n{}", this.title, names(&others));
-        self.say_for(id, text.trim()).await;
+        self.say_for(id, chat, text.trim()).await;
+    }
+
+    /// The task that a message was for, as far as it is known without PostgreSQL.
+    fn known_task(&self, chat: &Chat, target: &Target) -> Option<i64> {
+        match target {
+            Target::Reply(number) => lock(&self.shown)
+                .iter()
+                .rev()
+                .find(|(_, platform, known)| *platform == chat.name() && known == number)
+                .map(|(task, ..)| *task),
+            Target::Place => lock(&self.chats)
+                .iter()
+                .rev()
+                .find(|(_, known)| known.is(chat))
+                .map(|(&task, _)| task),
+            Target::Newest | Target::New => None,
+        }
     }
 
     async fn all_models(&self) -> Result<Vec<String>> {
@@ -904,8 +986,18 @@ impl Service {
         Ok(found.join(","))
     }
 
-    async fn show_models(&self) {
-        let search = async { self.setup.history().await?.chosen_models().await };
+    async fn show_models(&self, chat: &Chat, target: Target) {
+        // A reply has no meaning here.
+        let target = match target {
+            Target::Reply(_) => Target::Newest,
+            other => other,
+        };
+        let search = async {
+            let history = self.setup.history().await?;
+            history
+                .chosen_models(chat.name(), &chat.place, &target)
+                .await
+        };
         let now = match tokio::time::timeout(Duration::from_secs(5), search).await {
             Ok(Ok((chosen, task))) => {
                 let new = order(chosen.as_deref().unwrap_or(&self.setup.model));
@@ -926,10 +1018,10 @@ impl Service {
              /model auto is the normal order: {}\n\n{all}",
             order(&self.setup.model)
         );
-        self.say(&text).await;
+        self.say(chat, &text).await;
     }
 
-    async fn list(&self) {
+    async fn list(&self, chat: &Chat) {
         let search = async { self.setup.history().await?.overview().await };
         let text = match tokio::time::timeout(Duration::from_secs(5), search).await {
             Ok(Ok(text)) => text,
@@ -938,10 +1030,10 @@ impl Service {
                 names(&lock(&self.running))
             ),
         };
-        self.say(&text).await;
+        self.say(chat, &text).await;
     }
 
-    async fn wake(&self, rest: &str) {
+    async fn wake(&self, chat: &Chat, rest: &str) {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         let text = match parts.as_slice() {
             [] => {
@@ -963,7 +1055,7 @@ impl Service {
             }
             [action, number] if action.eq_ignore_ascii_case("cancel") => {
                 let Ok(id) = number.trim_start_matches('#').parse::<i64>() else {
-                    self.say("Write it like this: /wake cancel 12").await;
+                    self.say(chat, "Write it like this: /wake cancel 12").await;
                     return;
                 };
                 let cancel = async { self.setup.history().await?.cancel(id).await };
@@ -977,7 +1069,7 @@ impl Service {
             }
             _ => "Write it like this: /wake or /wake cancel 12".into(),
         };
-        self.say(&text).await;
+        self.say(chat, &text).await;
     }
 
     /// Once a second: saves messages, starts tasks and stops them.
@@ -992,15 +1084,15 @@ impl Service {
             let result = tokio::time::timeout(Duration::from_secs(10), work).await;
             match result.unwrap_or_else(|_| Err(anyhow::anyhow!("PostgreSQL does not answer"))) {
                 Ok(()) => {
-                    self.report(|works| works.1 = true);
+                    self.report(|works| works.database = true);
                     if told {
-                        self.tell("PostgreSQL is back. The tasks go on.".into());
+                        self.tell_everywhere("PostgreSQL is back. The tasks go on.");
                     }
                     (broken, told) = (None, false);
                 }
                 Err(error) => {
                     history = None;
-                    self.report(|works| works.1 = false);
+                    self.report(|works| works.database = false);
                     let since = *broken.get_or_insert_with(|| {
                         eprintln!("PostgreSQL: {error:#}");
                         Instant::now()
@@ -1011,7 +1103,7 @@ impl Service {
                             "PostgreSQL does not work, so all tasks pause: {error:#}\n\
                              They go on by themselves when it is back. /stop still works."
                         );
-                        self.tell(text);
+                        self.tell_everywhere(&text);
                     }
                 }
             }
@@ -1042,18 +1134,18 @@ impl Service {
         // Flush direct-sent message IDs before draining `inbox` so replies (including
         // reply-scoped `/model`) to freshly sent progress/status messages find their task.
         loop {
-            let Some((task, message)) = lock(&self.shown).front().copied() else {
+            let Some((task, platform, message)) = lock(&self.shown).front().cloned() else {
                 break;
             };
-            history.add_sent(task, message).await?;
+            history.add_sent(task, platform, &message).await?;
             lock(&self.shown).pop_front();
         }
-        let mut drained_inbox = false;
         loop {
             // It leaves the inbox only when it is saved.
-            let Some((_, message)) = lock(&self.inbox).front().cloned() else {
-                break;
-            };
+            let first = lock(&self.inbox)
+                .front()
+                .map(|arrived| (arrived.chat.clone(), arrived.received.clone()));
+            let Some((chat, message)) = first else { break };
             let folder = self.setup.home.display().to_string();
             let (superseded_all, superseded_tasks) = match message.received_at {
                 Some(received_at) if message.models.is_none() => self.superseded_for(received_at),
@@ -1069,11 +1161,12 @@ impl Service {
                 )
                 .await?;
             lock(&self.inbox).pop_front();
-            drained_inbox = true;
+            self.arriving.fetch_sub(1, Ordering::SeqCst);
             match outcome {
                 ReceiveOutcome::Duplicate => {}
                 ReceiveOutcome::UnknownReply => {
-                    self.tell("I do not know which task that message belongs to.".into());
+                    let text = "I do not know which task that message belongs to.";
+                    self.tell(&chat, text.into());
                 }
                 ReceiveOutcome::Saved(task) => {
                     if !was_superseded
@@ -1084,12 +1177,12 @@ impl Service {
                     {
                         self.record_pending_cancellation(id, stop_at);
                     }
-                    if message.new && message.text.is_empty() {
-                        self.tell("What is the new task?".into());
+                    if message.target == Target::New && message.text.is_empty() {
+                        self.tell(&chat, "What is the new task?".into());
                     }
                     if let Some(models) = &message.models {
                         let text = match task {
-                            Some(id) if message.reply_to.is_some() => {
+                            Some(id) if message.target.is_one_task() => {
                                 format!("Task {id}: {}", order(models))
                             }
                             Some(id) => format!("Task {id} and new tasks: {}", order(models)),
@@ -1097,14 +1190,11 @@ impl Service {
                         };
                         match task {
                             Some(id) => self.tell_for(id, text),
-                            None => self.tell(text),
+                            None => self.tell(&chat, text),
                         }
                     }
                 }
             }
-        }
-        if drained_inbox {
-            self.saved.notify_one();
         }
         loop {
             let Some((id, since)) = lock(&self.pending_cancellations)
@@ -1175,6 +1265,7 @@ impl Service {
                 let running = Running {
                     title: task.title.clone(),
                     silent: task.silent,
+                    platform: task.platform.clone(),
                     stop: stop.clone(),
                     state: state.clone(),
                 };
@@ -1362,9 +1453,11 @@ impl Service {
             },
             started: Instant::now(),
         };
+        let place = history.task_place(task.id, &self.platform_names()).await?;
+        let advice = self.platform(&place.platform)?.advice();
         let mut agent = self
             .setup
-            .agent(history, &task, false, Some(report))
+            .agent(history, &task, false, Some((report, advice)))
             .await?;
         if !agent.history.is_running(&task).await? {
             bail!(Stopped);
@@ -1392,7 +1485,7 @@ impl Service {
         let task_id = task.id;
         tokio::spawn(async move {
             while let Some(text) = unsaid.recv().await {
-                service.say_for(task_id, &text).await;
+                service.say_in_task(task_id, &text).await;
             }
         });
         agent
@@ -1437,43 +1530,52 @@ impl Service {
         final_line: &Mutex<Option<String>>,
     ) {
         let mut shown = String::new();
+        let mut message: Option<(Chat, String)> = None;
         loop {
             let done = lock(final_line).clone();
             if let Some(text) = done {
-                let message = lock(progress).message;
-                if let Some(message) = message {
-                    self.edit_final(message, &text).await;
+                if let Some((chat, message)) = &message {
+                    self.edit_final(chat, message, &text).await;
                 }
                 return;
             }
-            let (message, text) = {
-                let progress = lock(progress);
-                (progress.message, progress.text(id))
-            };
-            let result = match (message, text) {
-                (None, None) => self.telegram.typing().await,
-                (_, Some(text)) if text == shown => Ok(()),
-                (None, Some(text)) => self.telegram.send(&text, true).await.map(|sent| {
-                    let number = sent.first().copied();
-                    lock(progress).message = number;
-                    if let Some(number) = number {
-                        lock(&self.shown).push_back((id, number));
-                        self.inbox_ready.notify_one();
+            let text = lock(progress).text(id);
+            let work = async {
+                match (&message, text) {
+                    (None, None) => {
+                        let chat = self.chat_of(id).await?;
+                        chat.platform.typing(&chat.place).await?;
                     }
-                    shown = text;
-                }),
-                (Some(message), Some(text)) => {
-                    let result = self.telegram.edit(message, &text).await;
-                    if result.is_ok() || result.as_ref().is_err_and(|e| e.is::<Refused>()) {
+                    (_, Some(text)) if text == shown => {}
+                    (None, Some(text)) => {
+                        let chat = self.chat_of(id).await?;
+                        let send = chat.platform.send(&chat.place, &text, Style::Silent, 0);
+                        let (sent, error) = send.await;
+                        if let Some(error) = error {
+                            return Err(error);
+                        }
                         shown = text;
+                        if let Some(number) = sent.into_iter().next() {
+                            lock(&self.shown).push_back((id, chat.name(), number.clone()));
+                            self.inbox_ready.notify_one();
+                            message = Some((chat, number));
+                        }
                     }
-                    result
+                    (Some((chat, number)), Some(text)) => {
+                        let result = chat.platform.edit(&chat.place, number, &text).await;
+                        if result.is_ok() || result.as_ref().is_err_and(|e| e.is::<Refused>()) {
+                            shown = text;
+                        }
+                        result?;
+                    }
+                    (Some(_), None) => {}
                 }
-                (Some(_), None) => Ok(()),
+                anyhow::Ok(())
             };
+            let result = work.await;
             let mut wait = Duration::from_secs(3);
             if let Err(error) = result {
-                eprintln!("Telegram: {error:#}");
+                eprintln!("the progress of task {id}: {error:#}");
                 if let Some(rate) = error.downcast_ref::<RateLimited>() {
                     wait = rate.after.max(wait);
                 }
@@ -1488,38 +1590,32 @@ impl Service {
         }
     }
 
-    async fn edit_final(&self, message: i64, text: &str) {
+    async fn edit_final(&self, chat: &Chat, message: &str, text: &str) {
         for attempt in 1..=3 {
-            match self.telegram.edit(message, text).await {
-                Ok(()) => return,
-                Err(error) if error.is::<Refused>() => {
-                    eprintln!("Telegram: {error:#}");
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("Telegram: {error:#}");
-                    if attempt < 3 {
-                        let wait = error.downcast_ref::<RateLimited>().map_or_else(
-                            || wait_after(attempt),
-                            |r| r.after.min(Duration::from_secs(60)),
-                        );
-                        sleep(wait).await;
-                    }
-                }
+            let edit = chat.platform.edit(&chat.place, message, text);
+            let Err(error) = edit.await else { return };
+            eprintln!("{}: {error:#}", chat.title());
+            if error.is::<Refused>() {
+                return;
+            }
+            if attempt < 3 {
+                sleep(wait_for(&error, attempt)).await;
             }
         }
     }
 
-    /// Sends what waits in PostgreSQL, in order.
-    async fn send(self: &Arc<Self>) {
+    /// Sends what waits in PostgreSQL for one platform, in order. Each platform has its
+    /// own, so that one with a problem does not hold up the others.
+    async fn send(self: &Arc<Self>, platform: &Arc<dyn Platform>) {
         let mut history = None;
         let mut failures = 0;
         let mut deferred: BTreeMap<i64, (u32, Instant)> = BTreeMap::new();
-        let mut partial_sent: BTreeMap<i64, (usize, i64)> = BTreeMap::new();
+        let mut partial_sent: BTreeMap<i64, (usize, String)> = BTreeMap::new();
         let mut pending_acks: BTreeMap<i64, PendingSendAck> = BTreeMap::new();
         loop {
             match self
                 .send_once(
+                    platform,
                     &mut history,
                     &mut deferred,
                     &mut partial_sent,
@@ -1550,9 +1646,10 @@ impl Service {
 
     async fn send_once(
         self: &Arc<Self>,
+        platform: &Arc<dyn Platform>,
         history: &mut Option<History>,
         deferred: &mut BTreeMap<i64, (u32, Instant)>,
-        partial_sent: &mut BTreeMap<i64, (usize, i64)>,
+        partial_sent: &mut BTreeMap<i64, (usize, String)>,
         pending_acks: &mut BTreeMap<i64, PendingSendAck>,
     ) -> Result<()> {
         if history.is_none() {
@@ -1561,13 +1658,14 @@ impl Service {
         let Some(history) = history else {
             return Ok(());
         };
-        let messages = history.unsent().await?;
+        let name = platform.plugin().name;
+        let messages = history.unsent(name, &self.platform_names()).await?;
         deferred.retain(|id, _| messages.iter().any(|m| m.id == *id));
         partial_sent.retain(|id, _| messages.iter().any(|m| m.id == *id));
         pending_acks.retain(|id, _| messages.iter().any(|m| m.id == *id));
         let now = Instant::now();
         for mut message in messages {
-            // Replay any DB ack whose Telegram delivery already succeeded before a
+            // Replay any DB ack whose delivery already succeeded before a
             // PostgreSQL blip, so files and messages are never delivered twice.
             if let Some(ack) = pending_acks.get(&message.id).cloned() {
                 match ack {
@@ -1580,7 +1678,7 @@ impl Service {
                     }
                     PendingSendAck::FileWithText(number) => {
                         if message.file.is_some() {
-                            history.file_sent(message.id, message.task, number).await?;
+                            history.file_sent(message.id, message.task, &number).await?;
                             message.file = None;
                         }
                         pending_acks.remove(&message.id);
@@ -1602,10 +1700,17 @@ impl Service {
             {
                 continue;
             }
+            let chat = match message.task {
+                Some(task) => self.chat_of(task).await?,
+                None => Chat {
+                    platform: platform.clone(),
+                    place: HOME.into(),
+                },
+            };
             if let Some(file) = message.file.clone() {
-                match self.telegram.send_file(Path::new(&file)).await {
+                match platform.send_file(&chat.place, Path::new(&file)).await {
                     Ok(number) if message.text.trim().is_empty() => {
-                        pending_acks.insert(message.id, PendingSendAck::FileOnly(number));
+                        pending_acks.insert(message.id, PendingSendAck::FileOnly(number.clone()));
                         history.sent(message.id, Ok(number)).await?;
                         pending_acks.remove(&message.id);
                         deferred.remove(&message.id);
@@ -1614,13 +1719,14 @@ impl Service {
                     }
                     // Save the sent file before sending the text so a retry does not upload it twice.
                     Ok(number) => {
-                        pending_acks.insert(message.id, PendingSendAck::FileWithText(number));
-                        history.file_sent(message.id, message.task, number).await?;
+                        pending_acks
+                            .insert(message.id, PendingSendAck::FileWithText(number.clone()));
+                        history.file_sent(message.id, message.task, &number).await?;
                         pending_acks.remove(&message.id);
                         deferred.remove(&message.id);
                     }
                     Err(error) => {
-                        match self.classify_send_error(message.id, &error, deferred).await {
+                        match classify_send_error(&**platform, message.id, &error, deferred).await {
                             SendAction::RetryNow => bail!(error),
                             SendAction::Defer { stop_batch } => {
                                 eprintln!("message {} (retrying later): {error:#}", message.id);
@@ -1643,7 +1749,7 @@ impl Service {
                                     history.sent(message.id, Err(reason)).await?;
                                     partial_sent.remove(&message.id);
                                     if notify_user {
-                                        self.notify_abandoned(message.task, note);
+                                        self.notify_abandoned(&chat, message.task, note);
                                     }
                                     continue;
                                 }
@@ -1660,12 +1766,14 @@ impl Service {
             }
             // After repeated server errors on rich Markdown (or when resuming a
             // partially delivered multi-part message), send plain-text chunks.
-            let (skip, prev_last) = partial_sent.get(&message.id).copied().unwrap_or((0, 0));
+            let (skip, prev_last) = partial_sent.get(&message.id).cloned().unwrap_or_default();
             let use_plain = skip > 0 || deferred.get(&message.id).is_some_and(|(n, _)| *n >= 2);
-            let (numbers, error) = self
-                .telegram
-                .send_text(&message.text, use_plain, skip)
-                .await;
+            let style = if use_plain {
+                Style::Plain
+            } else {
+                Style::Markdown
+            };
+            let (numbers, error) = platform.send(&chat.place, &message.text, style, skip).await;
             match error {
                 None => {
                     let delivered = if !numbers.is_empty() {
@@ -1685,20 +1793,20 @@ impl Service {
                 }
                 Some(error) => {
                     if !numbers.is_empty() {
-                        let last = *numbers.last().unwrap();
+                        let last = numbers.last().unwrap().clone();
                         partial_sent.insert(message.id, (skip + numbers.len(), last));
                         // Reset consecutive failure count since delivery made forward progress.
                         deferred.remove(&message.id);
                         if let Some(task) = message.task {
                             for number in numbers {
-                                if history.add_sent(task, number).await.is_err() {
-                                    lock(&self.shown).push_back((task, number));
+                                if history.add_sent(task, name, &number).await.is_err() {
+                                    lock(&self.shown).push_back((task, name, number));
                                     self.inbox_ready.notify_one();
                                 }
                             }
                         }
                     }
-                    match self.classify_send_error(message.id, &error, deferred).await {
+                    match classify_send_error(&**platform, message.id, &error, deferred).await {
                         SendAction::RetryNow => bail!(error),
                         SendAction::Defer { stop_batch } => {
                             eprintln!("message {} (retrying later): {error:#}", message.id);
@@ -1715,11 +1823,12 @@ impl Service {
                             history.sent(message.id, Err(reason.clone())).await?;
                             if notify_user {
                                 let note = format!(
-                                    "A message could not be sent to Telegram ({reason}). \
+                                    "A message could not be sent to {} ({reason}). \
                                      It is still saved in PostgreSQL (message {}).",
+                                    chat.title(),
                                     message.id
                                 );
-                                self.notify_abandoned(message.task, note);
+                                self.notify_abandoned(&chat, message.task, note);
                             }
                         }
                     }
@@ -1729,56 +1838,15 @@ impl Service {
         Ok(())
     }
 
-    fn notify_abandoned(self: &Arc<Self>, task: Option<i64>, note: String) {
+    fn notify_abandoned(self: &Arc<Self>, chat: &Chat, task: Option<i64>, note: String) {
         match task {
             Some(id) => self.tell_for(id, note),
-            None => self.tell(note),
-        }
-    }
-
-    /// Decides what to do when sending a message fails:
-    /// - `Refused`: permanently rejected by Telegram (or unreadable file); abandon immediately
-    ///   and notify the user unless Telegram returned 403 Forbidden.
-    /// - `RateLimited`: never blame the message; retry after waiting.
-    /// - `ServerError` (5xx) or a `reqwest::Error` while `getMe` still succeeds (for example a
-    ///   stuck upload timeout): defer this message with backoff so later messages are not blocked,
-    ///   and only abandon after `MAX_SEND_FAILURES` consecutive failures while Telegram is reachable.
-    async fn classify_send_error(
-        &self,
-        id: i64,
-        error: &anyhow::Error,
-        deferred: &mut BTreeMap<i64, (u32, Instant)>,
-    ) -> SendAction {
-        if let Some(refused) = error.downcast_ref::<Refused>() {
-            return SendAction::Abandon {
-                notify_user: !refused.forbidden,
-            };
-        }
-        if error.is::<RateLimited>() {
-            return SendAction::RetryNow;
-        }
-        let per_message = error.is::<ServerError>()
-            || (error.downcast_ref::<reqwest::Error>().is_some()
-                && self.telegram.check().await.is_ok());
-        if !per_message {
-            return SendAction::RetryNow;
-        }
-        let count = deferred.get(&id).map_or(1, |(n, _)| n + 1);
-        if count >= MAX_SEND_FAILURES {
-            if self.telegram.check().await.is_ok() {
-                return SendAction::Abandon { notify_user: true };
-            }
-            deferred.remove(&id);
-            return SendAction::RetryNow;
-        }
-        deferred.insert(id, (count, Instant::now() + wait_after(count)));
-        SendAction::Defer {
-            stop_batch: count == 1,
+            None => self.tell(chat, note),
         }
     }
 
     /// Periodically strips old inline media payloads from PostgreSQL and removes
-    /// expired logs, sandbox folders, and received Telegram attachments.
+    /// expired logs, sandbox folders, and received attachments.
     async fn maintain(self: &Arc<Self>) {
         sleep(MAINTENANCE_DELAY).await;
         loop {
@@ -1908,15 +1976,55 @@ fn record_seen_update(
 
 #[derive(Clone)]
 enum PendingSendAck {
-    FileOnly(i64),
-    FileWithText(i64),
-    Text(Vec<i64>),
+    FileOnly(String),
+    FileWithText(String),
+    Text(Vec<String>),
 }
 
 enum SendAction {
     RetryNow,
     Defer { stop_batch: bool },
     Abandon { notify_user: bool },
+}
+
+/// Decides what to do when sending a message fails:
+/// - `Refused`: permanently rejected by the platform (or unreadable file); abandon immediately
+///   and notify the user unless it accepts nothing from Zosima.
+/// - `RateLimited`: never blame the message; retry after waiting.
+/// - `ServerError` (5xx) or a `reqwest::Error` while `check` still succeeds (for example a
+///   stuck upload timeout): defer this message with backoff so later messages are not blocked,
+///   and only abandon after `MAX_SEND_FAILURES` consecutive failures while the platform is reachable.
+async fn classify_send_error(
+    platform: &dyn Platform,
+    id: i64,
+    error: &anyhow::Error,
+    deferred: &mut BTreeMap<i64, (u32, Instant)>,
+) -> SendAction {
+    if let Some(refused) = error.downcast_ref::<Refused>() {
+        return SendAction::Abandon {
+            notify_user: !refused.forbidden,
+        };
+    }
+    if error.is::<RateLimited>() {
+        return SendAction::RetryNow;
+    }
+    let per_message = error.is::<ServerError>()
+        || (error.downcast_ref::<reqwest::Error>().is_some() && platform.check().await.is_ok());
+    if !per_message {
+        return SendAction::RetryNow;
+    }
+    let count = deferred.get(&id).map_or(1, |(n, _)| n + 1);
+    if count >= MAX_SEND_FAILURES {
+        if platform.check().await.is_ok() {
+            return SendAction::Abandon { notify_user: true };
+        }
+        deferred.remove(&id);
+        return SendAction::RetryNow;
+    }
+    deferred.insert(id, (count, Instant::now() + wait_after(count)));
+    SendAction::Defer {
+        stop_batch: count == 1,
+    }
 }
 
 fn load_pending_stops(home: &Path) -> BTreeMap<i64, EventTime> {
@@ -1937,9 +2045,9 @@ fn load_pending_stops(home: &Path) -> BTreeMap<i64, EventTime> {
         .collect()
 }
 
-/// Sanitizes a downloaded Telegram attachment filename and keeps `{message}-{name}`
+/// Sanitizes a downloaded attachment filename and keeps `{message}-{name}`
 /// within Linux's 255-byte filename limit on a UTF-8 boundary, preserving a short extension.
-fn safe_filename(message: i64, name: &str) -> String {
+fn safe_filename(message: &str, name: &str) -> String {
     let prefix = format!("{message}-");
     let max_name = 255usize.saturating_sub(prefix.len());
     let clean: String = name
@@ -2052,7 +2160,6 @@ impl Drop for FinishProgress {
 /// What a task is doing, for the user.
 #[derive(Default)]
 struct Progress {
-    message: Option<i64>,
     steps: u32,
     note: String,
     lines: VecDeque<String>,
@@ -2064,7 +2171,7 @@ struct Progress {
 
 impl Progress {
     /// Records an event and returns the alert prefix (`" pauses"` or `""`)
-    /// when the user should be notified immediately on Telegram.
+    /// when the user should be notified immediately.
     fn add(&mut self, event: Event<'_>) -> Option<&'static str> {
         let short = |text: &str, length: usize| {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2146,7 +2253,7 @@ impl Progress {
     }
 }
 
-/// Removes expired command logs, sandbox directories, and received Telegram
+/// Removes expired command logs, sandbox directories, and received
 /// attachments from `state_dir`. Only touches known transient artifacts, never
 /// follows symlinks, and never deletes files belonging to `active_tasks`.
 fn cleanup_state_dir(
@@ -2272,22 +2379,24 @@ fn dir_older_than(dir: &Path, cutoff: SystemTime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platforms::Plugin;
+    use anyhow::anyhow;
 
     #[test]
     fn sanitizes_and_truncates_filenames() {
-        assert_eq!(safe_filename(42, "notes.txt"), "42-notes.txt");
-        assert_eq!(safe_filename(42, ""), "42-file");
-        assert_eq!(safe_filename(42, "   "), "42-file");
-        assert_eq!(safe_filename(42, "../a/b\0c\nd.txt"), "42-.._a_b_c_d.txt");
+        assert_eq!(safe_filename("42", "notes.txt"), "42-notes.txt");
+        assert_eq!(safe_filename("42", ""), "42-file");
+        assert_eq!(safe_filename("42", "   "), "42-file");
+        assert_eq!(safe_filename("42", "../a/b\0c\nd.txt"), "42-.._a_b_c_d.txt");
 
         let long_ascii = format!("{}.pdf", "a".repeat(300));
-        let out = safe_filename(12345, &long_ascii);
+        let out = safe_filename("12345", &long_ascii);
         assert!(out.len() <= 255, "len={}", out.len());
         assert!(out.starts_with("12345-"));
         assert!(out.ends_with(".pdf"), "{out}");
 
         let long_utf8 = format!("{}.png", "🦀".repeat(100));
-        let out = safe_filename(99, &long_utf8);
+        let out = safe_filename("99", &long_utf8);
         assert!(out.len() <= 255, "len={}", out.len());
         assert!(out.ends_with(".png"), "{out}");
     }
@@ -2429,7 +2538,7 @@ mod tests {
     #[test]
     fn progress_pause_alert_fires_once_per_pause_episode() {
         let mut p = Progress::default();
-        // Short retries never send a Telegram pause alert.
+        // Short retries never send a pause alert.
         assert_eq!(
             p.add(Event::Retry {
                 reason: "timeout",
@@ -2586,7 +2695,7 @@ mod tests {
             SeenUpdate::Duplicate
         );
 
-        // Both fail -> reports `saved: false` so `/rollback` knows to confirm on Telegram.
+        // Both fail -> reports `saved: false` so `/rollback` knows to confirm it.
         let bad_fallback = blocker.join("fallback-rollback");
         assert_eq!(
             record_seen_update(&bad_primary, Some(&bad_fallback), "last-rollback", 501),
@@ -2594,105 +2703,231 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn say_resumes_multipart_without_duplicating_earlier_chunks() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    /// A platform in memory, where each task has its own place.
+    struct Fake {
+        plugin: &'static Plugin,
+        /// The place, the text and how much of it is skipped.
+        sent: Mutex<Vec<(String, String, usize)>>,
+        /// What the next calls of `send` return, before all others work.
+        results: Mutex<VecDeque<(Vec<String>, Option<anyhow::Error>)>>,
+    }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let texts = Arc::new(Mutex::new(Vec::<String>::new()));
-        let texts_server = texts.clone();
-        let server = tokio::spawn(async move {
-            // Call 1: chunk 1 -> 200 OK (id 101).
-            // Call 2: chunk 2 -> 429 retry_after=1 (triggers send_parts retry on chunk 2).
-            // Call 3: chunk 2 -> 200 OK (id 102).
-            // Wait: to test Service::say() retry itself, return 429 retry_after=20 on call 2
-            // (too long for send_parts's 15s cap? No, that would sleep 20s in say()).
-            // Instead return 4x 500 on chunk 2 so send_parts gives up after 3 internal retries
-            // and returns (vec![101], Some(500)) to Service::say(), which retries ONLY chunk 2!
-            for attempt in 0..6 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 16384];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str)
-                    && let Some(t) = v["text"].as_str()
-                {
-                    texts_server.lock().unwrap().push(t.to_string());
-                }
-                let resp = if attempt == 0 {
-                    let body = r#"{"ok":true,"result":{"message_id":101}}"#;
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else if attempt < 5 {
-                    let body = r#"{"ok":false,"description":"temporary error"}"#;
-                    format!(
-                        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else {
-                    let body = r#"{"ok":true,"result":{"message_id":102}}"#;
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                sock.write_all(resp.as_bytes()).await.unwrap();
-                let _ = sock.shutdown().await;
-            }
-        });
+    const fn plugin(name: &'static str) -> Plugin {
+        Plugin {
+            name,
+            title: name,
+            settings: &[],
+            help: "",
+            open: |_| bail!("only for tests"),
+        }
+    }
+    static ONE: Plugin = plugin("one");
+    static TWO: Plugin = plugin("two");
 
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join(".config/zosima");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(cfg.join("telegram-token"), "T\n").unwrap();
-        std::fs::write(cfg.join("telegram-user"), "1\n").unwrap();
-        let telegram = Telegram::open(&format!("http://{addr}"), &cfg).unwrap();
+    impl Fake {
+        fn new(plugin: &'static Plugin) -> Arc<Self> {
+            Arc::new(Self {
+                plugin,
+                sent: Mutex::default(),
+                results: Mutex::default(),
+            })
+        }
+
+        fn texts(&self) -> Vec<String> {
+            let sent = lock(&self.sent);
+            sent.iter().map(|(_, text, _)| text.clone()).collect()
+        }
+    }
+
+    #[async_trait]
+    impl Platform for Fake {
+        fn plugin(&self) -> &'static Plugin {
+            self.plugin
+        }
+        fn advice(&self) -> &'static str {
+            ""
+        }
+        fn usage(&self) -> &'static str {
+            "Write."
+        }
+        async fn listen(&self, _core: &dyn Core) {}
+        async fn confirm(&self, _number: i64) {}
+        async fn open(&self, title: &str, _message: Option<&str>) -> Result<String> {
+            Ok(format!("place of {title}"))
+        }
+        async fn send(
+            &self,
+            place: &str,
+            text: &str,
+            _style: Style,
+            skip: usize,
+        ) -> (Vec<String>, Option<anyhow::Error>) {
+            lock(&self.sent).push((place.into(), text.into(), skip));
+            let next = lock(&self.results).pop_front();
+            next.unwrap_or_else(|| (vec!["1".into()], None))
+        }
+        async fn send_file(&self, _place: &str, _path: &Path) -> Result<String> {
+            Ok("1".into())
+        }
+        async fn edit(&self, _place: &str, _message: &str, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn typing(&self, _place: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn download(&self, _file: &str) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        async fn check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn service(home: &Path, database: String, platforms: &[&Arc<Fake>]) -> Arc<Service> {
         let (downloads, _incoming) = mpsc::unbounded_channel();
-        let service = Service {
+        let platform = |fake: &&Arc<Fake>| -> Arc<dyn Platform> { (*fake).clone() };
+        Arc::new(Service {
             setup: Setup {
-                home: dir.path().to_path_buf(),
+                home: home.to_path_buf(),
                 model: "m".into(),
                 gateway: "http://127.0.0.1:1".into(),
-                database: String::new(),
+                database,
                 max_context: zosima::agent::ContextLimits::parse("100000").unwrap(),
             },
-            telegram,
+            platforms: platforms.iter().map(platform).collect(),
             running: Mutex::default(),
-            pending: Mutex::default(),
             downloads,
+            arriving: AtomicUsize::new(0),
             inbox: Mutex::default(),
             shown: Mutex::default(),
+            chats: Mutex::default(),
+            opening: tokio::sync::Mutex::default(),
             pending_stops: Mutex::default(),
             pending_cancellations: Mutex::default(),
             recent_stops: Mutex::default(),
             last_idle_stop: Mutex::default(),
-            saved: Notify::new(),
             inbox_ready: Notify::new(),
             started_at: SystemTime::now(),
             daily: None,
             works: Mutex::default(),
+        })
+    }
+
+    fn running(title: &str, platform: &Plugin) -> Running {
+        Running {
+            title: title.into(),
+            silent: false,
+            platform: Some(platform.name.into()),
+            stop: Arc::new(Notify::new()),
+            state: Arc::new(Mutex::new(StopState {
+                started: true,
+                stopping: false,
+                stop_at: None,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn say_goes_on_after_what_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::new(&ONE);
+        let broken = || Some(anyhow!(ServerError("temporary error".into())));
+        lock(&fake.results).extend([
+            (vec!["101".into()], broken()),
+            (vec![], broken()),
+            (vec!["102".into()], None),
+        ]);
+        let service = service(dir.path(), String::new(), &[&fake]);
+        let sent = service.say(&service.homes()[0], "long").await;
+        assert_eq!(sent, ["101", "102"]);
+        let skipped: Vec<usize> = lock(&fake.sent).iter().map(|(.., skip)| *skip).collect();
+        assert_eq!(skipped, [0, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn platforms_are_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (Fake::new(&ONE), Fake::new(&TWO));
+        // Nothing listens there, so PostgreSQL is down.
+        let database = "host=127.0.0.1 port=1 user=zosima".to_string();
+        let service = service(dir.path(), database, &[&one, &two]);
+        let [chat_one, chat_two] = service.homes().try_into().ok().unwrap();
+
+        // What matters to all tasks goes to both, also when one of them fails.
+        let refused = Refused {
+            reason: "no".into(),
+            forbidden: true,
         };
+        lock(&one.results).push_back((vec![], Some(anyhow!(refused))));
+        service.tell_everywhere("PostgreSQL is back.");
+        timeout(Duration::from_secs(5), async {
+            while one.texts().is_empty() || two.texts().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
 
-        let text = format!("{}\n{}", "a".repeat(3500), "b".repeat(1000));
-        let sent = service.say(&text).await;
-        assert_eq!(sent, vec![101, 102]);
-        server.await.unwrap();
+        // Without a number, /stop means a task of the platform where it was written.
+        lock(&service.running).insert(1, running("First", &ONE));
+        lock(&service.running).insert(2, running("Second", &TWO));
+        let now = EventTime::now();
+        service.stop("", &chat_one, Target::Newest, now).await;
+        assert!(one.texts()[1].contains("Stopping task 1: First"));
+        service.stop("", &chat_two, Target::Newest, now).await;
+        assert!(two.texts()[1].contains("Stopping task 2: Second"));
 
-        let recorded = texts.lock().unwrap();
-        let first_chunk_count = recorded.iter().filter(|t| t.starts_with("aaa")).count();
-        assert_eq!(first_chunk_count, 1, "chunk 1 must never be duplicated");
-        let second_chunk_count = recorded.iter().filter(|t| t.starts_with("bbb")).count();
-        assert_eq!(second_chunk_count, 5);
+        // The same number of a message is another one on each platform.
+        lock(&service.shown).push_back((1, "one", "77".into()));
+        let reply = Target::Reply("77".into());
+        assert_eq!(service.known_task(&chat_one, &reply), Some(1));
+        assert_eq!(service.known_task(&chat_two, &reply), None);
+
+        // In the place of a task, a message means that task.
+        let place = Chat {
+            platform: two.clone(),
+            place: "thread".into(),
+        };
+        lock(&service.chats).insert(2, place.clone());
+        assert_eq!(service.known_task(&place, &Target::Place), Some(2));
+        assert_eq!(service.known_task(&chat_two, &Target::Place), None);
+        service.say_in_task(2, "hello").await;
+        let last = lock(&two.sent).last().cloned().unwrap();
+        assert_eq!(last, ("thread".into(), "hello".into(), 0));
+    }
+
+    #[test]
+    fn ready_only_when_all_platforms_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (Fake::new(&ONE), Fake::new(&TWO));
+        let service = service(dir.path(), String::new(), &[&one, &two]);
+        *lock(&service.works) = Works {
+            platforms: [("one", false), ("two", false)].into(),
+            database: false,
+        };
+        let status = || lock(&service.works).status();
+        let works = |platform: &Arc<Fake>, works| {
+            let listener = Listener {
+                service: service.clone(),
+                platform: platform.clone(),
+            };
+            listener.works(works);
+        };
+        service.report(|works| works.database = true);
+        assert_eq!(status(), "one does not work");
+        works(&one, true);
+        assert_eq!(status(), "two does not work");
+        works(&two, true);
+        assert_eq!(status(), "Ready");
+        works(&one, false);
+        assert_eq!(status(), "one does not work");
+        works(&one, true);
+        service.report(|works| works.database = false);
+        assert_eq!(status(), "PostgreSQL does not work");
     }
 
     #[tokio::test]
     async fn stop_resnapshots_running_after_ready_lookup() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         // Mock PostgreSQL port: accepts connection, pauses briefly so a task can
         // enter `service.running`, then closes so `ready_lookup` fails cleanly.
         let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2708,99 +2943,32 @@ mod tests {
             drop(sock);
         });
 
-        // Mock Telegram API to capture the reply text.
-        let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tg_addr = tg_listener.local_addr().unwrap();
-        let sent_text = Arc::new(Mutex::new(String::new()));
-        let sent_text_srv = sent_text.clone();
-        let tg_server = tokio::spawn(async move {
-            let (mut sock, _) = tg_listener.accept().await.unwrap();
-            let mut buf = [0u8; 8192];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str)
-                && let Some(t) = v["text"].as_str()
-            {
-                *sent_text_srv.lock().unwrap() = t.to_string();
-            }
-            let body = r#"{"ok":true,"result":{"message_id":201}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-            let _ = sock.shutdown().await;
-        });
-
         let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join(".config/zosima");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(cfg.join("telegram-token"), "T\n").unwrap();
-        std::fs::write(cfg.join("telegram-user"), "1\n").unwrap();
-        let telegram = Telegram::open(&format!("http://{tg_addr}"), &cfg).unwrap();
-        let (downloads, _incoming) = mpsc::unbounded_channel();
-        let service = Arc::new(Service {
-            setup: Setup {
-                home: dir.path().to_path_buf(),
-                model: "m".into(),
-                gateway: "http://127.0.0.1:1".into(),
-                database: format!(
-                    "host=127.0.0.1 port={} user=zosima dbname=zosima",
-                    pg_addr.port()
-                ),
-                max_context: zosima::agent::ContextLimits::parse("100000").unwrap(),
-            },
-            telegram,
-            running: Mutex::default(),
-            pending: Mutex::default(),
-            downloads,
-            inbox: Mutex::default(),
-            shown: Mutex::default(),
-            pending_stops: Mutex::default(),
-            pending_cancellations: Mutex::default(),
-            recent_stops: Mutex::default(),
-            last_idle_stop: Mutex::default(),
-            saved: Notify::new(),
-            inbox_ready: Notify::new(),
-            started_at: SystemTime::now(),
-            daily: None,
-            works: Mutex::default(),
-        });
-
-        let stop_notify = Arc::new(Notify::new());
-        let state = Arc::new(Mutex::new(StopState {
-            started: true,
-            stopping: false,
-            stop_at: None,
-        }));
-        let svc_stop = service.clone();
+        let fake = Fake::new(&ONE);
+        let port = pg_addr.port();
+        let database = format!("host=127.0.0.1 port={port} user=zosima dbname=zosima");
+        let service = service(dir.path(), database, &[&fake]);
+        let (svc_stop, chat) = (service.clone(), service.homes().remove(0));
         let stop_handle = tokio::spawn(async move {
-            svc_stop.stop("", None, EventTime::now()).await;
+            svc_stop
+                .stop("", &chat, Target::Newest, EventTime::now())
+                .await;
         });
 
         // Wait until `ready_lookup` is actively connected to our mock PG, then insert task 42.
         pg_connected.notified().await;
-        lock(&service.running).insert(
-            42,
-            Running {
-                title: "Just started".into(),
-                silent: false,
-                stop: stop_notify.clone(),
-                state: state.clone(),
-            },
-        );
+        let task = running("Just started", &ONE);
+        lock(&service.running).insert(42, task.clone());
         pg_release.notify_one();
 
         stop_handle.await.unwrap();
         pg_server.await.unwrap();
-        tg_server.await.unwrap();
 
         assert!(
-            lock(&state).stop_at.is_some(),
+            lock(&task.state).stop_at.is_some(),
             "re-snapshotted running task must receive stop_at"
         );
-        let reply = sent_text.lock().unwrap().clone();
+        let reply = fake.texts().remove(0);
         assert!(
             reply.contains("Stopping task 42: Just started"),
             "expected Stopping task 42 reply, got: {reply}"
