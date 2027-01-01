@@ -76,7 +76,9 @@ overrule this.
 - CLIProxyAPI answers. Whether DeepSeek works is not checked: that is not the fault of a change.
 
 A check that failed already before the change does not count. Otherwise Zosima could not repair a
-broken system. The guard tells you which checks it skips.
+broken system. The guard tells you which checks it skips. When a chat platform did not work, only this
+platform is skipped: the rest of Zosima and the other platforms still count. You agreed to this on
+2027-01-02.
 
 **A change that needs a check to fail**, such as closing port 22, is left to you. The model must not
 try it. It explains what you would lose, and how you can apply it yourself.

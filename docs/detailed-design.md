@@ -168,8 +168,9 @@ PostgreSQL returns. `/wake` requires PostgreSQL.
 - When only one model is left and its limit is reached, the task pauses. Zosima tells you once per
   pause episode (with the time of the reset if the provider reports it), logs retries and model
   switches to the service journal, and continues by itself after that.
-- **You choose with `/model` on Telegram**, for the newest task and all new ones, also while a task
-  works. Reply to a message to choose for its task without changing the choice for new tasks.
+- **You choose with `/model`**, also while a task works. On Telegram it is for the newest task and all
+  new ones. Reply to a message to choose for its task without changing the choice for new tasks. On
+  Discord it is for the task of the thread, or in the channel for new tasks.
   - `/model` shows what is used now, and all models.
   - `/model one` uses only this model. A part of the name is enough. Zosima then never moves to
     another one by itself.
@@ -222,7 +223,7 @@ PostgreSQL returns. `/wake` requires PostgreSQL.
   after a finished task has been inactive for three days), a running or background command is
   stopped early if its output log exceeds 512 MB, oversized finished or orphaned command logs
   (> 16 MB when finished, or > 512 MB when orphaned) have their middle trimmed,
-  and old logs, sandbox folders and downloaded Telegram attachments are removed after 14 days
+  and old logs, sandbox folders and downloaded attachments are removed after 14 days
   (logs and sandbox folders skip active tasks; downloaded attachments in `received/` expire after
   14 days regardless of task state).
 

@@ -72,8 +72,16 @@ See [detailed-design.md](detailed-design.md), part 6.
 
 Each platform is a plugin: one file in `src/platforms/` behind one small interface. The rest of
 Zosima never names a platform, and all platforms are equal. `ZOSIMA_PLATFORMS` says which are on.
-Today there is one, Telegram. [platforms.md](platforms.md) explains the design, and Discord, which
-comes next.
+There are two, Discord and Telegram. [platforms.md](platforms.md) explains the design.
+
+## Discord
+
+- A message in the channel starts a task and opens a thread for it. In the thread you talk to this
+  task. So several tasks at the same time stay apart.
+- Only your account is accepted, and only in this channel and its threads.
+- You can send files up to 100 MB, several in one message. Zosima can send files up to 20 MB.
+- Answers show Markdown, but no tables. Long ones come in several messages.
+- The commands below are also in the menu that opens when you type `/`.
 
 ## Telegram
 

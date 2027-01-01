@@ -2,14 +2,15 @@
 //! not get lost is in PostgreSQL, so after a restart it simply goes on.
 
 use crate::platforms::{
-    self, Core, HOME, Incoming, Platform, RateLimited, Refused, ServerError, Style, Ticket,
+    self, Command, Core, HOME, Incoming, PlaceGone, Platform, RateLimited, Refused, ServerError,
+    Style, Ticket,
 };
 use crate::{Setup, setting};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,22 +52,54 @@ const RECENT_STOP_WINDOW: Duration = Duration::from_secs(3600);
 /// How long an idle `/stop` cancels messages that were still downloading.
 const IDLE_STOP_WINDOW: Duration = Duration::from_secs(600);
 
-const COMMANDS: [(&str, &str); 5] = [
-    ("new", "Start a new task"),
-    ("tasks", "List the tasks, and the tokens used today"),
-    ("stop", "Stop a task and its commands"),
-    ("model", "Show or choose the model"),
-    ("wake", "Show or cancel planned wake-ups"),
+const fn command(
+    name: &'static str,
+    about: &'static str,
+    words: Option<(&'static str, &'static str)>,
+) -> Command {
+    Command {
+        name,
+        about,
+        words,
+        careful: false,
+    }
+}
+
+const COMMANDS: [Command; 7] = [
+    command("new", "Start a new task", Some(("text", "What to do"))),
+    command("tasks", "List the tasks, and the tokens used today", None),
+    command(
+        "stop",
+        "Stop a task and its commands",
+        Some(("number", "Another task than the one you would stop here")),
+    ),
+    command(
+        "model",
+        "Show or choose the model",
+        Some(("name", "A model, several in order, or auto")),
+    ),
+    command(
+        "wake",
+        "Show or cancel planned wake-ups",
+        Some(("action", "cancel NUMBER")),
+    ),
+    command("help", "Show how to reach a task, and the commands", None),
+    Command {
+        careful: true,
+        ..command(
+            "rollback",
+            "Go back to the system before the last change",
+            None,
+        )
+    },
 ];
 
 /// The platform explains in between how to reach a task.
 const HELLO: [&str; 2] = [
     "I am Zosima. Write what you want done.",
     "\
-/new starts a new task. The old one goes on.
 /tasks lists the tasks.
-/stop stops a task and its commands. With several tasks: /stop NUMBER, or reply to a message of \
-the task.
+/stop stops a task and its commands. With several tasks: /stop NUMBER.
 /model shows the models, and /model NAME chooses one.
 /wake lists planned wake-ups, and /wake cancel NUMBER cancels one.
 /rollback goes back to the system before the last change.",
@@ -138,12 +171,15 @@ struct Works {
 
 impl Works {
     fn status(&self) -> String {
-        let broken = self.platforms.iter().find(|(_, works)| !**works);
-        match (broken, self.database) {
-            (Some((title, _)), _) => format!("{title} does not work"),
-            (None, false) => "PostgreSQL does not work".into(),
-            (None, true) => "Ready".into(),
+        let platforms = self.platforms.iter().filter(|(_, works)| !**works);
+        let mut broken: Vec<&str> = platforms.map(|(title, _)| *title).collect();
+        if !self.database {
+            broken.push("PostgreSQL");
         }
+        if broken.is_empty() {
+            return "Ready".into();
+        }
+        format!("{}{}", crate::switch::BROKEN, broken.join(", "))
     }
 }
 
@@ -186,8 +222,12 @@ impl Core for Listener {
         });
     }
 
-    fn commands(&self) -> &'static [(&'static str, &'static str)] {
+    fn commands(&self) -> &'static [Command] {
         &COMMANDS
+    }
+
+    fn state(&self) -> PathBuf {
+        self.service.setup.home.join(".local/state/zosima")
     }
 }
 
@@ -355,7 +395,6 @@ impl Service {
                 self.tell(&chat, text);
             }
             "rollback" => {
-                // Not in the menu, where a wrong touch would send it.
                 let saved = match self.is_new_update("last-rollback", number) {
                     SeenUpdate::Duplicate => return,
                     SeenUpdate::New { saved } => saved,
@@ -403,7 +442,7 @@ impl Service {
             _ => {
                 let new = name == "new";
                 message.text = if new { rest } else { text };
-                if message.text.is_empty() && message.file.is_none() && !new {
+                if message.text.is_empty() && message.files.is_empty() && !new {
                     return self.tell(&chat, "I can read only text and files.".into());
                 }
                 if new {
@@ -432,9 +471,14 @@ impl Service {
             let (text, models) = match work.models {
                 None => {
                     let mut text = message.text;
-                    if let Some((file, name)) = &message.file {
+                    for (n, (file, name)) in message.files.iter().enumerate() {
                         let platform = &*chat.platform;
-                        let note = self.save_file(platform, &message.id, file, name).await;
+                        // Several files of one message can have the same name.
+                        let id = match n {
+                            0 => message.id.clone(),
+                            _ => format!("{}-{}", message.id, n + 1),
+                        };
+                        let note = self.save_file(platform, &id, file, name).await;
                         text = format!("{text}\n\n{note}").trim().to_string();
                     }
                     if !text.is_empty()
@@ -561,14 +605,42 @@ impl Service {
             Some(place) => place,
             None => {
                 let message = found.message.as_deref();
-                let place = platform.open(&found.title, message).await?;
-                history.set_place(task, &place).await?;
-                place
+                match platform.open(&found.title, message).await {
+                    Ok(place) => {
+                        history.set_place(task, &place).await?;
+                        place
+                    }
+                    // The user must still get what the task writes.
+                    Err(error) if error.is::<Refused>() => {
+                        eprintln!("the chat of task {task}: {error:#}");
+                        let place = HOME.into();
+                        return Ok(Chat { platform, place });
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         };
         let chat = Chat { platform, place };
         lock(&self.chats).insert(task, chat.clone());
         Ok(chat)
+    }
+
+    /// Whether the user deleted this place. Then the task gets another one.
+    async fn is_gone(&self, chat: &Chat, error: &anyhow::Error) -> bool {
+        if !error.is::<PlaceGone>() || chat.place == HOME {
+            return false;
+        }
+        let forget = async {
+            let history = self.setup.history().await?;
+            history.forget_place(chat.name(), &chat.place).await
+        };
+        match timeout(Duration::from_secs(5), forget).await {
+            // Otherwise it is found again, and this happens once more.
+            Ok(Ok(())) => lock(&self.chats).retain(|_, known| !known.is(chat)),
+            Ok(Err(error)) => eprintln!("PostgreSQL: {error:#}"),
+            Err(_) => eprintln!("PostgreSQL does not answer"),
+        }
+        true
     }
 
     fn platform(&self, name: &str) -> Result<Arc<dyn Platform>> {
@@ -614,18 +686,28 @@ impl Service {
                 self.homes()
             }
         };
-        join_all(chats.iter().map(|chat| self.say_for(task, chat, text))).await;
+        let all = chats.iter().map(|chat| self.say_for(task, chat, text));
+        let arrived = join_all(all).await.contains(&true);
+        if !arrived
+            && !lock(&self.chats).contains_key(&task)
+            && let Ok(chat) = self.chat_of(task).await
+        {
+            self.say_for(task, &chat, text).await;
+        }
     }
 
     /// Tells the user something directly, without PostgreSQL, and remembers the
-    /// sent message numbers for `task` so replies to it reach that task.
-    async fn say_for(&self, task: i64, chat: &Chat, text: &str) {
+    /// sent message numbers for `task` so replies to it reach that task. Returns
+    /// whether something arrived.
+    async fn say_for(&self, task: i64, chat: &Chat, text: &str) -> bool {
         let sent = self.say(chat, text).await;
-        if !sent.is_empty() {
+        let arrived = !sent.is_empty();
+        if arrived {
             let sent = sent.into_iter().map(|number| (task, chat.name(), number));
             lock(&self.shown).extend(sent);
             self.inbox_ready.notify_one();
         }
+        arrived
     }
 
     /// Tells the user something directly, without PostgreSQL. Goes on after what
@@ -640,7 +722,7 @@ impl Service {
             sent.extend(more);
             let Some(error) = error else { break };
             eprintln!("{}: {error:#}", chat.title());
-            if error.is::<Refused>() {
+            if error.is::<Refused>() || self.is_gone(chat, &error).await {
                 break;
             }
             if attempt < 3 {
@@ -988,9 +1070,10 @@ impl Service {
 
     async fn show_models(&self, chat: &Chat, target: Target) {
         // A reply has no meaning here.
-        let target = match target {
-            Target::Reply(_) => Target::Newest,
-            other => other,
+        let (target, scope) = match target {
+            Target::Reply(_) | Target::Newest => (Target::Newest, "this task and for new ones"),
+            Target::Place => (target, "this task"),
+            Target::New => (target, "new tasks"),
         };
         let search = async {
             let history = self.setup.history().await?;
@@ -1012,8 +1095,7 @@ impl Service {
         };
         let text = format!(
             "{now}\n\n\
-             /model NAME chooses a model for this task and for new ones. A part of the name is \
-             enough.\n\
+             /model NAME chooses a model for {scope}. A part of the name is enough.\n\
              /model NAME NAME sets an order. The next one goes on when one does not work.\n\
              /model auto is the normal order: {}\n\n{all}",
             order(&self.setup.model)
@@ -1022,7 +1104,11 @@ impl Service {
     }
 
     async fn list(&self, chat: &Chat) {
-        let search = async { self.setup.history().await?.overview().await };
+        let link = |platform: &str, place: &str| {
+            let here = platform == chat.name();
+            here.then(|| chat.platform.link(place)).flatten()
+        };
+        let search = async { self.setup.history().await?.overview(&link).await };
         let text = match tokio::time::timeout(Duration::from_secs(5), search).await {
             Ok(Ok(text)) => text,
             _ => format!(
@@ -1540,15 +1626,18 @@ impl Service {
                 return;
             }
             let text = lock(progress).text(id);
+            let mut used = message.as_ref().map(|(chat, _)| chat.clone());
             let work = async {
                 match (&message, text) {
                     (None, None) => {
                         let chat = self.chat_of(id).await?;
+                        used = Some(chat.clone());
                         chat.platform.typing(&chat.place).await?;
                     }
                     (_, Some(text)) if text == shown => {}
                     (None, Some(text)) => {
                         let chat = self.chat_of(id).await?;
+                        used = Some(chat.clone());
                         let send = chat.platform.send(&chat.place, &text, Style::Silent, 0);
                         let (sent, error) = send.await;
                         if let Some(error) = error {
@@ -1576,6 +1665,11 @@ impl Service {
             let mut wait = Duration::from_secs(3);
             if let Err(error) = result {
                 eprintln!("the progress of task {id}: {error:#}");
+                if let Some(chat) = &used
+                    && self.is_gone(chat, &error).await
+                {
+                    (shown, message) = (String::new(), None);
+                }
                 if let Some(rate) = error.downcast_ref::<RateLimited>() {
                     wait = rate.after.max(wait);
                 }
@@ -1726,6 +1820,9 @@ impl Service {
                         deferred.remove(&message.id);
                     }
                     Err(error) => {
+                        if self.is_gone(&chat, &error).await {
+                            bail!(error); // The next attempt makes a new place.
+                        }
                         match classify_send_error(&**platform, message.id, &error, deferred).await {
                             SendAction::RetryNow => bail!(error),
                             SendAction::Defer { stop_batch } => {
@@ -1764,10 +1861,9 @@ impl Service {
                     }
                 }
             }
-            // After repeated server errors on rich Markdown (or when resuming a
-            // partially delivered multi-part message), send plain-text chunks.
+            // After repeated server errors, perhaps because of the format, send plain text.
             let (skip, prev_last) = partial_sent.get(&message.id).cloned().unwrap_or_default();
-            let use_plain = skip > 0 || deferred.get(&message.id).is_some_and(|(n, _)| *n >= 2);
+            let use_plain = deferred.get(&message.id).is_some_and(|(n, _)| *n >= 2);
             let style = if use_plain {
                 Style::Plain
             } else {
@@ -1792,6 +1888,10 @@ impl Service {
                     partial_sent.remove(&message.id);
                 }
                 Some(error) => {
+                    if self.is_gone(&chat, &error).await {
+                        partial_sent.remove(&message.id);
+                        bail!(error);
+                    }
                     if !numbers.is_empty() {
                         let last = numbers.last().unwrap().clone();
                         partial_sent.insert(message.id, (skip + numbers.len(), last));
@@ -2755,6 +2855,9 @@ mod tests {
         async fn open(&self, title: &str, _message: Option<&str>) -> Result<String> {
             Ok(format!("place of {title}"))
         }
+        fn link(&self, _place: &str) -> Option<String> {
+            None
+        }
         async fn send(
             &self,
             place: &str,
@@ -2914,16 +3017,16 @@ mod tests {
             listener.works(works);
         };
         service.report(|works| works.database = true);
-        assert_eq!(status(), "one does not work");
+        assert_eq!(status(), "Not working: one, two");
         works(&one, true);
-        assert_eq!(status(), "two does not work");
+        assert_eq!(status(), "Not working: two");
         works(&two, true);
         assert_eq!(status(), "Ready");
         works(&one, false);
-        assert_eq!(status(), "one does not work");
+        assert_eq!(status(), "Not working: one");
         works(&one, true);
         service.report(|works| works.database = false);
-        assert_eq!(status(), "PostgreSQL does not work");
+        assert_eq!(status(), "Not working: PostgreSQL");
     }
 
     #[tokio::test]

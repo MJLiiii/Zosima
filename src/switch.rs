@@ -30,6 +30,9 @@ const UNDONE: &str = "/var/lib/zosima-undone";
 const ACTIVATION_LIMIT: Duration = Duration::from_secs(600);
 /// A way into the machine. Each platform is another one.
 const SSH: &str = "SSH";
+/// How the status of the service starts when it is not "Ready". Then come the names
+/// of what does not work, separated by commas.
+pub const BROKEN: &str = "Not working: ";
 
 // --- What the model and the user call.
 
@@ -296,6 +299,36 @@ pub async fn guard(setup: Setup, mut args: impl Iterator<Item = String>) -> Resu
     Ok(())
 }
 
+/// Whether Zosima works, by the status of its service. What it says about a platform
+/// counts for that platform. So when one was broken already before the change, the
+/// rest of Zosima is still checked.
+fn judge(status: &str, platforms: &mut [Check]) -> Result<()> {
+    // An old version checks a new one, so this word must stay.
+    if status == "Ready" {
+        return Ok(());
+    }
+    if status.is_empty() {
+        bail!("it has not started completely");
+    }
+    let Some(names) = status.strip_prefix(BROKEN) else {
+        bail!("{status}");
+    };
+    let mut others = Vec::new();
+    for name in names.split(", ") {
+        match platforms.iter_mut().find(|(title, _)| *title == name) {
+            Some((_, result)) if result.is_ok() => {
+                *result = Err(anyhow::anyhow!("Zosima is not connected to it"));
+            }
+            Some(_) => {}
+            None => others.push(name),
+        }
+    }
+    if !others.is_empty() {
+        bail!("{BROKEN}{}", others.join(", "));
+    }
+    Ok(())
+}
+
 impl Guard {
     /// Everything until the new system is kept. After an error, or when it is
     /// dropped, the old system must come back.
@@ -433,19 +466,16 @@ impl Guard {
                 let line = state.lines().find_map(|line| line.strip_prefix(name));
                 line.unwrap_or_default().to_string()
             };
-            match (&*value("ActiveState="), &*value("StatusText=")) {
-                // An old version checks a new one, so this word must stay.
-                ("active", "Ready") => Ok(value("InvocationID=")),
-                ("active", "") => bail!("it has not started completely"),
-                ("active", text) => bail!("{text}"),
-                (state, _) => bail!("the service is {state}"),
+            match &*value("ActiveState=") {
+                "active" => Ok((value("InvocationID="), value("StatusText="))),
+                state => bail!("the service is {state}"),
             }
         };
         let gateway = async {
             self.setup.gateway()?.models().await?;
             Ok(String::new())
         };
-        let (ssh, keys, sudo, platforms, service, gateway) = tokio::join!(
+        let (ssh, keys, sudo, mut platforms, service, gateway) = tokio::join!(
             limited(ssh),
             limited(keys),
             limited(sudo),
@@ -453,6 +483,10 @@ impl Guard {
             limited(service),
             limited(gateway)
         );
+        let service = service.and_then(|(start, status)| {
+            judge(&status, &mut platforms)?;
+            Ok(start)
+        });
         let mut all = vec![
             (SSH, ssh),
             ("Your SSH keys", keys),
@@ -730,4 +764,34 @@ async fn run(program: &str, args: &[&str]) -> Result<(bool, String)> {
     let mut text = String::from_utf8_lossy(&done.stdout).into_owned();
     text += &String::from_utf8_lossy(&done.stderr);
     Ok((done.status.success(), text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_platform_does_not_hide_the_rest() {
+        let judge = |status: &str, two_works: bool| {
+            let two = if two_works {
+                Ok(String::new())
+            } else {
+                Err(anyhow::anyhow!("no network"))
+            };
+            let mut platforms = [("One", Ok(String::new())), ("Two", two)];
+            let zosima = judge(status, &mut platforms).err().map(|e| e.to_string());
+            let broken = platforms.iter().filter(|(_, result)| result.is_err());
+            (zosima, broken.map(|(name, _)| *name).collect::<Vec<_>>())
+        };
+        assert_eq!(judge("Ready", true), (None, vec![]));
+        assert_eq!(judge("Not working: Two", false), (None, vec!["Two"]));
+        // It answers, but brings no messages.
+        assert_eq!(judge("Not working: One", true), (None, vec!["One"]));
+        let (zosima, broken) = judge("Not working: Two, PostgreSQL", false);
+        assert_eq!(zosima.unwrap(), "Not working: PostgreSQL");
+        assert_eq!(broken, ["Two"]);
+        assert!(judge("", true).0.is_some());
+        // From an older version.
+        assert!(judge("One does not work", true).0.is_some());
+    }
 }

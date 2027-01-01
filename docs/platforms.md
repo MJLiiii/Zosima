@@ -1,7 +1,7 @@
 # Chat platforms as plugins, and Discord
 
-Status: **agreed** on 2027-01-01. Step 1 is live on `ms02` since that day. Part 3 has the order
-of the work.
+Status: **agreed** on 2027-01-01. Step 1 is live on `ms02` since that day. The Discord plugin is
+written and tested since 2027-01-02, and not turned on yet. Part 3 has the order of the work.
 
 Chosen by you:
 
@@ -49,6 +49,7 @@ A platform has these functions, and nothing else:
 | `listen` | Runs all the time. Gives each message to the core, and says whether the connection works. |
 | `open` | Makes the place for a new task, with its title. Discord opens a thread. Telegram returns its only chat. |
 | `send`, `send_file` | Send to a place. They return the numbers of the messages. |
+| `link` | What you can touch in `/tasks` to get to a task. Telegram has nothing for this. |
 | `edit`, `typing` | Update the progress message, and show that Zosima works |
 | `download` | Get a file that you sent |
 | `check` | Does it work? For the guard, over HTTP only. |
@@ -58,13 +59,14 @@ A platform has these functions, and nothing else:
 Three details keep it small:
 
 - **A place is a text that only the platform understands**, for example the number of a thread. The
-  core keeps it and gives it back. An answer to a command from Discord's menu is also a place, so it
-  needs no function of its own.
+  core keeps it and gives it back. When you delete it, the platform says so, and the core asks for a
+  new one.
 - **Each message comes with what you meant:** this place, a reply to that message, the newest task, or
   a new task. Discord uses this place and a new task. Telegram uses a reply and the newest
   task. So both kinds of routing work with the same core.
 - **A command is a message that starts with `/`.** Discord's menu is turned into the same text. So a
-  new command is added once, in the core.
+  new command is added once, in the core. The core also says which words can follow a command, and
+  which one is too important for one touch in a menu: `/rollback`.
 
 The core also tells a platform which messages are not saved yet: each message has a ticket, which
 goes away when it is saved. Until then, Telegram does not confirm it, and Discord does not move its
@@ -78,8 +80,7 @@ tasks, the history or the guard.
 Two tests protect this:
 
 - One set of tests runs against every platform, each with a fake server: send, cut long text, lose
-  the connection, send again, ignore strangers. Today these are the tests of Telegram. They become
-  shared with the second platform.
+  the connection, send again, ignore strangers. It is in `tests/platforms.rs`.
 - One test fails when a file outside `src/platforms/` names a platform. The exceptions are the
   database, for the old column, and texts for people.
 
@@ -156,6 +157,8 @@ A private server with only you and the bot, and one text channel, `#zosima`.
 
 - Discord shows the commands in a menu while you type `/`. Typed as plain text, also with `／`, they
   work too, as now.
+- When you choose a command in the menu, the chat first shows it, for example `/stop 12`. The answer
+  follows as a normal message.
 - `/rollback` is in the menu, so it asks for one more choice, "yes", before it can be sent.
 - `/new` is not in the menu, because each message in the channel is a new task.
 - A thread that you open yourself in the channel also starts a task.
@@ -166,6 +169,9 @@ A private server with only you and the bot, and one text channel, `#zosima`.
 - A quiet thread leaves the list after three days. Writing in it brings it back. The menu of
   commands does not work in such a thread before you write there.
 - If you delete a thread, the task stays. Its next message opens a new thread.
+- If Discord refuses to open a thread, for example without the permission, the answer comes in the
+  channel.
+- Messages in other channels of the server are ignored.
 
 ## What is worse than on Telegram
 
@@ -188,8 +194,9 @@ HTTP requests.
   connection counts as dead and is opened again.
 - **A new connection always starts fresh.** Discord can also resume an old one, but only for a limited
   time and not after a restart of Zosima. So we need the catch-up below anyway, and one way is enough.
-- Waits between attempts grow to two minutes. Discord allows 1,000 sign-ins a day. After that it
-  cancels the token of the bot, so a fast loop of failures would lock Zosima out.
+- Waits between attempts grow to two minutes, until a connection lasted ten minutes. Discord allows
+  1,000 sign-ins a day. After that it cancels the token of the bot, so a fast loop of failures would
+  lock Zosima out.
 - When the token is wrong or "Message Content Intent" is off, trying again does not help. The log and
   the status of the service then say what to correct, and Zosima tries only every two minutes.
 - The service says "Ready" only when the Gateway is connected, so the guard undoes a new version that
@@ -208,8 +215,9 @@ every five minutes.
 How it knows where to start:
 
 - Message numbers grow with time. The number up to which everything is handled is kept in
-  `~/.local/state/zosima/`, next to the file that does this for `/stop`. It must work without
-  PostgreSQL.
+  `~/.local/state/zosima/discord-messages`, with the handled numbers after it. It must work without
+  PostgreSQL. If the file cannot be written, a start begins with new messages, so that nothing runs
+  twice.
 - Only the catch-up moves this number, and only past messages that are saved. So a message that the
   Gateway skipped, or that came while PostgreSQL was down, is found.
 - Each catch-up starts one minute earlier, in case Discord shows a message late. What is already known
@@ -226,8 +234,8 @@ Limits:
 
 - Discord wants a first reply to a command within three seconds. So the plugin confirms each one at
   once, and the answer follows.
-- Each message carries its number from PostgreSQL as Discord's `nonce`. If the reply of Discord is
-  lost, sending again within a few minutes does not show it twice.
+- Each message carries a number of its own, Discord's `nonce`. If the reply of Discord is lost, the
+  plugin sends again with the same number, and within a few minutes Discord does not show it twice.
 - The progress message is silent and is updated in place, as now. Discord's rate limits are
   followed, also when it asks for a longer wait.
 
@@ -261,11 +269,13 @@ Limits:
    `tests/serve.rs` talk to the program from outside, through a fake Telegram, so they must pass without
    changes. That proves the move. Only tests that use the old names inside the code change. Then deploy
    it.
-2. **You set up Discord** (below).
-3. **Small test** with a throwaway script: do answers in a thread notify you on your phone? Do messages
-   and commands from a thread arrive? Is `／stop` sent as plain text?
-4. **Write the Discord plugin**, with a fake Discord that also loses connections and skips events. If
-   the core must change for it, the interface was wrong, and we correct the interface.
+2. **You set up Discord** (below). Done on 2027-01-02.
+3. **Small test** with a throwaway script. Done on 2027-01-02: messages and commands from the channel
+   and from threads arrive, and you are in a thread by yourself when it opens under your message. Not
+   confirmed: notifications on a locked phone, and `／stop` as plain text.
+4. **Write the Discord plugin**, with a fake Discord that also loses connections and skips events.
+   Done on 2027-01-02, and tried with the real Discord. The interface got four corrections: several
+   files in one message, a deleted place, links to tasks, and commands with words.
 5. **Turn it on** with `ZOSIMA_PLATFORMS=discord,telegram`. Old tasks go on in Telegram.
 
 Step 1 does not need Discord, so it can start first.

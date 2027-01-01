@@ -257,7 +257,7 @@ async fn shows_the_tokens_of_each_model() {
     let place = Place::new().await;
     let fake = serve(vec![]).await;
     let (mut agent, task) = place.agent(&fake).await;
-    let overview = agent.history.overview().await.unwrap();
+    let overview = agent.history.overview(&|_, _| None).await.unwrap();
     assert!(
         overview.ends_with("\n\nTokens today: 0k in (0k cached), 0k out"),
         "{overview}"
@@ -287,7 +287,7 @@ async fn shows_the_tokens_of_each_model() {
         values (1, 'gone', 9000, 0, 0, now() - interval '1 day')";
     place.sql("zosima", yesterday).await.unwrap();
 
-    let overview = agent.history.overview().await.unwrap();
+    let overview = agent.history.overview(&|_, _| None).await.unwrap();
     let (_, tokens) = overview.split_once("\n\n").unwrap();
     assert_eq!(
         tokens,
@@ -3471,7 +3471,7 @@ async fn overview_and_tasks_cli_show_running_context_and_last_tool_call() {
         .await
         .unwrap();
 
-    let overview = history.overview().await.unwrap();
+    let overview = history.overview(&|_, _| None).await.unwrap();
     assert!(
         overview.contains("1 (running): fix backup · 140k · shell {\"command\":\"cargo test\"}, "),
         "{overview}"

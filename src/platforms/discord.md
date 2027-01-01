@@ -1,0 +1,1 @@
+- The chat is Discord, in a thread of this task only. It shows `**bold**`, lists, headings up to `###`, links and code blocks, but no tables: write a list, or send a picture. A file can have up to 20 MB.

@@ -9,12 +9,13 @@ publish = false
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 # TLS is for the chat platforms. The model gateway is on this machine.
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-native-roots"] }
 rustix = { version = "1", features = ["process", "event", "fs"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "signal", "net", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 
 [dev-dependencies]

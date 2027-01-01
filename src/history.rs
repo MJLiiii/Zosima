@@ -1425,6 +1425,13 @@ impl History {
         }
     }
 
+    /// Its tasks get another place when they need one.
+    pub async fn forget_place(&self, platform: &str, place: &str) -> Result<()> {
+        let sql = "update tasks set place = null where platform = $1 and place = $2";
+        self.db.execute(sql, &[&platform, &place]).await?;
+        Ok(())
+    }
+
     /// The messages that `platform` must send. Each one goes where its task is, and
     /// those of no task to the one of `enabled` where the user wrote last.
     pub async fn unsent(&self, platform: &str, enabled: &[&str]) -> Result<Vec<Unsent>> {
@@ -1553,7 +1560,11 @@ impl History {
     }
 
     /// The overview for the user: running tasks, and the last ones that are not.
-    pub async fn overview(&self) -> Result<String> {
+    /// `link` gets the platform and the place of a task.
+    pub async fn overview(
+        &self,
+        link: &(dyn Fn(&str, &str) -> Option<String> + Sync),
+    ) -> Result<String> {
         let locked_t = is_locked("t");
         let locked_h = is_locked("h");
         let sql = format!(
@@ -1565,10 +1576,10 @@ impl History {
                      (select count(*) from tasks h
                          where h.parent = t.id and h.state = 'running' and {locked_h}) as helpers,
                      extract(epoch from now() - t.updated_at)::bigint as age,
-                     t.updated_at
+                     t.updated_at, t.platform, t.place
                  from tasks t where t.parent is null
              ), picked as (
-                 select id, state, title, helpers, age, updated_at from shown
+                 select * from shown
                  where state = 'running' or id in (
                      select id from shown where state <> 'running'
                      order by updated_at desc limit 8)
@@ -1576,7 +1587,8 @@ impl History {
              select p.id, p.state, p.title, p.helpers, p.age,
                  u.tokens,
                  st.step_text,
-                 st.step_age
+                 st.step_age,
+                 p.platform, p.place
              from picked p
              left join lateral (
                  select (input_tokens + output_tokens)::bigint as tokens
@@ -1608,6 +1620,11 @@ impl History {
                 helpers => format!(", helpers: {helpers}"),
             };
             let mut detail = String::new();
+            if let (Some(platform), Some(place)) = (row.get(8), row.get(9))
+                && let Some(link) = link(platform, place)
+            {
+                detail += &format!(" {link}");
+            }
             if state == "running" {
                 if let Some(tokens) = row.get::<_, Option<i64>>(5) {
                     detail += &format!(" · {}k", (tokens + 500) / 1000);

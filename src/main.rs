@@ -455,7 +455,7 @@ async fn tasks(mut args: impl Iterator<Item = String>) -> Result<()> {
     match args.next().as_deref() {
         None => {
             let history = Setup::open_history().await?;
-            println!("{}", history.overview().await?);
+            println!("{}", history.overview(&|_, _| None).await?);
             Ok(())
         }
         Some("--help" | "-h") => {

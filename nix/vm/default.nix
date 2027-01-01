@@ -251,6 +251,25 @@ lib.mapAttrs (name: test "zosima-${name}") {
     assert "Not checked, because it did not work before: The model gateway" in text, text
     gets("so they are not checked: The model gateway")
     me("zosima switch --back")
+    machine.succeed("systemctl start model")
+    machine.wait_until_fails("systemctl is-active zosima-switch")
+
+    # A platform that did not work before is no excuse for the rest of Zosima.
+    outside.succeed("systemctl stop telegram")
+    machine.wait_until_succeeds(
+        "systemctl show zosima -p StatusText | grep 'Not working: Telegram$'"
+    )
+    for name, problem in [("crash", "Zosima: "), ("no-database", "PostgreSQL")]:
+        text = me("zosima switch " + SYSTEMS + name, works=False)
+        assert problem in text and "- Telegram" not in text, text
+        assert "The system change was undone" in text, text
+        assert "not everything works" not in text, text
+        assert running() == OLD
+        machine.wait_until_fails("systemctl is-active zosima-switch")
+    assert "Not checked, because it did not work before: Telegram" in switch("good")
+    me("zosima switch --back")
+    outside.succeed("systemctl start telegram")
+    ready()
   '';
 
   lost = ''

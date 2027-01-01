@@ -2,15 +2,13 @@
 //! place, so a message goes to the newest task or is a reply.
 
 use super::{
-    Core, HOME, Incoming, Platform, Plugin, RateLimited, Refused, ServerError, Style, Unsaved,
+    Command, Core, HOME, Incoming, Platform, Plugin, RateLimited, Refused, ServerError, Style,
+    Unsaved, shorten, split,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
-use rustix::fs::OFlags;
 use serde_json::{Value, json};
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,17 +72,7 @@ struct Message {
 
 /// Telegram refused a request, and would refuse it again.
 fn refused(reason: impl std::fmt::Display) -> Refused {
-    Refused {
-        reason: format!("Telegram refused it: {reason}"),
-        forbidden: false,
-    }
-}
-
-fn rate_limited(seconds: u64, reason: &str) -> RateLimited {
-    RateLimited {
-        after: Duration::from_secs(seconds),
-        reason: format!("Telegram asked us to wait {seconds} s: {reason}"),
-    }
+    PLUGIN.refused(reason)
 }
 
 #[async_trait]
@@ -98,8 +86,9 @@ impl Platform for Telegram {
     }
 
     fn usage(&self) -> &'static str {
-        "A message goes to the newest task, also while I work on it or when it is finished. To \
-         reach another task, reply to one of its messages."
+        "A message goes to the newest task, also while I work on it or when it is finished. \
+         /new starts another task, and the old one goes on. To reach an older task, reply to \
+         one of its messages. That also works with /stop and /model."
     }
 
     async fn listen(&self, core: &dyn Core) {
@@ -191,6 +180,10 @@ impl Platform for Telegram {
         Ok(HOME.into())
     }
 
+    fn link(&self, _place: &str) -> Option<String> {
+        None
+    }
+
     /// Sends Markdown, or plain text in parts if Telegram refuses the format.
     async fn send(
         &self,
@@ -199,47 +192,25 @@ impl Platform for Telegram {
         style: Style,
         skip: usize,
     ) -> (Vec<String>, Option<anyhow::Error>) {
-        let (sent, error) = match style {
-            Style::Markdown => self.send_text(text, skip).await,
-            Style::Plain | Style::Silent => {
-                let parts = split(text);
-                let rest = &parts[skip.min(parts.len())..];
-                self.send_parts(rest, style == Style::Silent).await
+        if style == Style::Markdown && skip == 0 {
+            match self.send_markdown(text).await {
+                Ok(Some(number)) => return (vec![number], None),
+                Ok(None) => {}
+                Err(error) => return (Vec::new(), Some(error)),
             }
-        };
-        (sent.iter().map(i64::to_string).collect(), error)
+        }
+        let parts = split(text, MAX_TEXT);
+        let rest = &parts[skip.min(parts.len())..];
+        let silent = style == Style::Silent;
+        let send = |part| self.send_plain(part, silent);
+        PLUGIN.send_parts(rest, send).await
     }
 
     /// Sends a file in the way that Telegram shows best. If Telegram refuses that,
     /// tries simpler ways down to a normal document. Reads the file once up front.
     async fn send_file(&self, _place: &str, path: &Path) -> Result<String> {
-        let owned = path.to_path_buf();
-        let (content, kind) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<&'static str>)> {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(OFlags::NONBLOCK.bits() as i32)
-                    .open(&owned)
-                    .map_err(|error| unreadable(&owned, error))?;
-                let meta = file.metadata().map_err(|error| unreadable(&owned, error))?;
-                if !meta.is_file() {
-                    bail!(refused(format!("{}: not a regular file", owned.display())));
-                }
-                if meta.len() > MAX_FILE {
-                    bail!(refused("the file is larger than 50 MB"));
-                }
-                let mut content = Vec::with_capacity(meta.len() as usize);
-                file.take(MAX_FILE + 1)
-                    .read_to_end(&mut content)
-                    .map_err(|error| unreadable(&owned, error))?;
-                if content.len() as u64 > MAX_FILE {
-                    bail!(refused("the file is larger than 50 MB"));
-                }
-                let kind = media_type_bytes(&content, &owned);
-                Ok((content, kind))
-            })
-            .await
-            .context("reading file failed")??;
+        let content = PLUGIN.read(path, MAX_FILE).await?;
+        let kind = media_type_bytes(&content, path);
         let methods = upload_methods(kind, content.len() as u64);
         let name = path
             .file_name()
@@ -249,13 +220,10 @@ impl Platform for Telegram {
         let mut iter = methods.iter().peekable();
         while let Some(&(method, field)) = iter.next() {
             if iter.peek().is_none() {
-                return Ok(self
-                    .upload(&name, content, method, field)
-                    .await?
-                    .to_string());
+                return self.upload(&name, content, method, field).await;
             }
             match self.upload(&name, content.clone(), method, field).await {
-                Ok(id) => return Ok(id.to_string()),
+                Ok(number) => return Ok(number),
                 Err(error)
                     if error
                         .downcast_ref::<Refused>()
@@ -272,7 +240,7 @@ impl Platform for Telegram {
 
     async fn edit(&self, _place: &str, message: &str, text: &str) -> Result<()> {
         let message: i64 = message.parse().context("no number of Telegram")?;
-        let text = split(text).swap_remove(0);
+        let text = split(text, MAX_TEXT).swap_remove(0);
         let arguments = json!({
             "chat_id": self.user()?,
             "message_id": message,
@@ -399,7 +367,7 @@ impl Telegram {
             date: message.date,
             quote: message.quote,
             text: without_bot(&message.text),
-            file: message.file,
+            files: message.file.into_iter().collect(),
         }
     }
 
@@ -443,7 +411,7 @@ impl Telegram {
             .or_else(|| message["reply_to_message"]["caption"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| shorten_quote(s, 500));
+            .map(|s| shorten(s, 500));
         let mut text = text.unwrap_or_default().to_string();
         if (!text.is_empty() || file.is_some())
             && let Some(who) = self.forwarded_from(message)
@@ -510,7 +478,7 @@ impl Telegram {
                     .and_then(|c| c["title"].as_str())
                     .map(str::to_string)
             })
-            .map(|s| shorten_quote(&s.replace(['[', ']'], ""), 100))
+            .map(|s| shorten(&s.replace(['[', ']'], ""), 100))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "someone else".into());
         Some(name)
@@ -521,114 +489,47 @@ impl Telegram {
             .ok_or_else(|| anyhow!("the file telegram-user does not exist yet"))
     }
 
-    /// Sends plain-text chunks sequentially and returns every message ID delivered
-    /// so far alongside any error, so callers can resume at the failed chunk without
-    /// duplicating earlier parts.
-    async fn send_parts(
-        &self,
-        parts: &[String],
-        silent: bool,
-    ) -> (Vec<i64>, Option<anyhow::Error>) {
-        let mut sent = Vec::new();
-        for part in parts {
-            let mut attempt = 0u32;
-            let mut rate_limits = 0u32;
-            let message = loop {
-                let chat_id = match self.user() {
-                    Ok(id) => id,
-                    Err(error) => return (sent, Some(error)),
-                };
-                match self
-                    .call(
-                        "sendMessage",
-                        json!({
-                            "chat_id": chat_id,
-                            "text": part,
-                            "disable_notification": silent,
-                            "link_preview_options": { "is_disabled": true },
-                        }),
-                    )
-                    .await
-                {
-                    Ok(message) => break message,
-                    // Short internal retries after an earlier chunk succeeded avoid
-                    // churning the caller on brief glitches while bounding loop stalls.
-                    Err(error)
-                        if !sent.is_empty()
-                            && rate_limits < 3
-                            && error
-                                .downcast_ref::<RateLimited>()
-                                .is_some_and(|r| r.after <= Duration::from_secs(15)) =>
-                    {
-                        rate_limits += 1;
-                        let wait = error.downcast_ref::<RateLimited>().unwrap().after;
-                        eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
-                        tokio::time::sleep(wait).await;
-                    }
-                    Err(error)
-                        if !sent.is_empty()
-                            && !error.is::<Refused>()
-                            && !error.is::<RateLimited>()
-                            && attempt < 3 =>
-                    {
-                        attempt += 1;
-                        eprintln!("Telegram (part {}): {error:#}", sent.len() + 1);
-                        let secs = 1u64 << (attempt - 1);
-                        tokio::time::sleep(Duration::from_secs(secs)).await;
-                    }
-                    Err(error) => return (sent, Some(error)),
-                }
-            };
-            match message["message_id"].as_i64().context("no number") {
-                Ok(id) => sent.push(id),
-                Err(error) => return (sent, Some(error)),
-            }
-        }
-        (sent, None)
+    async fn send_plain(&self, text: String, silent: bool) -> Result<String> {
+        let arguments = json!({
+            "chat_id": self.user()?,
+            "text": text,
+            "disable_notification": silent,
+            "link_preview_options": { "is_disabled": true },
+        });
+        let message = self.call("sendMessage", arguments).await?;
+        number(&message)
     }
 
-    /// Sends Markdown (when `skip_parts == 0`), falling back to plain text chunks if
-    /// Telegram refuses the formatting. Returns every delivered message ID alongside
-    /// any error so callers can resume at `skip_parts + delivered`.
-    async fn send_text(&self, text: &str, skip_parts: usize) -> (Vec<i64>, Option<anyhow::Error>) {
-        if skip_parts == 0 {
-            let markdown = markdown(text);
-            if !markdown.is_empty() && markdown.encode_utf16().count() <= MAX_MARKDOWN {
-                let chat_id = match self.user() {
-                    Ok(id) => id,
-                    Err(error) => return (Vec::new(), Some(error)),
-                };
-                let arguments = json!({
-                    "chat_id": chat_id,
-                    "rich_message": { "markdown": markdown },
-                });
-                match self.call("sendRichMessage", arguments).await {
-                    Ok(message) => {
-                        return match message["message_id"].as_i64().context("no number") {
-                            Ok(id) => (vec![id], None),
-                            Err(error) => (Vec::new(), Some(error)),
-                        };
-                    }
-                    Err(error)
-                        if error
-                            .downcast_ref::<Refused>()
-                            .is_some_and(|r| !r.forbidden) =>
-                    {
-                        eprintln!("sent without format: {error:#}");
-                    }
-                    Err(error) => return (Vec::new(), Some(error)),
-                }
-            }
+    /// Returns nothing if the text must go without format.
+    async fn send_markdown(&self, text: &str) -> Result<Option<String>> {
+        let markdown = markdown(text);
+        if markdown.is_empty() || markdown.encode_utf16().count() > MAX_MARKDOWN {
+            return Ok(None);
         }
-        let parts = split(text);
-        let rest = &parts[skip_parts.min(parts.len())..];
-        self.send_parts(rest, false).await
+        let arguments = json!({
+            "chat_id": self.user()?,
+            "rich_message": { "markdown": markdown },
+        });
+        match self.call("sendRichMessage", arguments).await {
+            Ok(message) => Ok(Some(number(&message)?)),
+            Err(error)
+                if error
+                    .downcast_ref::<Refused>()
+                    .is_some_and(|r| !r.forbidden) =>
+            {
+                eprintln!("sent without format: {error:#}");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    async fn set_commands(&self, commands: &[(&str, &str)]) -> Result<()> {
+    /// A touch in this menu sends a command at once.
+    async fn set_commands(&self, commands: &[Command]) -> Result<()> {
         let commands: Vec<Value> = commands
             .iter()
-            .map(|(name, text)| json!({ "command": name, "description": text }))
+            .filter(|command| !command.careful)
+            .map(|command| json!({ "command": command.name, "description": command.about }))
             .collect();
         self.call("setMyCommands", json!({ "commands": commands }))
             .await?;
@@ -647,43 +548,7 @@ impl Telegram {
             .http
             .get(format!("{}/file/bot{}/{path}", self.address, self.token))
             .timeout(Duration::from_secs(60));
-        // The address contains the token.
-        let mut answer = request.send().await.map_err(|e| e.without_url())?;
-        let status = answer.status().as_u16();
-        if status == 429 {
-            let seconds = answer
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(5)
-                .max(1);
-            bail!(rate_limited(seconds, "Too Many Requests"));
-        }
-        if (400..=499).contains(&status) && !matches!(status, 401 | 408 | 409 | 429) {
-            bail!(Refused {
-                forbidden: status == 403,
-                ..refused(format!("HTTP {status}"))
-            });
-        }
-        if !(200..=299).contains(&status) {
-            bail!(ServerError(format!(
-                "Telegram file download answered with status {status}"
-            )));
-        }
-        if let Some(length) = answer.content_length()
-            && length > MAX_DOWNLOAD
-        {
-            bail!(refused("the file is larger than 20 MB"));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|e| e.without_url())? {
-            if bytes.len() as u64 + chunk.len() as u64 > MAX_DOWNLOAD {
-                bail!(refused("the file is larger than 20 MB"));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        PLUGIN.fetch(request, MAX_DOWNLOAD).await
     }
 
     async fn upload(
@@ -692,7 +557,7 @@ impl Telegram {
         content: Vec<u8>,
         method: &str,
         field: &'static str,
-    ) -> Result<i64> {
+    ) -> Result<String> {
         let part = Part::bytes(content).file_name(name.to_string());
         let form = Form::new()
             .text("chat_id", self.user()?.to_string())
@@ -703,12 +568,14 @@ impl Telegram {
             .multipart(form)
             .timeout(Duration::from_secs(600));
         let message = answer(request).await?;
-        message["message_id"].as_i64().context("no number")
+        number(&message)
     }
 }
 
-fn unreadable(path: &Path, error: std::io::Error) -> Refused {
-    refused(format!("{}: {error}", path.display()))
+/// The number of a message that was sent.
+fn number(message: &Value) -> Result<String> {
+    let number = message["message_id"].as_i64().context("no number")?;
+    Ok(number.to_string())
 }
 
 /// The methods to try for this type of file, from richest to plain document.
@@ -756,7 +623,7 @@ fn parse_response(status: u16, text: &str) -> Result<Value> {
             .as_u64()
             .unwrap_or(5)
             .max(1);
-        bail!(rate_limited(seconds, reason));
+        bail!(PLUGIN.rate_limited(seconds, reason));
     }
     match status {
         400..=499 if !matches!(status, 401 | 408 | 409 | 429) => bail!(Refused {
@@ -862,41 +729,6 @@ fn without_bot(text: &str) -> String {
         }
         _ => text.to_string(),
     }
-}
-
-fn shorten_quote(text: &str, max: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
-    }
-}
-
-/// Cuts a text into parts that Telegram accepts, at the end of a line if possible.
-fn split(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut rest = text.trim();
-    loop {
-        let mut length = 0;
-        let end = rest.char_indices().find(|(_, c)| {
-            length += c.len_utf16();
-            length > MAX_TEXT
-        });
-        let Some((end, _)) = end else { break };
-        let line = rest[..end].rfind('\n').filter(|n| *n > end / 2);
-        let (part, more) = rest.split_at(line.unwrap_or(end));
-        if !part.trim().is_empty() {
-            parts.push(part.to_string());
-        }
-        rest = more.trim_start_matches('\n');
-    }
-    if !rest.trim().is_empty() {
-        parts.push(rest.to_string());
-    }
-    if parts.is_empty() {
-        parts.push("(empty)".into());
-    }
-    parts
 }
 
 #[cfg(test)]
@@ -1070,20 +902,20 @@ mod tests {
 
     #[test]
     fn splits_long_texts() {
-        assert_eq!(split(" hello\n"), ["hello"]);
-        assert_eq!(split(""), ["(empty)"]);
-        assert_eq!(split("   \n\t  "), ["(empty)"]);
+        assert_eq!(split(" hello\n", MAX_TEXT), ["hello"]);
+        assert_eq!(split("", MAX_TEXT), ["(empty)"]);
+        assert_eq!(split("   \n\t  ", MAX_TEXT), ["(empty)"]);
         let line = "🦀".repeat(100);
         let text = vec![line.as_str(); 45].join("\n");
-        let parts = split(&text);
+        let parts = split(&text, MAX_TEXT);
         assert!(parts.len() > 2);
         assert!(parts.iter().all(|p| p.encode_utf16().count() <= MAX_TEXT));
         assert_eq!(parts.join("\n"), text);
         let long = "x".repeat(9000);
-        assert_eq!(split(&long).concat(), long);
+        assert_eq!(split(&long, MAX_TEXT).concat(), long);
         // Whitespace-only middle chunks are skipped so Telegram never rejects them with 400.
         let padded = format!("start\n{}\nend", " ".repeat(9000));
-        let parts = split(&padded);
+        let parts = split(&padded, MAX_TEXT);
         assert!(parts.iter().all(|p| !p.trim().is_empty()), "{parts:?}");
         assert!(parts.first().unwrap().contains("start"));
         assert!(parts.last().unwrap().contains("end"));
@@ -1316,8 +1148,9 @@ mod tests {
             unsaved: Unsaved::default(),
         };
         let parts = vec!["part1".to_string(), "part2".to_string()];
-        let (sent, err) = telegram.send_parts(&parts, false).await;
-        assert_eq!(sent, vec![101]);
+        let send = |part| telegram.send_plain(part, false);
+        let (sent, err) = PLUGIN.send_parts(&parts, send).await;
+        assert_eq!(sent, ["101"]);
         let rate = err.unwrap().downcast::<RateLimited>().unwrap();
         assert_eq!(rate.after, Duration::from_secs(30));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -1358,7 +1191,7 @@ mod tests {
             unsaved: Unsaved::default(),
         };
 
-        let (sent, err) = telegram.send_text("**hi**", 0).await;
+        let (sent, err) = telegram.send(HOME, "**hi**", Style::Markdown, 0).await;
         assert!(sent.is_empty());
         assert!(err.unwrap().downcast_ref::<Refused>().unwrap().forbidden);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
