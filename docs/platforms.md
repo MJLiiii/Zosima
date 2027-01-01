@@ -1,6 +1,6 @@
 # Chat platforms as plugins, and Discord
 
-Status: **agreed** on 2027-01-01. Step 1 is written and tested, but not live yet. Part 3 has the order
+Status: **agreed** on 2027-01-01. Step 1 is live on `ms02` since that day. Part 3 has the order
 of the work.
 
 Chosen by you:
@@ -257,7 +257,7 @@ Limits:
 
 ## The order
 
-1. **Move Telegram behind the interface. Nothing changes for you.** Written on 2027-01-01. The tests in
+1. **Move Telegram behind the interface. Nothing changes for you.** Done on 2027-01-01. The tests in
    `tests/serve.rs` talk to the program from outside, through a fake Telegram, so they must pass without
    changes. That proves the move. Only tests that use the old names inside the code change. Then deploy
    it.
