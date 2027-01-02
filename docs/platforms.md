@@ -1,7 +1,7 @@
 # Chat platforms as plugins, and Discord
 
-Status: **agreed** on 2027-01-01. Step 1 is live on `ms02` since that day. The Discord plugin is
-written and tested since 2027-01-02, and not turned on yet. Part 3 has the order of the work.
+Status: **agreed** on 2027-01-01, and live on `ms02` with Discord and Telegram since 2027-01-02. Part 3
+has the order of the work.
 
 Chosen by you:
 
@@ -276,7 +276,7 @@ Limits:
 4. **Write the Discord plugin**, with a fake Discord that also loses connections and skips events.
    Done on 2027-01-02, and tried with the real Discord. The interface got four corrections: several
    files in one message, a deleted place, links to tasks, and commands with words.
-5. **Turn it on** with `ZOSIMA_PLATFORMS=discord,telegram`. Old tasks go on in Telegram.
+5. **Turn it on** with `ZOSIMA_PLATFORMS=discord,telegram`. Done on 2027-01-02. Old tasks go on in Telegram.
 
 Step 1 does not need Discord, so it can start first.
 
